@@ -1563,6 +1563,27 @@ func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons
 			reasons = append(reasons, fmt.Sprintf("%s 明確拒絕 %d / %d 超過 1%%（見 events kind=rejected、rejected_latency.%s）", name, n.Rejected, denom, name))
 		}
 	}
+	// 每位 actor 逐操作套用同一組 SLO（>= 20 個成功樣本才判），避免少數人的延遲被全體百分位掩蓋
+	actorViolations := 0
+	var actorExamples []string
+	for _, a := range r.PerActor {
+		for _, op := range sortedActorOps(a.Ops) {
+			sum := a.Ops[op]
+			target, ok := run.m.SLO[op]
+			if !ok || sum.Success < capacityMinSamples {
+				continue
+			}
+			if sum.P95 > target[0] || sum.P99 > target[1] {
+				actorViolations++
+				if len(actorExamples) < 5 {
+					actorExamples = append(actorExamples, fmt.Sprintf("actor %d %s p95=%.1f/p99=%.1f（目標 %.0f/%.0f，n=%d）", a.Actor, op, sum.P95, sum.P99, target[0], target[1], sum.Success))
+				}
+			}
+		}
+	}
+	if actorViolations > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d 個 (actor, 操作) 超過 SLO，例如 %s", actorViolations, strings.Join(actorExamples, "；")))
+	}
 	// 每位 actor 在每個完整 60 秒桶至少 1 次真正 completed；漏掉的分鐘算 0，最後未滿 60 秒的桶不計
 	if completeMinutes := int(r.MeasuredS / 60); completeMinutes > 0 {
 		if gaps, examples := run.detail.minuteGaps(run.clients, completeMinutes); gaps > 0 {
@@ -1607,6 +1628,15 @@ func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons
 	default:
 		return "fail", false, reasons
 	}
+}
+
+func sortedActorOps(m map[string]actorOpSummary) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func sortedNeutralKeys(m map[string]neutralCounts) []string {

@@ -958,3 +958,20 @@ func TestWorldAfterMoveResultMarksPositionUnverified(t *testing.T) {
 		t.Fatal("逾時後座標應標為未確認並要求回家同步")
 	}
 }
+
+func TestWorldCapacityPerActorSLO(t *testing.T) {
+	m := exampleWorldManifest()
+	run := &worldRun{cfg: &loadConfig{Warmup: capacityMinWarmup}, m: m, sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats()}
+	r := &worldReport{OK: true, MeasuredS: capacityMinMeasured.Seconds(), WarmupS: 300, SLO: map[string]sloResult{}, Schedule: map[string]schedStats{},
+		Ops: map[string]opReport{}, Neutral: map[string]neutralCounts{},
+		PerActor: []actorReport{
+			{actorStat: actorStat{Actor: 7, Role: "pve"}, Ops: map[string]actorOpSummary{"cast_attack": {Success: 50, P95: 40, P99: 300}}},
+			{actorStat: actorStat{Actor: 8, Role: "pve"}, Ops: map[string]actorOpSummary{"cast_attack": {Success: 5, P95: 900, P99: 900}}}, // 樣本不足不判
+			{actorStat: actorStat{Actor: 9, Role: "move"}, Ops: map[string]actorOpSummary{"move": {Success: 500, P95: 10, P99: 20}}},
+		}}
+	_, _, reasons := run.capacity(r)
+	joined := strings.Join(reasons, "\n")
+	if !strings.Contains(joined, "1 個 (actor, 操作) 超過 SLO") || !strings.Contains(joined, "actor 7 cast_attack p95=40.0/p99=300.0") {
+		t.Fatalf("應報出 actor 7 的 p99 違規且不含樣本不足者: %v", reasons)
+	}
+}

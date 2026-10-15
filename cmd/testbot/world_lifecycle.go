@@ -315,6 +315,7 @@ type actorOpSummary struct {
 	Timeouts int64   `json:"timeouts"`
 	P50      float64 `json:"p50_ms"`
 	P95      float64 `json:"p95_ms"`
+	P99      float64 `json:"p99_ms"`
 	Max      float64 `json:"max_ms"`
 }
 
@@ -462,7 +463,7 @@ func (d *detailStats) actorReports() []actorReport {
 		r := actorReport{actorStat: *a, Ops: map[string]actorOpSummary{}}
 		for op, m := range a.ops {
 			rep := m.report(0)
-			r.Ops[op] = actorOpSummary{Success: rep.Success, Errors: rep.Errors, Timeouts: rep.Timeouts, P50: rep.Latency.P50, P95: rep.Latency.P95, Max: rep.Latency.Max}
+			r.Ops[op] = actorOpSummary{Success: rep.Success, Errors: rep.Errors, Timeouts: rep.Timeouts, P50: rep.Latency.P50, P95: rep.Latency.P95, P99: rep.Latency.P99, Max: rep.Latency.Max}
 		}
 		for _, am := range a.minutes {
 			r.Minutes = append(r.Minutes, *am)
