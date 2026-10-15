@@ -2,6 +2,7 @@ package system
 
 import (
 	"math/rand"
+	"sort"
 
 	"github.com/l1jgo/server/internal/world"
 )
@@ -25,6 +26,83 @@ type NpcSpawnRule struct {
 	LocY2         int32
 	AvoidPC       bool
 	RespawnScreen bool
+	// NearSpawn 對應 spawnlist.near_spawn（Java SpawnTable → setSpawnType(SPAWN_TYPE_PC_AROUND)）。
+	// 只影響再生（FindNpcRespawnPoint）；初次配置 Java 以 _initSpawn 無條件走一般生成。
+	NearSpawn bool
+}
+
+// javaPCAroundDistance 對應 Java L1Spawn.PC_AROUND_DISTANCE = 30。
+const javaPCAroundDistance int32 = 30
+
+// javaNearSpawnTryLimit 對應 Java L1Spawn.doSpawn 的 while (tryCount <= 50)。
+const javaNearSpawnTryLimit = 51
+
+// FindNpcRespawnPoint 再生用生成點。near_spawn 時對齊 Java L1Spawn.doSpawn（SPAWN_TYPE_PC_AROUND，
+// 非 _initSpawn）：
+//  1. 收集同地圖玩家（Java getAllPlayers 只比 mapId，不排除死亡／隱身；Go 另以 ShowID 隔離副本）。
+//     沒有玩家 → 「フロアにPCがいなければ通常の出現方法」，走 FindNpcSpawnPoint。
+//  2. 隨機挑一名玩家，以 L1Location.randomLocation(PC_AROUND_DISTANCE=30, false) 在其周邊取點。
+//  3. 候選點需在地圖內且可通行（Java isInMap && isPassable），Go 另要求格子未被佔用；不合格則重挑玩家，
+//     最多 51 次（tryCount <= 50）。
+//  4. 合格後若 avoid_pc（Java L1MonsterInstance && !isRespawnScreen）且畫面內有玩家，Java 排程 3 秒後
+//     重試並 return；Go 回傳 (x, y, false) 表示「本次不生成，稍後重試」，呼叫端據此延後。
+//
+// Java 在 51 次都不合格時直接用最後一個候選點生成（可能在牆內）；Go 改走 FindNpcSpawnPoint，屬保留差異。
+// 非 near_spawn 的規則直接等同 FindNpcSpawnPoint。
+func FindNpcRespawnPoint(rule NpcSpawnRule, ws *world.State, maps npcSpawnMap, excludeID int32, showID int32, rng *rand.Rand) (int32, int32, bool) {
+	if !rule.NearSpawn || ws == nil {
+		return FindNpcSpawnPoint(rule, ws, maps, excludeID, rng)
+	}
+	players := playersOnMapInShow(ws, rule.MapID, showID)
+	if len(players) == 0 {
+		return FindNpcSpawnPoint(rule, ws, maps, excludeID, rng)
+	}
+	for try := 0; try < javaNearSpawnTryLimit; try++ {
+		pc := players[randIntn(rng, len(players))]
+		x, y := randomLocationLikeJava(pc.X, pc.Y, rule.MapID, javaPCAroundDistance, maps, rng)
+		if maps != nil && (!maps.IsInMap(rule.MapID, x, y) || !maps.IsPassablePoint(rule.MapID, x, y)) {
+			continue
+		}
+		if ws.IsOccupied(x, y, rule.MapID, excludeID) {
+			continue
+		}
+		if rule.AvoidPC && len(ws.GetNearbyPlayersInShow(x, y, rule.MapID, 0, showID)) > 0 {
+			// Java: 画面内にPCが居て出現できない場合は、3秒後にスケジューリングしてやり直し
+			return x, y, false
+		}
+		return x, y, true
+	}
+	return FindNpcSpawnPoint(rule, ws, maps, excludeID, rng)
+}
+
+// playersOnMapInShow 對應 Java 的 getAllPlayers() 依 mapId 篩選，另加 Go ShowID 隔離。
+func playersOnMapInShow(ws *world.State, mapID int16, showID int32) []*world.PlayerInfo {
+	var players []*world.PlayerInfo
+	ws.AllPlayers(func(p *world.PlayerInfo) {
+		if p.MapID == mapID && p.ShowID == showID {
+			players = append(players, p)
+		}
+	})
+	sort.Slice(players, func(i, j int) bool { return players[i].SessionID < players[j].SessionID })
+	return players
+}
+
+// randomLocationLikeJava 對應 L1Location.randomLocation(base, min=0, max, false)：
+// 在 [x-max, x+max]×[y-max, y+max]（Java 另裁到地圖邊界；Go 以 IsInMap 判斷）內均勻取點，
+// 取到地圖內可通行的點即回傳；min=0 時試行上限為 40 * amax / (amax - 0) = 40，用完回傳基準點本身。
+func randomLocationLikeJava(baseX, baseY int32, mapID int16, maxDist int32, maps npcSpawnMap, rng *rand.Rand) (int32, int32) {
+	if maxDist <= 0 {
+		return baseX, baseY
+	}
+	span := int(maxDist*2 + 1)
+	for trial := 0; trial < 40; trial++ {
+		x := baseX - maxDist + int32(randIntn(rng, span))
+		y := baseY - maxDist + int32(randIntn(rng, span))
+		if maps == nil || (maps.IsInMap(mapID, x, y) && maps.IsPassablePoint(mapID, x, y)) {
+			return x, y
+		}
+	}
+	return baseX, baseY
 }
 
 // FindNpcSpawnPoint 依 yiwei L1Spawn 的順序抽候選點，並額外保證不進牆、不重疊。
@@ -101,6 +179,7 @@ func NpcSpawnRuleFromNpc(npc *world.NpcInfo) NpcSpawnRule {
 		LocY2:         npc.SpawnLocY2,
 		AvoidPC:       npc.SpawnAvoidPC,
 		RespawnScreen: npc.SpawnScreen,
+		NearSpawn:     npc.SpawnNear,
 	}
 }
 
@@ -121,6 +200,7 @@ func ApplyNpcSpawnRule(npc *world.NpcInfo, rule NpcSpawnRule) {
 	npc.SpawnLocY2 = rule.LocY2
 	npc.SpawnAvoidPC = rule.AvoidPC
 	npc.SpawnScreen = rule.RespawnScreen
+	npc.SpawnNear = rule.NearSpawn
 }
 
 func randomSpawnCandidate(rule NpcSpawnRule, rng *rand.Rand) (int32, int32) {
