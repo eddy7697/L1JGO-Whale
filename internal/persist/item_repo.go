@@ -187,9 +187,9 @@ func saveInventoryTx(ctx context.Context, tx pgx.Tx, charID int32, inv *world.In
 		}
 		batch.Queue(insertInventoryItemSQL, inventoryItemArgs(charID, item, equipSlot)...)
 	}
-	// Close consumes every result, reports errors anywhere in the batch, and
-	// releases the connection before checkpointing. The caller rolls back the
-	// entire transaction (including other participants) on any failure.
+	// Close consumes every result and reports errors before checkpointing.
+	// The connection stays in this transaction; the caller rolls back all
+	// participants on any failure.
 	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
 		return err
 	}

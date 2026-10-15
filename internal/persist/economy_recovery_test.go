@@ -2,12 +2,14 @@ package persist
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/l1jgo/server/internal/world"
 )
@@ -158,14 +160,16 @@ func TestEconomyRecoveryPostgresRoundTrip(t *testing.T) {
 		if err != nil || len(rows) != world.MaxInventorySize {
 			t.Fatalf("full inventory: %d rows, %v", len(rows), err)
 		}
+		seen := make(map[int32]bool, len(rows))
 		for _, row := range rows {
 			want := inventory.FindByObjectID(row.ObjID)
-			if want == nil || row.ItemID != want.ItemID || row.Count != want.Count ||
+			if seen[row.ObjID] || want == nil || row.ItemID != want.ItemID || row.Count != want.Count ||
 				row.EnchantLvl != int16(want.EnchantLvl) || row.Identified != want.Identified ||
 				row.ChargeCount != want.ChargeCount || row.LastUsedAt != want.LastUsedAt ||
 				row.Accessory != want.Accessory || row.Equipped != want.Equipped {
 				t.Fatalf("batch row changed: %+v, want %+v", row, want)
 			}
+			seen[row.ObjID] = true
 			if row.ObjID == last.ObjectID && row.EquipSlot != int16(world.SlotRing1) {
 				t.Fatalf("copied equipment lost slot: %+v", row)
 			}
@@ -183,8 +187,9 @@ func TestEconomyRecoveryPostgresRoundTrip(t *testing.T) {
 			err := items.SaveInventoryMutation(ctx,
 				InventorySnapshot{CharID: 102, Inventory: inv(102, 300)},
 				InventorySnapshot{CharID: 101, Inventory: inventory})
-			if err == nil {
-				t.Fatal("accepted failing batch")
+			var constraintError *pgconn.PgError
+			if !errors.As(err, &constraintError) || constraintError.Code != "23514" || constraintError.ConstraintName != "fail_batch" {
+				t.Fatalf("want injected check violation, got %v", err)
 			}
 			var rows, saved int
 			if err := pool.QueryRow(ctx, `SELECT count(*) FROM character_items`).Scan(&rows); err != nil {
