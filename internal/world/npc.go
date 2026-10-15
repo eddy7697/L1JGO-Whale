@@ -1,6 +1,9 @@
 package world
 
-import "sync/atomic"
+import (
+	"github.com/l1jgo/server/internal/data"
+	"sync/atomic"
+)
 
 // npcIDCounter generates unique NPC object IDs.
 // Starts at 200_000_000 to avoid collision with character DB IDs.
@@ -109,8 +112,19 @@ type NpcInfo struct {
 	SpawnLocY2   int32
 	SpawnAvoidPC bool
 	SpawnScreen  bool
+	SpawnNear    bool // spawnlist.near_spawn：再生時靠近同地圖玩家（Java L1Spawn SPAWN_TYPE_PC_AROUND）
 
 	// State
+	// A static Java slot may respawn even when both delays are zero. Legacy
+	// dynamic/extra NPCs continue to use positive RespawnDelay as the opt-in.
+	RespawnRandom       bool
+	RespawnMinDelay     int
+	RespawnMaxDelay     int
+	RespawnPending      bool // sample delay after corpse decay, like Java onDecay
+	SpawnTime           *data.SpawnTime
+	SpawnWaitingForTime bool
+	SpawnInitialPending bool
+
 	Dead               bool
 	DeleteTimer        int  // ticks until S_RemoveObject is sent (Java: NPC_DELETION_TIME, default 10s = 50 ticks)
 	RespawnTimer       int  // ticks remaining until respawn
@@ -124,9 +138,9 @@ type NpcInfo struct {
 	// CompanionHate 記錄寵物／召喚獸各自造成的仇恨（key=寵物或召喚獸物件 ID）。
 	// 其值已併入主人的 HateList，僅供經驗分配時拆分主人與寵物的份額（Java: CalcExp 以 L1PetInstance 個別計算）。
 	CompanionHate map[int32]int32
-	AttackTimer int              // ticks until next attack (cooldown)
-	MoveTimer   int              // ticks until next move towards target
-	StuckTicks  int              // consecutive ticks blocked by another entity (for stuck detection)
+	AttackTimer   int // ticks until next attack (cooldown)
+	MoveTimer     int // ticks until next move towards target
+	StuckTicks    int // consecutive ticks blocked by another entity (for stuck detection)
 
 	MobSkillUseCounts      map[int]int // mobskill act_no -> successful uses (Java: _skillUseCount)
 	MobSkillDelayTicks     map[int]int // mobskill act_no -> remaining reuseDelay ticks

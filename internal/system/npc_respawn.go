@@ -1,6 +1,7 @@
 package system
 
 import (
+	"math/rand"
 	"time"
 
 	coresys "github.com/l1jgo/server/internal/core/system"
@@ -13,9 +14,11 @@ import (
 // Flow: NPC dies → DeleteTimer counts down → send S_RemoveObject →
 // RespawnTimer counts down → respawn at spawn point. Phase 2 (Update).
 type NpcRespawnSystem struct {
-	world *world.State
-	maps  *data.MapDataTable
-	deps  *handler.Deps
+	world       *world.State
+	maps        *data.MapDataTable
+	deps        *handler.Deps
+	gameSeconds func() int
+	rng         *rand.Rand
 }
 
 func NewNpcRespawnSystem(ws *world.State, maps *data.MapDataTable, deps *handler.Deps) *NpcRespawnSystem {
@@ -25,7 +28,13 @@ func NewNpcRespawnSystem(ws *world.State, maps *data.MapDataTable, deps *handler
 func (s *NpcRespawnSystem) Phase() coresys.Phase { return coresys.PhaseUpdate }
 
 func (s *NpcRespawnSystem) Update(_ time.Duration) {
+	now := s.currentGameSeconds()
 	for _, npc := range s.world.NpcList() {
+		if npc.SpawnTime != nil && npc.SpawnTime.DeleteAtEnd && !npc.SpawnTime.Includes(now) &&
+			(!npc.Dead || npc.DeleteTimer > 0) {
+			s.expireTimedNpc(npc)
+			continue
+		}
 		if !npc.Dead {
 			continue
 		}
@@ -34,16 +43,30 @@ func (s *NpcRespawnSystem) Update(_ time.Duration) {
 		if npc.DeleteTimer > 0 {
 			npc.DeleteTimer--
 			if npc.DeleteTimer <= 0 {
-				// 屍體消失 — 從 AOI 網格移除 + 通知客戶端
-				s.world.NpcCorpseCleanup(npc)
-				nearby := s.world.GetNearbyPlayersInShow(npc.X, npc.Y, npc.MapID, 0, npc.ShowID)
-				rmData := handler.BuildRemoveObject(npc.ID)
-				handler.BroadcastToPlayers(nearby, rmData)
+				s.removeNpcAppearance(npc)
+				if npc.RespawnPending {
+					s.prepareRespawn(npc, now)
+				}
 			}
 			continue // 等刪除階段完成才開始重生計時
 		}
 
 		// Phase 2: Respawn timer
+		if npc.RespawnPending {
+			s.prepareRespawn(npc, now)
+		}
+		// Java allows an already scheduled spawn to cross the end when deletion
+		// is disabled. With deletion enabled, avoid a transient off-hours spawn.
+		if (npc.SpawnWaitingForTime || (npc.RespawnTimer > 0 && npc.SpawnTime != nil && npc.SpawnTime.DeleteAtEnd)) && !npc.SpawnTime.Includes(now) {
+			npc.RespawnTimer = 0
+			npc.SpawnWaitingForTime = true
+			continue
+		}
+		if npc.SpawnWaitingForTime {
+			npc.SpawnWaitingForTime = false
+			s.respawnNpc(npc)
+			continue
+		}
 		if npc.RespawnTimer > 0 {
 			npc.RespawnTimer--
 			if npc.RespawnTimer <= 0 {
@@ -55,13 +78,23 @@ func (s *NpcRespawnSystem) Update(_ time.Duration) {
 
 func (s *NpcRespawnSystem) respawnNpc(npc *world.NpcInfo) {
 	rule := NpcSpawnRuleFromNpc(npc)
-	spawnX, spawnY, ok := FindNpcSpawnPoint(rule, s.world, s.maps, npc.ID, nil)
+	// Java _initSpawn is false by the time any delayed SpawnTask runs,
+	// including the first appearance delayed by a time window.
+	spawnX, spawnY, ok := FindNpcRespawnPoint(rule, s.world, s.maps, npc.ID, npc.ShowID, s.rng)
 	if !ok {
 		npc.RespawnTimer = 25
+		if rule.NearSpawn {
+			npc.RespawnTimer = 15
+		} // Java retries visible near-spawns after 3s.
 		return
 	}
 
 	npc.Dead = false
+	npc.SpawnInitialPending = false
+	npc.SpawnWaitingForTime = false
+	npc.RespawnPending = false
+	npc.RespawnTimer = 0
+	npc.DeleteTimer = 0
 	npc.HP = npc.MaxHP
 	npc.MP = npc.MaxMP
 	npc.X = spawnX
@@ -104,7 +137,7 @@ func (s *NpcRespawnSystem) respawnNpc(npc *world.NpcInfo) {
 	}
 
 	// 群體隊長重生：重新生成隊員（Java: L1MobGroupSpawn.doSpawn）
-	if npc.MobGroupID > 0 && s.deps.MobGroups != nil && s.deps.Npcs != nil {
+	if npc.MobGroupID > 0 && s.deps != nil && s.deps.MobGroups != nil && s.deps.Npcs != nil {
 		group := s.deps.MobGroups.Get(npc.MobGroupID)
 		if group != nil {
 			s.respawnMobGroup(npc, group)
@@ -145,6 +178,7 @@ func (s *NpcRespawnSystem) respawnMobGroup(leader *world.NpcInfo, group *data.Mo
 			}
 
 			mob := s.createMinion(mTmpl, mx, my, leader)
+			mob.GroupInfo = groupInfo
 			s.world.AddNpc(mob)
 			if s.maps != nil {
 				s.maps.SetImpassable(mob.MapID, mob.X, mob.Y, true)

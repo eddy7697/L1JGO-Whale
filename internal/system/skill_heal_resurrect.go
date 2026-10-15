@@ -216,6 +216,9 @@ func (s *SkillSystem) resurrectNpcWithHP(npc *world.NpcInfo, hp int32) bool {
 	if npc == nil || !npc.Dead || npc.Impl == "L1Tower" || s.isNpcCantResurrect(npc) {
 		return false
 	}
+	if npc.SpawnInitialPending || (npc.SpawnTime != nil && npc.SpawnTime.DeleteAtEnd && !npc.SpawnTime.Includes(world.GameTimeNow().Seconds())) {
+		return false
+	}
 	if hp <= 0 {
 		hp = 1
 	}
@@ -223,6 +226,8 @@ func (s *SkillSystem) resurrectNpcWithHP(npc *world.NpcInfo, hp int32) bool {
 	npc.HP = hp
 	npc.DeleteTimer = 0
 	npc.RespawnTimer = 0
+	npc.RespawnPending = false
+	npc.SpawnWaitingForTime = false
 	npc.AggroTarget = 0
 	npc.HateList = nil
 	npc.CompanionHate = nil

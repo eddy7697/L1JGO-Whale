@@ -197,6 +197,14 @@ func run() error {
 		return fmt.Errorf("load GM spawn list: %w", err)
 	}
 	spawnList = gmSpawns.Entries()
+	spawnTimes, err := data.LoadSpawnTimes("data/yaml/spawn_time_list.yaml")
+	if err != nil {
+		return fmt.Errorf("load spawn times: %w", err)
+	}
+	for _, id := range data.ApplySpawnTimes(spawnList, spawnTimes) {
+		log.Warn("限時生成規則沒有對應的啟用 mob 點位", zap.Int32("spawn_id", id))
+	}
+	printStat("限時生成規則", len(spawnTimes))
 	gmConfig, err := data.LoadGMCommandConfig("data/xml/GmCommands/GMCommands.xml")
 	if err != nil {
 		return fmt.Errorf("load GM command config: %w", err)
@@ -955,6 +963,8 @@ func loadInnRooms(ctx context.Context, innRepo *persist.InnRepo) (map[int32]map[
 
 // spawnNpcs creates NPC instances from spawn list and adds them to world state.
 // sprTable may be nil (speeds fall back to YAML template values).
+// Deprecated: the startup path uses spawnNpcsSafe, which applies time windows
+// and the Java respawn policy. This legacy helper has no callers.
 func spawnNpcs(ws *world.State, npcTable *data.NpcTable, spawns []data.SpawnEntry, maps *data.MapDataTable, sprTable *data.SprTable, mobGroups *data.MobGroupTable, log *zap.Logger) int {
 	total := 0
 	for _, spawn := range spawns {

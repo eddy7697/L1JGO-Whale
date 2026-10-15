@@ -917,10 +917,15 @@ func (s *State) AllPlayers(fn func(*PlayerInfo)) {
 
 // AddNpc registers an NPC in the world.
 func (s *State) AddNpc(npc *NpcInfo) {
-	s.npcs[npc.ID] = npc
-	s.npcList = append(s.npcList, npc)
+	s.AddPendingNpc(npc)
 	s.npcAoi.Add(npc.ID, npc.X, npc.Y, npc.MapID)
 	s.entity.Occupy(npc.MapID, npc.X, npc.Y, npc.ID)
+}
+
+// AddPendingNpc retains a spawn slot without making it visible or occupied.
+func (s *State) AddPendingNpc(npc *NpcInfo) {
+	s.npcs[npc.ID] = npc
+	s.npcList = append(s.npcList, npc)
 }
 
 // GetNpc returns an NPC by its object ID.

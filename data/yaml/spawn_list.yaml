@@ -1,5 +1,5 @@
 # L1JTW spawnlist + spawnlist_npc; regenerate with sqlconv spawnjava.
-# count=0 excluded; min/max/near_spawn retained for audit 2-5 (runtime uses respawn_delay).
+# count=0 excluded; min/max control randomized respawn; near_spawn applies to delayed spawns.
 
 spawns:
     - id: 62063

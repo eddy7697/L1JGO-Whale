@@ -816,9 +816,7 @@ func handleNpcDeath(npc *world.NpcInfo, killer *world.PlayerInfo, nearby []*worl
 	}
 
 	// 設定重生計時器（ticks: delay_seconds * 5，200ms tick）
-	if npc.RespawnDelay > 0 && !npc.IsMinion {
-		npc.RespawnTimer = npc.RespawnDelay * 5
-	}
+	npc.QueueRespawn()
 
 	deps.Log.Info(fmt.Sprintf("NPC 被擊殺  擊殺者=%s  NPC=%s  經驗=%d", killer.Name, npc.Name, expGain))
 
