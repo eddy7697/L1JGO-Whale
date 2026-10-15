@@ -97,7 +97,7 @@ func (s *GMSpawnStore) Lookup(id int32) (entry SpawnEntry, found, legacy bool) {
 		return
 	}
 	entries := s.Entries()
-	for _, src := range []string{"npc", "mob", ""} {
+	for _, src := range []string{"npc", "mob", "extra", ""} {
 		for _, e := range entries {
 			if e.ID == id && e.Source == src {
 				return e, true, false

@@ -13,11 +13,18 @@ import (
 type capturePolymorphManager struct {
 	skillName        string
 	directPolyItemID int32
+	undoCalls        int
+	gmUndoCalls      int
+	awakeUndoCalls   int
 }
 
 func (m *capturePolymorphManager) DoPoly(_ *world.PlayerInfo, _ int32, _ int, _ int) {}
 
-func (m *capturePolymorphManager) UndoPoly(_ *world.PlayerInfo) {}
+func (m *capturePolymorphManager) UndoPoly(_ *world.PlayerInfo) { m.undoCalls++ }
+
+func (m *capturePolymorphManager) GMUndoPoly(_ *world.PlayerInfo) { m.gmUndoCalls++ }
+
+func (m *capturePolymorphManager) UndoAwakePoly(_ *world.PlayerInfo) { m.awakeUndoCalls++ }
 
 func (m *capturePolymorphManager) UsePolyScroll(_ *l1net.Session, _ *world.PlayerInfo, _ *world.InvItem, _ string) {
 }

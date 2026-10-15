@@ -61,13 +61,13 @@
 | 1-16 | 組隊經驗分配 | `CalcExp` 隊伍加成與分配；善惡依仇恨分配 | 新增 `distributeNpcExpLikeJava`（`system/calc_exp.go`）：非隊員依仇恨領走；隊伍份額乘王族隊長 5.9%、每位可見隊員 4% 後依等級平方分給 killer 與可見隊員；善惡依玩家本人仇恨比例分配；寵物／召喚獸仇恨另記於 `NpcInfo.CompanionHate`（`AddCompanionHate`），寵物依自身仇恨份額取得經驗（乘 `exp_rate` 與 Go 額外的 `pet_exp_rate`），召喚獸份額依 Java 不發放；移除寵物擊殺時重複的整份經驗 | 完成 | 單元測試 `TestNpcExpSplitsByHateAndLawfulLikeJava`、`TestPartyExpDistributionLikeJava`、`TestPetAndSummonHateSharesLikeJava`。Go 的 `knownsObject` 以 `GetNearbyPlayersInShow` 近似 |
 | 1-17 | 屬性衍生公式 | `CalcStat.calcAc`（DEX/等級 → AC）、`calcStatMr`（WIS → MR） | 新增 `CalcAcLikeJava`、`CalcStatMrLikeJava`、`CalcBaseMrLikeJava`（職業值 + 精神 + 等級/2）與 `ResetBaseAC`／`ResetBaseMR`（`system/calc_stat.go`，以 `PlayerInfo.BaseAC`／`BaseMR` 差值疊加）；進入世界、升級、GM `.level`、洗點、51 級配點、萬能藥、裝備與 buff 改變精神時重算，MR 改變時送 `S_SPMR` | 待驗證 | 第八節 V-8。公式由 `TestCalcAcLikeJava` 等測試鎖定；客戶端顯示與戰鬥平衡需實機確認 |
 | 1-18 | 掉落倍率 | 乘全域倍率 × 地圖 `drop_rate`；`drop_item` 表單品倍率 | `GiveDrops` 機率改為 chance × `drop_rate` × 地圖 `drop_rate` × 單品 `drop_rate`，數量 min/max 乘單品 `drop_amount`；新增 `data/yaml/drop_item.yaml`（自 Java `drop_item` 轉出 76 筆，目前皆 1）與 `data.DropItemTable`，`sqlconv dropitem` 可重轉 | 完成 | 單元測試 `TestJavaGiveDropsAppliesMapAndItemRates`。保留差異：Java 查無地圖回 0，Go `map_list.yaml` 仍有缺漏地圖故查無時視為 1；`MonsterAmount` 屬生怪數量不在本項 |
-| 1-19 | 生怪資料不一致 | `spawnlist` | `spawn_list.yaml` 與 Java DB 不符（例：45005 青蛙 Java 93 筆、Go 0 筆） | 待辦 | 需整批核對 |
+| 1-19 | 生怪資料不一致 | `spawnlist`／`spawnlist_npc` | 已依現行 Java DB 重建 6,744 筆 mob＋2,349 筆 npc，原始 ID／欄位逐列比對；青蛙為 46 個啟用點／95 隻。另以 extra 保留 54 筆 Go 專屬內容及副本入口 | 待驗證 | `5d24cc7`；重匯工具、快照／入口／GM 查詢測試通過，見 V-19 與 `JAVA_SPAWN_HANDOFF.md`。更正原 93 筆為 88 筆原始／46 啟用；2-5 排程未實作，extra 屬保留差異 |
 | 1-20 | 料理製作 | 24 道、Lv1–3；五本書提供選單 index 0–4，無另設書本等級限制；營火 gfx 5943（1160）；90/5/5 普通／特級／失敗 | 已接 C_USE_ITEM 製作路由、24 道完整多材料配方、營火／負重／材料檢查、三秒冷卻、機率與動畫；修正選單封包，製作不發食用 buff；柴火生前方營火 10 分鐘，背包拒收時成品落地 | 待驗證 | `52718bf`；24 道機率邊界／100 個 roll 分布、封包、扣料、冷卻、營火方向／隔離／到期與成品落地回歸通過；食用效果沿用，見 V-16 |
 | 1-21 | PK 扣業 | 無此行為 | `system/pvp.go` 已移除 PK 扣 100 karma | 完成 | 2026-10-14 使用者拍板對齊；`pk_parity_test.go` |
 | 1-22 | PK 懲罰（地獄） | `L1PcHellMonitor`：PK 達 10 次關進地圖 666 倒數；`C_Restart` 依 hellTime 重生 | 新增 `system/pk_hell.go`：PK 達門檻 `BeginHell(true)` 依 Java 公式設秒數（≤門檻 300 秒，之後每次 +300）、傳送 666 (32701,32777) 並送 552；`PvPSystem.Update` 每秒倒數、死亡不倒數，歸零傳回火田村回城點；重生（`death.go`）與進入世界續算並送 637；`hell_time` 欄位持久化（migration 038） | 待驗證 | 第八節 V-9。倒數／傳送／門檻由 `pk_parity_test.go` 鎖定；紅字訊息與地獄地圖落點需實機確認 |
 | 1-23 | 登入與在線狀態 | `C_AuthLogin` 在 DB online=1 時回 7、不踢舊；357 只用於 DB 離線但記憶體仍在線的例外路徑；啟動重設與在線上限 | 已補啟動重設、帳號持有者、原子登記、斷線重試、上限及選角保護，詳見 `docs/LOGIN_ONLINE_STATE.md` | 完成 | `89f2e10`；已通過 build／vet／完整測試與 Claude 審查，合併回本機 `master` |
 | 1-24 | 盟屋拍賣結算 | 訊息 524/527/528；無人得標延後 5 天；依盟主 ID 更新血盟 houseId；重設 onSale/tax_deadline | 四種結算、線上／離線退款與持久化所有權、預設 10 天稅期；出價／退款／結標以交易保護，成功後才改記憶體與通知 | 待驗證 | `0272900`；自動化與隔離 PostgreSQL 回歸通過，實機 V-17；交接 `JAVA_AUCTION_HANDOFF.md`。盟屋收稅仍屬 2-7 |
-| 1-25 | 龍騎士覺醒 | 安塔瑞斯 +127 MaxHP/AC-12；法利昂 MR+30 四屬性+30；巴拉卡斯六屬性+5；變身 6894；每 4 秒扣 8 MP，扣後低於 0 才解除；再施放解除 | 三種數值、無到期覺醒、技能／變身限制、死亡保留與暫停扣 MP、重登清除及舊版 buff 排除；清除既有 67 計時 | 待驗證 | `e38da39`、`73664b4`；實機 V-18。死亡時 GM 清除多送外觀封包、GM undopoly 守衛差異另列 `JAVA_AWAKENING_HANDOFF.md` 待辦，實機通過不代表這兩項已修 |
+| 1-25 | 龍騎士覺醒 | 安塔瑞斯 +127 MaxHP/AC-12；法利昂 MR+30 四屬性+30；巴拉卡斯六屬性+5；變身 6894；每 4 秒扣 8 MP，扣後低於 0 才解除；再施放解除 | 三種數值、無到期覺醒、技能／變身限制、死亡保留與暫停扣 MP、重登清除及舊版 buff 排除；清除既有 67 計時；死亡 GM 清除不送外觀封包，GM 變身繞過限制但保留覺醒 | 待驗證 | `e38da39`、`73664b4`、`86f4a46`；實機 V-18。GM 邊界與既有震暈測試隨機失敗已修正，證據見 `JAVA_AWAKENING_HANDOFF.md`；Java 無 `.undopoly` 指令，Go 依其底層 GM 變身流程推導 |
 | 1-26 | 地面物品擁有者保護 | `L1ItemOwnerTimer` | `GroundItem.OwnerTicks` 由 `TickGroundItems` 倒數並清除 `OwnerID`；撿取時他人遇保護回 623；釣魚背包滿／超重改為停止釣魚並把魚丟地上保護 10 秒（Java `successFishing`）；玩家手動丟棄不再設擁有者（Java 亦無） | 完成 | `pk_parity_test.go`。Java 只有釣魚使用此計時器 |
 | 1-27 | 隱身後攻擊延遲 | `L1PcInvisDelay` 3 秒內不能攻擊／撿物／施法 | `PlayerInfo.InvisDelayTicks`（15 tick）：無所遁形術揭露自己、隱身中脫下隱身斗篷時啟動；期間近戰／遠攻／撿物忽略，施法僅允許 Java `CAST_WITH_INVIS` 清單（`system/invis_delay.go`）；撿物另補 Java 的隱身中不可撿取 | 完成 | `pk_parity_test.go`。2026-10-14 使用者拍板改為 Java 行為：隱身中近戰／遠攻／攻擊封包直接忽略且不解除隱身（`combat.go`），施法同 Java `isCastableStatus` 只允許 `CAST_WITH_INVIS` 清單、允許的技能不解除隱身（`skill.go`） |
 
@@ -79,7 +79,7 @@
 | 2-2 | 無限大戰 UB | `L1UltimateBattle`、`L1UbSpawn`、`L1UbPattern`、`UbTimeController`、`ub_*` 表、`C_ExitGhost`、`L1PcGhostMonitor`、NPC 動作 par/info/sco | 無 | 待辦 | |
 | 2-3 | 屠龍副本 | `L1DragonSlayer`：龍之鑰匙 → 龍門 → 地圖 1005/1011 三階段 → 隱藏之谷；`L1DragonPortalInstance` | `dragondoor_sys.go` 是另一套（雷歐門衛開橋）；`npc_list.yaml` 有 13 筆 `L1DragonPortal` 無處理 | 待辦 | |
 | 2-4 | Boss 循環生成 | `L1BossCycle`、`L1BossSpawn`、`BossCycle.xml`、`spawnlist_boss` | 無 | 待辦 | |
-| 2-5 | 限時生成 | `spawnlist_time`、`L1SpawnTime`；`near_spawn`；min/max 重生隨機；`spawn_type`、`delay_interval` | `data/npc.go:68-90` 只有單一 `respawn_delay` | 待辦 | |
+| 2-5 | 限時生成 | `spawnlist_time`、`L1SpawnTime`；`near_spawn`；min/max 重生隨機；`spawn_type`、`delay_interval` | 1-19 已保存原始 min/max／near_spawn，但執行期仍使用固定 `respawn_delay=max(min,max)`，限時與靠近玩家重生尚未接線 | 待辦 | 417 筆啟用 near_spawn；資料對齊不等於排程完成 |
 | 2-6 | 村莊系統 | `HomeTownTimeController`、`L1TownLocation`、`town` 表；NPC 動作 set/clear/ask/get/townscore；村莊稅；`TOWN_TELEPORT`（PacketBox 176）；`C_SendLocation` 0x30 | 只有 GM `.hometown daily/monthly`（`gmcommand_admin.go:463`）；`world/gametime.go` 無 onDayChanged listener；`shop.go:81-100` 無村莊稅 | 待辦 | |
 | 2-7 | 盟屋稅 | `HouseTaxTimeController` 欠稅收回送拍（10 萬底價、5 天）；管家 pay/payfee/expel/rem | `house_repo.go:69` `UpdateTaxDeadline` 從未被呼叫；管家只有 name/tel/upgrade/hall/agsell | 待辦 | |
 | 2-8 | 裝備觸發魔法 | `L1EquipSpell`、`equip_spell_def`、`weapon_spell`、`armor_spell`、`spell_scroll`、`character_item_spell` | 無 | 待辦 | |
@@ -171,7 +171,7 @@
 | 任務 | `data/yaml/quests.yaml` | 13 | `C_NPCAction` 內多條 | 待辦 |
 | 料理配方 | `handler/cooking.go` | 24 | 24（Lv1–3） | 完成（製作介面實測見 1-20／V-16） |
 | 回城點 | `scripts/world/respawn.lua` | 約 46 張地圖 | `getback` 398、`getback_restart` 215 | 待辦 |
-| 生怪 | `data/yaml/spawn_list.yaml` | 與 Java 不一致 | `spawnlist` | 待辦 |
+| 生怪 | `data/yaml/spawn_list.yaml`＋`spawn_extra_list.yaml` | Java 9,093 筆逐欄對齊，另保留 Go 專屬 54 筆 | `spawnlist`／`spawnlist_npc` | 待驗證（1-19／V-19） |
 | 物品欄位 | `data/item.go:276` | 缺 `delete_day`、`unit_type`、`cant_delete`、`can_seal`、`max_use_time`、`magicdmgmodifier`、`save_at_once`、`grade` | — | 待辦 |
 | NPC 欄位 | `data/npc.go` | 缺 `hpr`、`hprinterval` | — | 待辦 |
 | 寵物欄位 | `migrations/016_pets.sql` | 缺 `food` | — | 待辦 |
@@ -221,3 +221,4 @@ Java `altsettings` / `rates` / `charsettings` / `fights` 約 140 鍵，Go `confi
 | 2026-10-15 | 與 Claude 協作完成本輪 1-5、1-6、1-7、2-1：模擬戰計時／盟戰同意、寵物指定四類目標、精靈屬性選擇與重置及持久化。1-5 完成，其餘待客戶端驗證；實機清單獨立為 `JAVA_PARITY_LIVE_CHECKLIST.md`（保留 V-1～V-9，新增 V-10～V-12）。寵物完整戰鬥公式等剩餘差異另列待辦，不以實機通過視為已實作。 |
 | 2026-10-15 | 第二批與 Claude 協作完成 1-8、1-9、1-14、1-20 的伺服器實作：卷軸獨立路由與屬性傷害／飾品保存、七處旅館鑰匙及租房隔離、24 道料理與營火。新增 migration 040 與隔離 PostgreSQL 往返，實機項目 V-13～V-16 獨立列出，四項標待驗證；更正原「料理 Lv1–4」為 Java 實際 Lv1–3。 |
 | 2026-10-15 | 第三批與既有 Claude Code session 協作 1-24、1-25：盟屋拍賣四分支、金幣／所有權交易保存與出價失敗回滾；龍騎士三覺醒數值、6894、扣魔、再施放及死亡／重登生命週期。新增隔離 PostgreSQL 拍賣回歸與實機 V-17／V-18，兩項標待驗證；覺醒 GM 邊界剩餘差異另列交接待辦，2-7 收稅未實作。 |
+| 2026-10-15 | 第四批與同一 Claude Code session 協作：1-19 依現行 Java DB 完成兩表資料對齊與可重現匯入，獨立保留 54 筆 Go 專屬點位以免副本入口消失，新增 V-19；修正 1-25 死亡 GM 清除外觀封包與 GM 變身守衛，穩定既有震暈測試。1-19／1-25 保持待實機驗證；2-5 排程與第六節事件開關仍未完成。 |

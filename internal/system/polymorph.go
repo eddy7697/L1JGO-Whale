@@ -76,7 +76,9 @@ func (s *PolymorphSystem) DoPoly(player *world.PlayerInfo, polyID int32, duratio
 
 	// 龍騎士覺醒中不可變身為其他形態（Java C_ItemUSe.usePolyScroll/usePolyScale/usePolyPotion、
 	// C_NPCAction.poly/polyByKeplisha、L1ArmorSet.PolymorphEffect.giveEffect → S_ServerMessage 1384）。
-	if player.AwakeSkillID() != 0 && polyID != world.AwakePolyID {
+	// Java 的 1384 檢查都在呼叫端，L1PolyMorph.doPoly 本身沒有；GM .poly（L1Poly → MORPH_BY_GM）直接呼叫
+	// doPoly，因此 GM 來源不受覺醒守衛限制，只改外觀、覺醒狀態照舊。
+	if player.AwakeSkillID() != 0 && polyID != world.AwakePolyID && cause != data.PolyCauseGM {
 		if player.Session != nil {
 			handler.SendServerMessage(player.Session, 1384) // 目前狀態中無法變身。
 		}
@@ -107,7 +109,8 @@ func (s *PolymorphSystem) applyPoly(player *world.PlayerInfo, poly *data.Polymor
 
 	// 已有變身則先解除
 	if player.TempCharGfx > 0 {
-		s.UndoPoly(player)
+		// 內部覆蓋既有變身：Java L1PolyMorph.doPoly 無覺醒檢查，守衛由 DoPoly 依 cause 決定，此處走原始解除
+		s.undoPoly(player, true)
 	}
 
 	// 設定變身狀態
@@ -168,7 +171,7 @@ func (s *PolymorphSystem) UndoPoly(player *world.PlayerInfo) {
 	if player.TempCharGfx == 0 {
 		return // 未變身
 	}
-	// 覺醒外觀 6894 只能由覺醒解除（L1Awake.stop → undoPoly）還原；
+	// 覺醒外觀 6894 只能由覺醒解除（L1Awake.stop → undoPoly）或 GM 路徑還原；
 	// 其他解除路徑對齊 Java L1ArmorSet.PolymorphEffect.cancelEffect 回 1384 並保留外觀。
 	if player.AwakeSkillID() != 0 && player.TempCharGfx == world.AwakePolyID {
 		if player.Session != nil {
@@ -176,7 +179,30 @@ func (s *PolymorphSystem) UndoPoly(player *world.PlayerInfo) {
 		}
 		return
 	}
+	s.undoPoly(player, true)
+}
 
+// GMUndoPoly implements handler.PolymorphManager — GM 指令解除變身。
+// Java 沒有 .undopoly，GM 相關路徑（L1Poly → L1PolyMorph.doPoly、L1PolyMorph.undoPoly 直接呼叫）
+// 都沒有覺醒 1384 檢查，因此只還原外觀、不停止覺醒；覺醒仍持續扣 MP，之後 L1Awake.stop 不再變更外觀。
+func (s *PolymorphSystem) GMUndoPoly(player *world.PlayerInfo) {
+	if player.TempCharGfx == 0 {
+		return // 未變身
+	}
+	s.undoPoly(player, true)
+}
+
+// UndoAwakePoly implements handler.PolymorphManager — 對齊 Java L1Awake.undoPoly：
+// 覺醒解除時還原外觀，但 isDead() 時只改 tempCharGfx、不送 S_ChangeShape（復活時由重生流程重送外觀）。
+func (s *PolymorphSystem) UndoAwakePoly(player *world.PlayerInfo) {
+	if player.TempCharGfx == 0 {
+		return // 未變身
+	}
+	s.undoPoly(player, !player.Dead)
+}
+
+// undoPoly 共用的解除流程。broadcastShape=false 時不送 S_ChangeShape（Java undoPoly 的 !isDead 分支）。
+func (s *PolymorphSystem) undoPoly(player *world.PlayerInfo, broadcastShape bool) {
 	player.TempCharGfx = 0
 	player.PolyID = 0
 
@@ -188,10 +214,12 @@ func (s *PolymorphSystem) UndoPoly(player *world.PlayerInfo) {
 		}
 	}
 
-	// 廣播原始外觀
-	nearby := s.deps.World.GetNearbyPlayersInShow(player.X, player.Y, player.MapID, 0, player.ShowID)
-	for _, viewer := range nearby {
-		handler.SendChangeShape(viewer.Session, player.CharID, player.ClassID, player.CurrentWeapon)
+	// 廣播原始外觀（Java undoPoly：!isDead 才送 S_ChangeShape）
+	if broadcastShape {
+		nearby := s.deps.World.GetNearbyPlayersInShow(player.X, player.Y, player.MapID, 0, player.ShowID)
+		for _, viewer := range nearby {
+			handler.SendChangeShape(viewer.Session, player.CharID, player.ClassID, player.CurrentWeapon)
+		}
 	}
 
 	// 取消變身計時圖示

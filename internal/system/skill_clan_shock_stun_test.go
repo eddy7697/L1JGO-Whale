@@ -3632,6 +3632,9 @@ func TestSkillClanShockStunNpcCasterBroadcastsJavaActionGfx(t *testing.T) {
 }
 
 func TestSkillClanShockStunNpcCasterExistingBuffSendsJavaPacketsOnly(t *testing.T) {
+	// NPC 震暈成功率上限 90（shockStunNpcCasterProbability），未固定種子時約一成機率走失敗分支不送 4434；
+	// 與同檔其他測試一致固定種子，讓本測試只驗證「命中且已有 87」的封包行為。
+	rand.Seed(3)
 	ws := world.NewState()
 	target := addSkillTestPlayer(ws, &world.PlayerInfo{
 		SessionID: 1,

@@ -115,7 +115,8 @@ func (s *SkillSystem) stopAwake(player *world.PlayerInfo) {
 func (s *SkillSystem) onAwakeRemoved(player *world.PlayerInfo, skillID int32) {
 	player.AwakeMPTicks = 0
 	if s.deps.Polymorph != nil && player.TempCharGfx == world.AwakePolyID {
-		s.deps.Polymorph.UndoPoly(player)
+		// Java L1Awake.undoPoly：死亡時只改 tempCharGfx，不送 S_ChangeShape
+		s.deps.Polymorph.UndoAwakePoly(player)
 	}
 	s.sendAwakeStatPackets(player, skillID)
 }
