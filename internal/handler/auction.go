@@ -22,7 +22,7 @@ type AuctionManager interface {
 	GetEntriesForTown(npcX, npcY int32) []*persist.AuctionEntry
 	// GetEntry 取得指定小屋的拍賣記錄。
 	GetEntry(houseID int32) *persist.AuctionEntry
-	// PlaceBid 出價（含 WAL 保護）。
+	// PlaceBid 出價、扣款與前一競標者退款（同一資料庫交易）。
 	PlaceBid(sess *net.Session, player *world.PlayerInfo, houseID int32, amount int64) bool
 	// IsAlreadyBidding 檢查玩家是否已在其他拍賣中出價。
 	IsAlreadyBidding(charName string) bool

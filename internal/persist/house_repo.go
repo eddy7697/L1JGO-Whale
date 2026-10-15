@@ -14,6 +14,7 @@ type HouseState struct {
 	KeeperID           int32
 	IsPurchaseBasement bool
 	TaxDeadline        time.Time
+	OnSale             bool // 由 auction_board 是否存在推導，避免雙份狀態失同步
 }
 
 // HouseRepo 住宅持久化操作。
@@ -30,7 +31,8 @@ func NewHouseRepo(db *DB) *HouseRepo {
 func (r *HouseRepo) LoadAll(ctx context.Context) ([]HouseState, error) {
 	rows, err := r.db.Pool.Query(ctx,
 		`SELECT house_id, house_name, house_area, location,
-		        keeper_id, is_purchase_basement, tax_deadline
+		        keeper_id, is_purchase_basement, tax_deadline,
+		        EXISTS(SELECT 1 FROM auction_board a WHERE a.house_id=houses.house_id)
 		 FROM houses ORDER BY house_id`)
 	if err != nil {
 		return nil, err
@@ -41,7 +43,7 @@ func (r *HouseRepo) LoadAll(ctx context.Context) ([]HouseState, error) {
 	for rows.Next() {
 		var h HouseState
 		if err := rows.Scan(&h.HouseID, &h.HouseName, &h.HouseArea, &h.Location,
-			&h.KeeperID, &h.IsPurchaseBasement, &h.TaxDeadline); err != nil {
+			&h.KeeperID, &h.IsPurchaseBasement, &h.TaxDeadline, &h.OnSale); err != nil {
 			return nil, err
 		}
 		result = append(result, h)

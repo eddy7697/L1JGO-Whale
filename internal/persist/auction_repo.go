@@ -89,10 +89,15 @@ func (r *AuctionRepo) InsertAuction(ctx context.Context, e *AuctionEntry) error 
 	return err
 }
 
-// RefundOfflineGold 離線玩家退回金幣（直接 DB UPDATE）。
+// RefundOfflineGold 離線玩家退回金幣（物品 40308）。
 func (r *AuctionRepo) RefundOfflineGold(ctx context.Context, charID int32, amount int64) error {
-	_, err := r.db.Pool.Exec(ctx,
-		`UPDATE characters SET adena = adena + $1 WHERE id = $2`,
-		amount, charID)
-	return err
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err = creditAuctionGold(ctx, tx, charID, amount); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
