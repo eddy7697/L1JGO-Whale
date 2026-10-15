@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -542,5 +543,84 @@ func TestWorldDispatcherTracksMobMovement(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if _, _, _, ok := c.nearestMob(map[uint16]bool{56: true}); ok {
 		t.Fatal("死亡怪物不應被選為目標")
+	}
+}
+
+func TestWorldDeadPackDoesNotReviveNpc(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	npcPack := func(status byte) *ReceivedPacket {
+		return buildRaw(opPutObject, func(w *packet.Writer) {
+			w.WriteH(100)
+			w.WriteH(100)
+			w.WriteD(555)
+			w.WriteH(56)
+			w.WriteC(status)
+			w.WriteC(0)
+			w.WriteC(0)
+			w.WriteC(0)
+			w.WriteD(5)
+			w.WriteH(0)
+			w.WriteS("$59")
+		})
+	}
+	c.packets <- npcPack(0)
+	// handleNpcDeath：S_ACTION(8) 後緊接 SendNpcDeadPack（status 8）
+	c.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(555); w.WriteC(actionCodeDie) })
+	c.packets <- npcPack(actionCodeDie)
+	time.Sleep(20 * time.Millisecond)
+	if !c.npcDead(555) {
+		t.Fatal("屍體 pack 不應讓怪物復活")
+	}
+	// 正常重生 pack（status 0）才清除
+	c.packets <- npcPack(0)
+	time.Sleep(20 * time.Millisecond)
+	if c.npcDead(555) {
+		t.Fatal("重生 pack 應清除死亡狀態")
+	}
+}
+
+func TestWorldWaitOrStopReturnsStoppedWhenTargetDies(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	w := c.expect(predAttackBy(1001, 555, 18))
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		c.packets <- buildRaw(opWorldAction, func(x *packet.Writer) { x.WriteD(555); x.WriteC(actionCodeDie) })
+	}()
+	started := time.Now()
+	_, err := c.waitOrStop(w, 2*time.Second, func() bool { return c.npcDead(555) })
+	if !errors.Is(err, errStopped) {
+		t.Fatalf("目標死亡應提前結束: %v", err)
+	}
+	if time.Since(started) > time.Second {
+		t.Fatal("不應等到逾時")
+	}
+}
+
+func TestWorldTradeAddPredicatesDistinguishGoldAndItem(t *testing.T) {
+	gold := buildRaw(opTradeAdd, func(w *packet.Writer) { w.WriteC(0); w.WriteH(1); w.WriteS("金幣 (1000)"); w.WriteC(1) })
+	potion := buildRaw(opTradeAdd, func(w *packet.Writer) { w.WriteC(0); w.WriteH(2); w.WriteS("治癒藥水 (5)"); w.WriteC(1) })
+	otherPanel := buildRaw(opTradeAdd, func(w *packet.Writer) { w.WriteC(1); w.WriteH(1); w.WriteS("金幣 (1000)"); w.WriteC(1) })
+	pg, pi := predTradeAdd(0, "金幣"), predTradeAdd(0, "治癒藥水")
+	if !pg(gold) || pi(gold) {
+		t.Fatal("金幣封包只能滿足金幣等待者")
+	}
+	if !pi(potion) || pg(potion) {
+		t.Fatal("藥水封包只能滿足藥水等待者")
+	}
+	if pg(otherPanel) {
+		t.Fatal("對方側的金幣不應滿足自己側等待者")
+	}
+	// 經 dispatcher：單一金幣封包不得同時滿足兩個等待者
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	wg, wi := c.expect(pg), c.expect(pi)
+	c.packets <- gold
+	if _, err := c.wait(wg, time.Second); err != nil {
+		t.Fatalf("金幣等待者應命中: %v", err)
+	}
+	if _, err := c.wait(wi, 50*time.Millisecond); err != errTimeout {
+		t.Fatalf("藥水等待者不得被金幣封包滿足: %v", err)
 	}
 }

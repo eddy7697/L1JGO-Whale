@@ -179,6 +179,9 @@ func (c *worldClient) handle(rp *ReceivedPacket, recordAssets bool) {
 		if id == c.charID {
 			c.posX, c.posY = x, y
 			c.dead = false
+		} else if putObjectStatus(rp) == actionCodeDie {
+			// SendNpcDeadPack：屍體姿態（status 8），緊接在 S_ACTION(8) 之後，不是復活
+			c.deadNpcs[id] = true
 		} else {
 			delete(c.deadNpcs, id)
 		}
@@ -393,6 +396,46 @@ func (c *worldClient) wait(w *pktWaiter, timeout time.Duration) (*ReceivedPacket
 	case <-c.dispatchDone:
 		return nil, fmt.Errorf("%w: %v", errClientClosed, c.readErr)
 	}
+}
+
+// waitOrStop 等待封包，期間每 50ms 檢查 stop；stop 成立時回傳 errStopped（等待會被取消）。
+func (c *worldClient) waitOrStop(w *pktWaiter, timeout time.Duration, stop func() bool) (*ReceivedPacket, error) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case rp, ok := <-w.ch:
+			if !ok {
+				return nil, fmt.Errorf("%w: %v", errClientClosed, c.readErr)
+			}
+			return rp, nil
+		case <-tick.C:
+			if stop() {
+				c.cancel(w)
+				return nil, errStopped
+			}
+		case <-deadline.C:
+			c.cancel(w)
+			return nil, errTimeout
+		case <-c.dispatchDone:
+			return nil, fmt.Errorf("%w: %v", errClientClosed, c.readErr)
+		}
+	}
+}
+
+// errStopped：等待因外部條件（例如目標已死亡）提前結束。
+var errStopped = errors.New("等待提前結束")
+
+// putObjectStatus 讀 S_PUT_OBJECT 的 status 位元（gfx 之後第一個 C；NPC 屍體為 8）。
+func putObjectStatus(rp *ReceivedPacket) byte {
+	r := rp.NewReader()
+	_ = r.ReadH()
+	_ = r.ReadH()
+	_ = r.ReadD()
+	_ = r.ReadH()
+	return r.ReadC()
 }
 
 // fired 非阻塞檢查等待是否已命中（用於「拒絕回彈」類負面證據）。

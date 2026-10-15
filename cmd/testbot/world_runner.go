@@ -46,6 +46,7 @@ type worldRun struct {
 	hits, zeroDamage          atomic.Int64 // 近戰有效命中 / 無傷（MISS 或空揮）
 	destroyed, lowResource    atomic.Int64
 	interrupted               atomic.Int64 // 操作期間死亡被忽略的請求
+	targetLost                atomic.Int64 // 施法／攻擊受理後目標被他人擊殺
 	observerFallbacks         atomic.Int64 // observer 不在視野而改用自身證據的次數
 	homeReturns               atomic.Int64 // 死亡重生後以卷軸回家次數
 	shopPaid                  atomic.Int64 // 購買累計實際扣款
@@ -95,6 +96,11 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 		// 角色在操作期間死亡，伺服器依規則忽略請求：不計成功／失敗，另計 interrupted 並留事件
 		run.interrupted.Add(1)
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "interrupted", Detail: err.Error()})
+		return
+	case errors.Is(err, errTargetLost):
+		// 目標被同伴先殺死：不計成功／失敗，另計 target_lost，下一槽立刻換目標
+		run.targetLost.Add(1)
+		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "target_lost", Detail: err.Error()})
 		return
 	case errors.Is(err, errTimeout):
 		outcome, kind = outcomeTimeout, "timeout"
@@ -1188,6 +1194,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		AttackHits: run.hits.Load(), AttackZeroDamage: run.zeroDamage.Load(),
 		LootDestroyed: run.destroyed.Load(), ResourceExhaustedEvents: run.lowResource.Load(),
 		Interrupted: run.interrupted.Load(), ObserverFallbacks: run.observerFallbacks.Load(), HomeReturns: run.homeReturns.Load(),
+		TargetLost: run.targetLost.Load(),
 	}
 	if t := r.Totals; t.AttackHits+t.AttackZeroDamage > 0 && t.AttackZeroDamage*2 > t.AttackHits+t.AttackZeroDamage {
 		r.Uncovered = append(r.Uncovered, fmt.Sprintf("attack：無傷攻擊 %d 次佔多數（有效 %d），PvE 可能處於資源耗盡或目標無效，不得視為正常", t.AttackZeroDamage, t.AttackHits))

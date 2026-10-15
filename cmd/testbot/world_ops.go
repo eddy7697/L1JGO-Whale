@@ -246,6 +246,21 @@ func predSayFrom(senderID int32, marker string) func(*ReceivedPacket) bool {
 	}
 }
 
+// predTradeAdd：S_TRADEADDITEM [C panel][H gfx][S viewName][C bless]，以 panel＋物品基本名稱辨識。
+func predTradeAdd(panel byte, name string) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		if rp.Opcode() != opTradeAdd {
+			return false
+		}
+		r := rp.NewReader()
+		if r.ReadC() != panel {
+			return false
+		}
+		_ = r.ReadH()
+		return baseItemName(r.ReadS()) == name
+	}
+}
+
 func predRemoveObject(objID int32) func(*ReceivedPacket) bool {
 	return func(rp *ReceivedPacket) bool {
 		return rp.Opcode() == opWorldRemoveObj && rp.NewReader().ReadD() == objID
@@ -295,10 +310,13 @@ func (run *worldRun) opAttack(c *worldClient, targetID, tx, ty int32) (int32, er
 		c.cancel(w)
 		return 0, err
 	}
-	rp, err := c.wait(w, run.cfg.OpTimeout)
+	rp, err := c.waitOrStop(w, run.cfg.OpTimeout, func() bool { return c.isDead() || c.npcDead(targetID) })
 	if err != nil {
 		if c.isDead() {
 			return 0, fmt.Errorf("%w: 攻擊期間死亡", errInterrupted)
+		}
+		if errors.Is(err, errStopped) {
+			return 0, fmt.Errorf("%w: 目標 %d 已死亡", errTargetLost, targetID)
 		}
 		return 0, fmt.Errorf("等待攻擊受理: %w%s", err, c.recentMessages())
 	}
@@ -347,11 +365,18 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 		c.cancel(action)
 		return err
 	}
-	if _, err := c.wait(action, run.cfg.OpTimeout); err != nil {
+	// 目標被同伴先殺死（S_ACTION 8 / 屍體 pack）時立刻換目標，不空等逾時
+	if _, err := c.waitOrStop(action, run.cfg.OpTimeout, func() bool { return c.npcDead(targetID) }); err != nil {
+		if errors.Is(err, errStopped) {
+			return fmt.Errorf("%w: 目標 %d 已死亡", errTargetLost, targetID)
+		}
 		return fmt.Errorf("MP 已扣但未收到對目標 %d 的攻擊動作: %w%s", targetID, err, c.recentMessages())
 	}
 	return nil
 }
+
+// errTargetLost：受理後目標已被他人擊殺，無攻擊動作可收；不計成功也不計失敗，另計 target_lost。
+var errTargetLost = errors.New("目標已失效")
 
 // opCastHeal 對自己施放治癒：MP 減少 ＋ 自身 S_EFFECT（施法特效）；
 // observer 在視野內時另需收到施法動作 S_ACTION，不在視野（死亡／遠離）時記 observer_fallback。
@@ -1001,17 +1026,16 @@ func (run *worldRun) opTrade(init, resp *worldClient) error {
 			return fail(fmt.Errorf("%s 等待交易視窗: %w", c.label, err))
 		}
 	}
-	// 3. 加入金幣與物品：各自等自己側與對方側各兩筆
+	// 3. 加入金幣與物品：各自等自己側與對方側的「金幣」與「交易物品」各一筆。
+	// 兩個等待者的述詞必須不同（panel＋名稱），否則同一筆金幣封包會同時滿足兩者、未確認物品就送出 ACCEPT。
 	type panelWait struct{ w [2][2]*pktWaiter }
 	var waits [2]panelWait
+	goldName := run.names.nameOf(it.Gold)
+	itemName := run.names.nameOf(it.TradeItem)
 	for i, c := range pair {
 		for panel := 0; panel < 2; panel++ {
-			for n := 0; n < 2; n++ {
-				p := byte(panel)
-				waits[i].w[panel][n] = c.expect(func(rp *ReceivedPacket) bool {
-					return rp.Opcode() == opTradeAdd && rp.NewReader().ReadC() == p
-				})
-			}
+			waits[i].w[panel][0] = c.expect(predTradeAdd(byte(panel), goldName))
+			waits[i].w[panel][1] = c.expect(predTradeAdd(byte(panel), itemName))
 		}
 	}
 	for _, c := range pair {

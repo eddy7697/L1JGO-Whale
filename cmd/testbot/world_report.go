@@ -89,6 +89,7 @@ type worldTotals struct {
 	// ObserverFallbacks：observer 死亡／遠離時改以自身封包為證據的施法次數。
 	ObserverFallbacks int64 `json:"observer_fallbacks"`
 	HomeReturns       int64 `json:"home_returns"` // 死亡重生後以卷軸回出生點次數
+	TargetLost        int64 `json:"target_lost"`  // 受理後目標已被他人擊殺（不計成功／失敗）
 }
 
 func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {
