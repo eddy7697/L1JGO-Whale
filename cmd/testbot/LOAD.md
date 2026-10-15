@@ -58,3 +58,24 @@ JSON 欄位：`started_at`、`workload_started_at`（登入完成、warmup 開�
 set L1JGO_BOT_PASSWORD=...
 go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s -json out/load.json
 ```
+
+## world 情境（第一階段混合負載）
+
+`-load -scenario world -world-manifest <manifest.json>`：依 manifest 登入全部 actor，六種角色
+（pve／move／npc／trade／warehouse／social）各自以**獨立理想時間軸**排程，所有操作以伺服器封包為成功證據。
+舊 move／trade／warehouse／mixed 情境不受影響。`-world-manifest-example` 可輸出 schema v1 範例。
+
+- manifest 欄位與預設值見 `world_manifest.go`（`exampleWorldManifest`）。actor 的 `observer_index` 負責收移動／施法／聊天廣播；
+  trade／social 需 `partner_index`；npc／warehouse 需 `shop_npc`／`warehouse_npc`；move 可用 `bookmark_out`／`bookmark_home` 做書籤傳送。
+- 每連線單一 dispatcher goroutine 收包：先更新狀態、再分發給所有 `expect` 的等待者，observer 與 actor 不競爭讀取。
+- 排程：`scheduled_at` 時間軸獨立於操作完成時間；前一操作過長時略過槽位而不追趕，報告 `schedule.<role>` 的 offered／achieved／missed／idle 與 `lag.<op>`。
+- 節奏：移動 ≥ 200ms、近戰 ≥ 1300ms、施法 ≥ 1500ms、藥水 ≥ 1000ms，每連線 ≤ 20 pps（`pace`）。MP 不足記 `resource` 事件並改近戰 30 秒。
+- 資產：所有背包變動（含 warmup、掉落、消耗、商店、手續費）寫入 `<json>.events.ndjson`，報告含 `asset_aggregates`、`asset_checks`、每位 actor 的 `holdings`（背包與倉庫）。
+  商店購買以列表價＋戰爭稅 15%＋`npcs[].castle_tax_rate` 核對。PvE 背包超過起始格數＋`loot_cleanup_slack` 時以 C_DESTROY_ITEM 清理超出起始數量的掉落物。
+- 判定：`ok` 只代表無錯誤／逾時／斷線／溢出／資產不符；`capacity_status` 另要求必要操作 ≥ 20 個量測樣本、SLO（p95/p99）全數達標、
+  無資源耗盡、略過 ≤ 5%、閒置 ≤ 25%、每位 actor 活躍，且 warmup ≥ 5 分、量測 ≥ 20 分；不足者為 `incomplete`，不得宣稱通過。
+  `uncovered` 列出未設定或無樣本的操作（例如 `shop_sell` 未設定、無傷攻擊佔多數）。
+
+```
+go run ./cmd/testbot -load -scenario world -world-manifest bin/world-100.json -warmup 5m -duration 20m -json out/world-100.json
+```

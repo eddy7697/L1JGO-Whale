@@ -53,6 +53,7 @@ const (
 	scenarioTrade     = "trade"
 	scenarioWarehouse = "warehouse"
 	scenarioMixed     = "mixed"
+	scenarioWorld     = "world" // 由 world_runner.go 處理（-world-manifest）
 )
 
 // validateLoadConfig 檢查旗標組合；負載模式預設只允許 loopback。

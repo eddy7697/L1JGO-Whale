@@ -1,0 +1,979 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/l1jgo/server/internal/net/packet"
+)
+
+// 本檔定義 world 情境的每一種操作：送出真實封包，並以伺服器回應作為成功證據。
+// 所有等待都先 expect 再送出，避免回應先到而漏接。
+
+// ---- 封包建構 ----
+
+func (c *worldClient) sendMoveStep(heading byte) error {
+	x, y, _ := c.position()
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_MOVE)
+	w.WriteH(uint16(x))
+	w.WriteH(uint16(y))
+	w.WriteC(heading ^ 0x49)
+	return c.sendPkt(w)
+}
+
+func (c *worldClient) sendAttack(targetID, x, y int32) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_ATTACK)
+	w.WriteD(targetID)
+	w.WriteH(uint16(x))
+	w.WriteH(uint16(y))
+	return c.sendPkt(w)
+}
+
+// sendUseSpell 一般目標技能：[C row][C column][D targetID][H x][H y]。
+func (c *worldClient) sendUseSpell(skillID, targetID, x, y int32) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_USE_SPELL)
+	w.WriteC(byte((skillID - 1) / 8))
+	w.WriteC(byte((skillID - 1) % 8))
+	w.WriteD(targetID)
+	w.WriteH(uint16(x))
+	w.WriteH(uint16(y))
+	return c.sendPkt(w)
+}
+
+func (c *worldClient) sendUseItem(objID int32) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_USE_ITEM)
+	w.WriteD(objID)
+	return c.sendPkt(w)
+}
+
+// sendUseTeleportScroll：[D objID][H mapID][D bookmarkID]。
+func (c *worldClient) sendUseTeleportScroll(objID int32, mapID int16, bookmarkID int32) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_USE_ITEM)
+	w.WriteD(objID)
+	w.WriteH(uint16(mapID))
+	w.WriteD(bookmarkID)
+	return c.sendPkt(w)
+}
+
+func (c *worldClient) sendDrop(objID, count int32) error {
+	x, y, _ := c.position()
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_DROP)
+	w.WriteH(uint16(x))
+	w.WriteH(uint16(y))
+	w.WriteD(objID)
+	w.WriteD(count)
+	return c.sendPkt(w)
+}
+
+func (c *worldClient) sendPickup(objID, count int32) error {
+	x, y, _ := c.position()
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_GET)
+	w.WriteH(uint16(x))
+	w.WriteH(uint16(y))
+	w.WriteD(objID)
+	w.WriteD(count)
+	return c.sendPkt(w)
+}
+
+func (c *worldClient) sendChat(text string) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_CHAT)
+	w.WriteC(0)
+	w.WriteS(text)
+	return c.sendPkt(w)
+}
+
+func (c *worldClient) sendPartyInvite(targetID int32) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_WHO_PARTY)
+	w.WriteC(0)
+	w.WriteD(targetID)
+	return c.sendPkt(w)
+}
+
+func (c *worldClient) sendLeaveParty() error {
+	return c.sendPkt(packet.NewWriterWithOpcode(packet.C_OPCODE_LEAVE_PARTY))
+}
+
+func (c *worldClient) sendRestart() error {
+	return c.sendPkt(packet.NewWriterWithOpcode(packet.C_OPCODE_RESTART))
+}
+
+func (c *worldClient) sendDialog(objID int32) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_DIALOG)
+	w.WriteD(objID)
+	return c.sendPkt(w)
+}
+
+func (c *worldClient) sendAction(objID int32, action string) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_HACTION)
+	w.WriteD(objID)
+	w.WriteS(action)
+	return c.sendPkt(w)
+}
+
+// sendBuySell C_Result：[D npc][C type][H n]{[D id][D qty]}。type 0 買、1 賣、2 存、3 領。
+func (c *worldClient) sendBuySell(npcObjID int32, resultType byte, id, qty int32) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_BUY_SELL)
+	w.WriteD(npcObjID)
+	w.WriteC(resultType)
+	w.WriteH(1)
+	w.WriteD(id)
+	w.WriteD(qty)
+	return c.sendPkt(w)
+}
+
+func (c *worldClient) sendTradeAnswerW(yes bool) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_ATTR)
+	w.WriteH(252)
+	if yes {
+		w.WriteC(1)
+	} else {
+		w.WriteC(0)
+	}
+	return c.sendPkt(w)
+}
+
+func (c *worldClient) sendTradeAddW(objectID, count int32) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_ADD_XCHG)
+	w.WriteD(objectID)
+	w.WriteD(count)
+	return c.sendPkt(w)
+}
+
+// ---- 封包述詞 ----
+
+func predOpcode(op byte) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool { return rp.Opcode() == op }
+}
+
+func predMoveOf(charID int32) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		if rp.Opcode() != opMoveObject {
+			return false
+		}
+		id, _, _, _ := parseMoveObject(rp)
+		return id == charID
+	}
+}
+
+func predSelfPutObject(charID int32) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		if rp.Opcode() != opPutObject {
+			return false
+		}
+		_, _, id, _, _ := parsePutObjectHead(rp)
+		return id == charID
+	}
+}
+
+// predAttackBy：S_ATTACK [C action][D attacker][D target]。
+func predAttackBy(attackerID, targetID int32, action byte) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		if rp.Opcode() != opWorldAttack {
+			return false
+		}
+		r := rp.NewReader()
+		a := r.ReadC()
+		att := r.ReadD()
+		tgt := r.ReadD()
+		return a == action && att == attackerID && (targetID == 0 || tgt == targetID)
+	}
+}
+
+func predActionOf(objID int32) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		return rp.Opcode() == opWorldAction && rp.NewReader().ReadD() == objID
+	}
+}
+
+func predEffectOn(objID int32) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		return rp.Opcode() == opWorldEffect && rp.NewReader().ReadD() == objID
+	}
+}
+
+func predItemChange(objID int32) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		switch rp.Opcode() {
+		case opItemCount, opRemoveItem:
+			return rp.NewReader().ReadD() == objID
+		}
+		return false
+	}
+}
+
+func predMessage(ids ...uint16) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		if rp.Opcode() != opMessageCode {
+			return false
+		}
+		id, _ := parseMessageCode(rp)
+		for _, want := range ids {
+			if id == want {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+func predEquipSlot(objID int32, equipped bool) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		if rp.Opcode() != opWorldCharSync {
+			return false
+		}
+		r := rp.NewReader()
+		if r.ReadC() != 0x42 || r.ReadD() != objID {
+			return false
+		}
+		_ = r.ReadC()
+		return (r.ReadC() == 1) == equipped
+	}
+}
+
+func predSayFrom(senderID int32, marker string) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		if rp.Opcode() != opWorldSay {
+			return false
+		}
+		r := rp.NewReader()
+		_ = r.ReadC()
+		if r.ReadD() != senderID {
+			return false
+		}
+		return strings.Contains(r.ReadS(), marker)
+	}
+}
+
+func predRemoveObject(objID int32) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		return rp.Opcode() == opWorldRemoveObj && rp.NewReader().ReadD() == objID
+	}
+}
+
+// predGroundItemNamed：S_PUT_OBJECT 地面物（非自身、名稱符合）。
+func predGroundItemNamed(selfID int32, name string) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		if rp.Opcode() != opPutObject {
+			return false
+		}
+		_, _, id, _, n := parsePutObjectHead(rp)
+		return id != selfID && baseItemName(n) == name
+	}
+}
+
+// ---- 操作 ----
+
+// opMove 一步移動：observer 收到 S_MOVE_OBJECT 才算成功；自身回彈 PutObject 視為被拒。
+func (run *worldRun) opMove(c, obs *worldClient, heading byte) error {
+	px, py, _ := c.position()
+	confirm := obs.expect(predMoveOf(c.charID))
+	reject := c.expect(predSelfPutObject(c.charID))
+	if err := c.sendMoveStep(heading); err != nil {
+		obs.cancel(confirm)
+		c.cancel(reject)
+		return err
+	}
+	_, err := obs.wait(confirm, run.cfg.OpTimeout)
+	if err != nil {
+		c.cancel(reject)
+		return fmt.Errorf("observer 未收到移動廣播: %w", err)
+	}
+	if rp := c.fired(reject); rp != nil {
+		return errors.New("移動被伺服器拒絕（自身 S_PUT_OBJECT 回彈）")
+	}
+	c.setPosition(px+headingDeltaX[heading&7], py+headingDeltaY[heading&7], heading)
+	return nil
+}
+
+// opAttack 近戰一次：自身收到 S_ATTACK(action 1, attacker=自己, target=怪) 為受理證據。
+// 回傳傷害值（0 表示 MISS 或空揮）。
+func (run *worldRun) opAttack(c *worldClient, targetID, tx, ty int32) (int32, error) {
+	w := c.expect(predAttackBy(c.charID, targetID, 1))
+	if err := c.sendAttack(targetID, tx, ty); err != nil {
+		c.cancel(w)
+		return 0, err
+	}
+	rp, err := c.wait(w, run.cfg.OpTimeout)
+	if err != nil {
+		return 0, fmt.Errorf("等待攻擊受理: %w%s", err, c.recentMessages())
+	}
+	r := rp.NewReader()
+	_ = r.ReadC()
+	_ = r.ReadD()
+	_ = r.ReadD()
+	return int32(r.ReadH()), nil
+}
+
+// opCastAttack 攻擊技能：自身 S_MANA_POINT 為受理證據（MP 已扣），並記錄是否出現 S_ATTACK(18)。
+// MP 不足（msg 278）回傳 errLowMana 供 runner 切回近戰。
+func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int32) error {
+	mana := c.expect(predOpcode(opWorldMana))
+	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld))
+	if err := c.sendUseSpell(skillID, targetID, tx, ty); err != nil {
+		c.cancel(mana)
+		c.cancel(fail)
+		return err
+	}
+	return run.waitCastOutcome(c, mana, fail)
+}
+
+// opCastHeal 對自己施放治癒：自身 S_MANA_POINT ＋ observer 收到施法動作 S_ACTION。
+func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
+	x, y, _ := c.position()
+	mana := c.expect(predOpcode(opWorldMana))
+	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld))
+	seen := obs.expect(predActionOf(c.charID))
+	if err := c.sendUseSpell(skillID, c.charID, x, y); err != nil {
+		c.cancel(mana)
+		c.cancel(fail)
+		obs.cancel(seen)
+		return err
+	}
+	if err := run.waitCastOutcome(c, mana, fail); err != nil {
+		obs.cancel(seen)
+		return err
+	}
+	if _, err := obs.wait(seen, run.cfg.OpTimeout); err != nil {
+		return fmt.Errorf("observer 未收到施法動作: %w", err)
+	}
+	return nil
+}
+
+var errLowMana = errors.New("MP 不足")
+
+const (
+	msgNotEnoughMPWorld uint16 = 278
+	msgCastFailWorld    uint16 = 280
+)
+
+func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter) error {
+	timer := time.NewTimer(run.cfg.OpTimeout)
+	defer timer.Stop()
+	defer c.cancel(mana)
+	defer c.cancel(fail)
+	select {
+	case _, ok := <-mana.ch:
+		if !ok {
+			return errClientClosed
+		}
+		return nil
+	case rp, ok := <-fail.ch:
+		if !ok {
+			return errClientClosed
+		}
+		id, _ := parseMessageCode(rp)
+		if id == msgNotEnoughMPWorld {
+			return errLowMana
+		}
+		return fmt.Errorf("施法失敗 msg#%d", id)
+	case <-c.dispatchDone:
+		return errClientClosed
+	case <-timer.C:
+		return fmt.Errorf("等待施法受理: %w%s", errTimeout, c.recentMessages())
+	}
+}
+
+// opPotion 喝一瓶治癒藥水：該堆疊數量更新或移除。
+func (run *worldRun) opPotion(c *worldClient) error {
+	st := c.findStack(run.m.Items.HealPotion)
+	if st == nil || st.Count <= 0 {
+		return fmt.Errorf("%w: 沒有治癒藥水 %d", errSkipped, run.m.Items.HealPotion)
+	}
+	w := c.expect(predItemChange(st.ObjectID))
+	if err := c.sendUseItem(st.ObjectID); err != nil {
+		c.cancel(w)
+		return err
+	}
+	if _, err := c.wait(w, run.cfg.OpTimeout); err != nil {
+		return fmt.Errorf("等待藥水消耗: %w%s", err, c.recentMessages())
+	}
+	return nil
+}
+
+// opEquip 裝備指定武器：S_CHARSYNACK 0x42 該物件 equipped=1。
+func (run *worldRun) opEquip(c *worldClient, itemID int32) error {
+	st := c.findStack(itemID)
+	if st == nil {
+		return fmt.Errorf("%w: 背包沒有武器 %d", errSkipped, itemID)
+	}
+	w := c.expect(predEquipSlot(st.ObjectID, true))
+	if err := c.sendUseItem(st.ObjectID); err != nil {
+		c.cancel(w)
+		return err
+	}
+	if _, err := c.wait(w, run.cfg.OpTimeout); err != nil {
+		return fmt.Errorf("等待裝備確認: %w%s", err, c.recentMessages())
+	}
+	return nil
+}
+
+// opDropPickup 自丟自撿一瓶藥水：地面 PutObject → C_GET → S_REMOVE_OBJECT 且背包數量回復。
+// 分別記錄 drop 與 pickup 延遲。
+func (run *worldRun) opDropPickup(c *worldClient) error {
+	itemID := run.m.Items.HealPotion
+	st := c.findStack(itemID)
+	if st == nil || st.Count < 2 {
+		return fmt.Errorf("%w: 藥水不足 2 瓶", errSkipped)
+	}
+	before := c.countOf(itemID)
+	name := run.names.nameOf(itemID)
+
+	dropStart := time.Now()
+	ground := c.expect(predGroundItemNamed(c.charID, name))
+	if err := c.sendDrop(st.ObjectID, 1); err != nil {
+		c.cancel(ground)
+		run.finishOp(c, "drop", dropStart, err)
+		return err
+	}
+	rp, err := c.wait(ground, run.cfg.OpTimeout)
+	if err != nil {
+		err = fmt.Errorf("等待地面物出現: %w%s", err, c.recentMessages())
+		run.finishOp(c, "drop", dropStart, err)
+		return err
+	}
+	_, _, groundID, _, _ := parsePutObjectHead(rp)
+	run.finishOp(c, "drop", dropStart, nil)
+
+	pickStart := time.Now()
+	removed := c.expect(predRemoveObject(groundID))
+	if err := c.sendPickup(groundID, 1); err != nil {
+		c.cancel(removed)
+		run.finishOp(c, "pickup", pickStart, err)
+		return err
+	}
+	if _, err := c.wait(removed, run.cfg.OpTimeout); err != nil {
+		err = fmt.Errorf("等待地面物移除: %w%s", err, c.recentMessages())
+		run.finishOp(c, "pickup", pickStart, err)
+		return err
+	}
+	err = run.waitUntil(run.cfg.OpTimeout, func() bool { return c.countOf(itemID) == before })
+	if err != nil {
+		err = fmt.Errorf("撿取後藥水數量未回復 %d→%d: %w", before, c.countOf(itemID), err)
+	}
+	run.finishOp(c, "pickup", pickStart, err)
+	return err
+}
+
+func (c *worldClient) sendDestroy(objID, count int32) error {
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_DESTROY_ITEM)
+	w.WriteD(objID)
+	w.WriteD(count)
+	return c.sendPkt(w)
+}
+
+// opDestroyLoot 銷毀一筆超出起始數量的掉落物：keep 為永不銷毀的物品 ID（金幣、藥水、卷軸、交易／倉庫／商店物），
+// 其餘物品依 startCount 保留起始數量，超出部分（含與起始同 ID 的新掉落武器）以 C_DESTROY_ITEM 清理。
+// 成功證據：該 objectID 的 S_REMOVE_INVENTORY 或數量更新。回傳是否找到可銷毀物。
+func (run *worldRun) opDestroyLoot(c *worldClient, keep map[int32]bool, startCount map[int32]int64) (bool, error) {
+	var target *invStack
+	var destroyQty int32
+	current := map[int32]int64{}
+	stacks := c.inventorySnapshot()
+	for _, st := range stacks {
+		current[st.ItemID] += int64(st.Count)
+	}
+	for _, st := range stacks {
+		if st.ItemID == 0 || keep[st.ItemID] || st.Count <= 0 {
+			continue
+		}
+		excess := current[st.ItemID] - startCount[st.ItemID]
+		if excess <= 0 {
+			continue
+		}
+		copy := st
+		target = &copy
+		destroyQty = int32(excess)
+		if destroyQty > st.Count {
+			destroyQty = st.Count
+		}
+		break
+	}
+	if target == nil {
+		return false, nil
+	}
+	w := c.expect(predItemChange(target.ObjectID))
+	if err := c.sendDestroy(target.ObjectID, destroyQty); err != nil {
+		c.cancel(w)
+		return true, err
+	}
+	if _, err := c.wait(w, run.cfg.OpTimeout); err != nil {
+		return true, fmt.Errorf("等待銷毀 %s(%d)×%d: %w%s", target.Name, target.ItemID, destroyQty, err, c.recentMessages())
+	}
+	return true, nil
+}
+
+// waitUntil 以短輪詢等待狀態條件（狀態由 dispatcher 更新）。
+func (run *worldRun) waitUntil(timeout time.Duration, cond func() bool) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if cond() {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errTimeout
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// opRestart 死亡後重生：C_RESTART → 自身 PutObject。
+func (run *worldRun) opRestart(c *worldClient) error {
+	w := c.expect(predSelfPutObject(c.charID))
+	if err := c.sendRestart(); err != nil {
+		c.cancel(w)
+		return err
+	}
+	if _, err := c.wait(w, run.cfg.OpTimeout*2); err != nil {
+		return fmt.Errorf("等待重生落點: %w", err)
+	}
+	return nil
+}
+
+// opTeleport 書籤傳送：S_WORLD → 自身 PutObject，並比對預期落點。
+func (run *worldRun) opTeleport(c *worldClient, bookmarkID int32, expect *worldLoc) error {
+	st := c.findStack(run.m.Items.TeleportScroll)
+	if st == nil || st.Count <= 0 {
+		return fmt.Errorf("%w: 沒有傳送卷軸 %d", errSkipped, run.m.Items.TeleportScroll)
+	}
+	mapW := c.expect(predOpcode(opWorldMapID))
+	putW := c.expect(predSelfPutObject(c.charID))
+	_, _, heading := c.position()
+	if err := c.sendUseTeleportScroll(st.ObjectID, c.actor.MapID, bookmarkID); err != nil {
+		c.cancel(mapW)
+		c.cancel(putW)
+		return err
+	}
+	mapRP, err := c.wait(mapW, run.cfg.OpTimeout)
+	if err != nil {
+		c.cancel(putW)
+		return fmt.Errorf("等待 S_MapID: %w%s", err, c.recentMessages())
+	}
+	gotMap := int16(mapRP.NewReader().ReadH())
+	rp, err := c.wait(putW, run.cfg.OpTimeout)
+	if err != nil {
+		return fmt.Errorf("等待傳送後自身 PutObject: %w", err)
+	}
+	x, y, _, _, _ := parsePutObjectHead(rp)
+	c.setPosition(x, y, heading)
+	c.stateMu.Lock()
+	c.mapID = gotMap
+	c.stateMu.Unlock()
+	if expect != nil && (x != expect.X || y != expect.Y || gotMap != expect.MapID) {
+		return fmt.Errorf("傳送落點 (%d,%d) 地圖 %d 不符預期 (%d,%d) 地圖 %d", x, y, gotMap, expect.X, expect.Y, expect.MapID)
+	}
+	return nil
+}
+
+// opChat 一般聊天：observer 收到 S_SAY 且 sender 為自己、含唯一序號。
+func (run *worldRun) opChat(c, obs *worldClient, seq int64) error {
+	marker := fmt.Sprintf("wl%d-%d", c.actor.Index, seq)
+	w := obs.expect(predSayFrom(c.charID, marker))
+	if err := c.sendChat(marker); err != nil {
+		obs.cancel(w)
+		return err
+	}
+	if _, err := obs.wait(w, run.cfg.OpTimeout); err != nil {
+		return fmt.Errorf("observer 未收到聊天: %w", err)
+	}
+	return nil
+}
+
+// opPartyInvite 邀請 partner 組隊：partner 由 dispatcher 自動同意，邀請者收到 msg 424。
+func (run *worldRun) opPartyInvite(c, partner *worldClient) error {
+	w := c.expect(predMessage(424, 415, 416, 417, 423, 952))
+	if err := c.sendPartyInvite(partner.charID); err != nil {
+		c.cancel(w)
+		return err
+	}
+	rp, err := c.wait(w, run.cfg.OpTimeout)
+	if err != nil {
+		return fmt.Errorf("等待組隊回應: %w%s", err, c.recentMessages())
+	}
+	if id, _ := parseMessageCode(rp); id != 424 {
+		return fmt.Errorf("組隊未成立 msg#%d", id)
+	}
+	return nil
+}
+
+// opPartyLeave 離隊：自身收到 420（離隊）或 418（解散）。
+func (run *worldRun) opPartyLeave(c *worldClient) error {
+	w := c.expect(predMessage(420, 418))
+	if err := c.sendLeaveParty(); err != nil {
+		c.cancel(w)
+		return err
+	}
+	if _, err := c.wait(w, run.cfg.OpTimeout); err != nil {
+		return fmt.Errorf("等待離隊訊息: %w%s", err, c.recentMessages())
+	}
+	return nil
+}
+
+// ---- NPC 商店 ----
+
+type shopState struct {
+	npcObjID int32
+	opened   bool
+}
+
+// resolveNpc 以 gfx 在視野中找 NPC objectID。
+func (run *worldRun) resolveNpc(c *worldClient, npc worldNpc) (int32, error) {
+	if id := c.nearestNpcByGfx(npc.GfxID); id != 0 {
+		return id, nil
+	}
+	return 0, fmt.Errorf("%s 視野內找不到 gfx=%d 的 NPC %d", c.label, npc.GfxID, npc.NpcID)
+}
+
+// openNpc 首次對話取得 S_HYPERTEXT。
+func (run *worldRun) openNpc(c *worldClient, st *shopState) error {
+	if st.opened {
+		return nil
+	}
+	w := c.expect(predOpcode(opHypertext))
+	if err := c.sendDialog(st.npcObjID); err != nil {
+		c.cancel(w)
+		return err
+	}
+	if _, err := c.wait(w, run.cfg.OpTimeout); err != nil {
+		return fmt.Errorf("等待 NPC 對話: %w", err)
+	}
+	st.opened = true
+	return nil
+}
+
+// sellListRow 是 S_SELL_LIST（NPC 賣給玩家）的一列。
+type sellListRow struct {
+	Index int32
+	Price int32
+	Name  string
+}
+
+func parseSellList(rp *ReceivedPacket) (npcObjID int32, rows []sellListRow) {
+	r := rp.NewReader()
+	npcObjID = r.ReadD()
+	n := int(r.ReadH())
+	for i := 0; i < n && r.Remaining() > 0; i++ {
+		var row sellListRow
+		row.Index = r.ReadD()
+		_ = r.ReadH()
+		row.Price = r.ReadD()
+		row.Name = r.ReadS()
+		statusLen := int(r.ReadC())
+		if statusLen > 0 {
+			_ = r.ReadBytes(statusLen)
+		}
+		rows = append(rows, row)
+	}
+	return
+}
+
+// opShopBuy：對話 → "buy" 取清單 → C_Result type 0 → 金幣與物品更新。
+// 實際扣款 = 列表價 + 戰爭稅 15% + 城堡稅（manifest npcs[].castle_tax_rate），不以列表價為總成本。
+func (run *worldRun) opShopBuy(c *worldClient, st *shopState, castleTaxRate int32) error {
+	it := run.m.Items
+	if err := run.openNpc(c, st); err != nil {
+		return err
+	}
+	goldBefore := c.countOf(it.Gold)
+	itemBefore := c.countOf(it.ShopBuy)
+	price := shopPaymentForListPrice(it.ShopBuyPrice, it.ShopBuyQty, castleTaxRate)
+	if goldBefore < price {
+		return fmt.Errorf("%w: 金幣 %d 不足購買 %d", errSkipped, goldBefore, price)
+	}
+	list := c.expect(predOpcode(opWorldSellList))
+	if err := c.sendAction(st.npcObjID, "buy"); err != nil {
+		c.cancel(list)
+		return err
+	}
+	rp, err := c.wait(list, run.cfg.OpTimeout)
+	if err != nil {
+		return fmt.Errorf("等待商店清單: %w%s", err, c.recentMessages())
+	}
+	_, rows := parseSellList(rp)
+	want := run.names.nameOf(it.ShopBuy)
+	var row *sellListRow
+	for i := range rows {
+		if baseItemName(rows[i].Name) == want {
+			row = &rows[i]
+			break
+		}
+	}
+	if row == nil {
+		return fmt.Errorf("商店清單沒有 %s（%d 列）", want, len(rows))
+	}
+	if row.Price != it.ShopBuyPrice {
+		return fmt.Errorf("商店列表價 %d 與 manifest shop_buy_price %d 不符", row.Price, it.ShopBuyPrice)
+	}
+	if err := c.sendBuySell(st.npcObjID, 0, row.Index, it.ShopBuyQty); err != nil {
+		return err
+	}
+	err = run.waitUntil(run.cfg.OpTimeout, func() bool {
+		return c.countOf(it.Gold) == goldBefore-price && c.countOf(it.ShopBuy) == itemBefore+int64(it.ShopBuyQty)
+	})
+	if err != nil {
+		return fmt.Errorf("購買後資產不符: 金幣 %d→%d（預期 %d）物品 %d→%d（預期 %d）: %w%s",
+			goldBefore, c.countOf(it.Gold), goldBefore-price, itemBefore, c.countOf(it.ShopBuy), itemBefore+int64(it.ShopBuyQty), err, c.recentMessages())
+	}
+	return nil
+}
+
+// opShopSell：對話 → "sell" 取收購清單（objID, price）→ C_Result type 1 → 物品減少、金幣增加。
+func (run *worldRun) opShopSell(c *worldClient, st *shopState) error {
+	it := run.m.Items
+	if err := run.openNpc(c, st); err != nil {
+		return err
+	}
+	stack := c.findStack(it.ShopSell)
+	if stack == nil || int64(stack.Count) < int64(it.ShopSellQty) {
+		return fmt.Errorf("%w: 可賣物 %d 不足", errSkipped, it.ShopSell)
+	}
+	goldBefore := c.countOf(it.Gold)
+	itemBefore := c.countOf(it.ShopSell)
+	list := c.expect(predOpcode(opWorldBuyList))
+	if err := c.sendAction(st.npcObjID, "sell"); err != nil {
+		c.cancel(list)
+		return err
+	}
+	rp, err := c.wait(list, run.cfg.OpTimeout)
+	if err != nil {
+		return fmt.Errorf("等待收購清單: %w%s", err, c.recentMessages())
+	}
+	r := rp.NewReader()
+	_ = r.ReadD()
+	n := int(r.ReadH())
+	var price int32 = -1
+	for i := 0; i < n && r.Remaining() >= 8; i++ {
+		obj, p := r.ReadD(), r.ReadD()
+		if obj == stack.ObjectID {
+			price = p
+		}
+	}
+	if price < 0 {
+		return fmt.Errorf("收購清單不含物品 %d（%d 列）", it.ShopSell, n)
+	}
+	if price != it.ShopSellPrice {
+		return fmt.Errorf("收購價 %d 與 manifest shop_sell_price %d 不符", price, it.ShopSellPrice)
+	}
+	if err := c.sendBuySell(st.npcObjID, 1, stack.ObjectID, it.ShopSellQty); err != nil {
+		return err
+	}
+	earn := int64(price) * int64(it.ShopSellQty)
+	err = run.waitUntil(run.cfg.OpTimeout, func() bool {
+		return c.countOf(it.Gold) == goldBefore+earn && c.countOf(it.ShopSell) == itemBefore-int64(it.ShopSellQty)
+	})
+	if err != nil {
+		return fmt.Errorf("賣出後資產不符: 金幣 %d→%d（預期 %d）: %w%s", goldBefore, c.countOf(it.Gold), goldBefore+earn, err, c.recentMessages())
+	}
+	return nil
+}
+
+// ---- 倉庫 ----
+
+// openWarehouseW 送 retrieve 取清單。
+func (run *worldRun) openWarehouseW(c *worldClient, st *shopState) ([]warehouseRow, error) {
+	if err := run.openNpc(c, st); err != nil {
+		return nil, err
+	}
+	w := c.expect(predOpcode(opRetrieve))
+	if err := c.sendAction(st.npcObjID, "retrieve"); err != nil {
+		c.cancel(w)
+		return nil, err
+	}
+	rp, err := c.wait(w, run.cfg.OpTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("等待倉庫清單: %w%s", err, c.recentMessages())
+	}
+	_, _, rows, _ := parseRetrieveList(rp)
+	return rows, nil
+}
+
+// opWarehouseCycle 存入 → 取清單 → 領出；分別記錄 deposit / withdraw / cycle。
+// 回傳是否完成一次領出（供手續費核對）。
+func (run *worldRun) opWarehouseCycle(c *worldClient, st *shopState) (withdrew bool, err error) {
+	it := run.m.Items
+	cycleStart := time.Now()
+	goldBefore := c.countOf(it.Gold)
+	itemBefore := c.countOf(it.WhItem)
+	stack := c.findStack(it.WhItem)
+	if stack == nil || int64(stack.Count) < int64(it.WhCount) {
+		err = fmt.Errorf("%w: 倉庫物品 %d 不足", errSkipped, it.WhItem)
+		run.finishOp(c, "warehouse_cycle", cycleStart, err)
+		return false, err
+	}
+	if goldBefore < int64(it.WhFee) {
+		err = fmt.Errorf("%w: 金幣不足以付手續費", errSkipped)
+		run.finishOp(c, "warehouse_cycle", cycleStart, err)
+		return false, err
+	}
+	if err = run.openNpc(c, st); err != nil {
+		run.finishOp(c, "warehouse_cycle", cycleStart, err)
+		return false, err
+	}
+
+	depositStart := time.Now()
+	dw := c.expect(predItemChange(stack.ObjectID))
+	if err = c.sendBuySell(st.npcObjID, 2, stack.ObjectID, it.WhCount); err != nil {
+		c.cancel(dw)
+	} else if _, err = c.wait(dw, run.cfg.OpTimeout); err != nil {
+		err = fmt.Errorf("等待存入更新: %w%s", err, c.recentMessages())
+	} else if got := c.countOf(it.WhItem); got != itemBefore-int64(it.WhCount) {
+		err = fmt.Errorf("存入後數量不符 %d→%d", itemBefore, got)
+	}
+	run.finishOp(c, "warehouse_deposit", depositStart, err)
+	if err != nil {
+		run.finishOp(c, "warehouse_cycle", cycleStart, err)
+		return false, err
+	}
+
+	withdrawStart := time.Now()
+	rows, err := run.openWarehouseW(c, st)
+	var row *warehouseRow
+	if err == nil {
+		want := run.names.nameOf(it.WhItem)
+		for i := range rows {
+			if rows[i].Name == want && rows[i].Count >= it.WhCount {
+				row = &rows[i]
+				break
+			}
+		}
+		if row == nil {
+			err = fmt.Errorf("倉庫清單找不到 %s（%d 列）", want, len(rows))
+		}
+	}
+	if err == nil {
+		err = c.sendBuySell(st.npcObjID, 3, row.ObjectID, it.WhCount)
+	}
+	if err == nil {
+		err = run.waitUntil(run.cfg.OpTimeout, func() bool {
+			return c.countOf(it.WhItem) == itemBefore && c.countOf(it.Gold) == goldBefore-int64(it.WhFee)
+		})
+		if err != nil {
+			err = fmt.Errorf("領出後資產不符: 物品 %d→%d 金幣 %d→%d（預期 %d）: %w%s",
+				itemBefore, c.countOf(it.WhItem), goldBefore, c.countOf(it.Gold), goldBefore-int64(it.WhFee), err, c.recentMessages())
+		}
+	}
+	run.finishOp(c, "warehouse_withdraw", withdrawStart, err)
+	run.finishOp(c, "warehouse_cycle", cycleStart, err)
+	return err == nil, err
+}
+
+// ---- 雙人交易 ----
+
+// opTrade 對稱交易，另記 trade_confirm：雙方送出確認到雙方收到 S_TRADESTATUS=0。
+func (run *worldRun) opTrade(init, resp *worldClient) error {
+	it := run.m.Items
+	timeout := run.cfg.OpTimeout
+	pair := []*worldClient{init, resp}
+	goldBefore := [2]int64{init.countOf(it.Gold), resp.countOf(it.Gold)}
+	itemBefore := [2]int64{init.countOf(it.TradeItem), resp.countOf(it.TradeItem)}
+	for i, c := range pair {
+		if goldBefore[i] < int64(it.TradeGold) || itemBefore[i] < int64(it.TradeCount) {
+			return fmt.Errorf("%w: %s 金幣／物品不足交易", errSkipped, c.label)
+		}
+	}
+	fail := func(err error) error {
+		_ = init.sendPkt(packet.NewWriterWithOpcode(packet.C_OPCODE_CANCEL_XCHG))
+		_ = resp.sendPkt(packet.NewWriterWithOpcode(packet.C_OPCODE_CANCEL_XCHG))
+		time.Sleep(200 * time.Millisecond)
+		return err
+	}
+
+	// 1. 發起 → 對方 S_Message_YN(252)
+	ask := resp.expect(func(rp *ReceivedPacket) bool {
+		if rp.Opcode() != opYesNo {
+			return false
+		}
+		t, name := parseYesNo(rp)
+		return t == 252 && name == init.charName
+	})
+	openW := [2]*pktWaiter{init.expect(predOpcode(opTradeOpen)), resp.expect(predOpcode(opTradeOpen))}
+	if err := init.sendPkt(packet.NewWriterWithOpcode(packet.C_OPCODE_ASK_XCHG)); err != nil {
+		return fail(err)
+	}
+	if _, err := resp.wait(ask, timeout); err != nil {
+		return fail(fmt.Errorf("等待交易確認視窗: %w%s", err, init.recentMessages()))
+	}
+	// 2. 接受 → 雙方 S_TRADE
+	if err := resp.sendTradeAnswerW(true); err != nil {
+		return fail(err)
+	}
+	for i, c := range pair {
+		if _, err := c.wait(openW[i], timeout); err != nil {
+			return fail(fmt.Errorf("%s 等待交易視窗: %w", c.label, err))
+		}
+	}
+	// 3. 加入金幣與物品：各自等自己側與對方側各兩筆
+	type panelWait struct{ w [2][2]*pktWaiter }
+	var waits [2]panelWait
+	for i, c := range pair {
+		for panel := 0; panel < 2; panel++ {
+			for n := 0; n < 2; n++ {
+				p := byte(panel)
+				waits[i].w[panel][n] = c.expect(func(rp *ReceivedPacket) bool {
+					return rp.Opcode() == opTradeAdd && rp.NewReader().ReadC() == p
+				})
+			}
+		}
+	}
+	for _, c := range pair {
+		item := c.findStack(it.TradeItem)
+		if item == nil {
+			return fail(fmt.Errorf("%s 找不到交易物品", c.label))
+		}
+		if err := c.sendTradeAddW(0, it.TradeGold); err != nil {
+			return fail(err)
+		}
+		if err := c.sendTradeAddW(item.ObjectID, it.TradeCount); err != nil {
+			return fail(err)
+		}
+	}
+	for i, c := range pair {
+		for panel := 0; panel < 2; panel++ {
+			for n := 0; n < 2; n++ {
+				if _, err := c.wait(waits[i].w[panel][n], timeout); err != nil {
+					return fail(fmt.Errorf("%s 等待交易清單(panel %d): %w", c.label, panel, err))
+				}
+			}
+		}
+	}
+	// 4. 雙方確認 → S_TRADESTATUS 0（單獨量測 trade_confirm）
+	statusW := [2]*pktWaiter{init.expect(predOpcode(opTradeStatus)), resp.expect(predOpcode(opTradeStatus))}
+	confirmStart := time.Now()
+	for _, c := range pair {
+		if err := c.sendPkt(packet.NewWriterWithOpcode(packet.C_OPCODE_ACCEPT_XCHG)); err != nil {
+			return fail(err)
+		}
+	}
+	var confirmErr error
+	for i, c := range pair {
+		rp, err := c.wait(statusW[i], timeout)
+		if err != nil {
+			confirmErr = fmt.Errorf("%s 等待交易結果: %w", c.label, err)
+			break
+		}
+		if status := rp.NewReader().ReadC(); status != 0 {
+			confirmErr = fmt.Errorf("%s 交易被取消 (status=%d)%s", c.label, status, c.recentMessages())
+			break
+		}
+	}
+	if confirmErr == nil {
+		// 5. 對稱交換後資產應回到原值
+		confirmErr = run.waitUntil(timeout, func() bool {
+			for i, c := range pair {
+				if c.countOf(it.Gold) != goldBefore[i] || c.countOf(it.TradeItem) != itemBefore[i] {
+					return false
+				}
+			}
+			return true
+		})
+		if confirmErr != nil {
+			confirmErr = fmt.Errorf("交易後資產不符: %w", confirmErr)
+		}
+	}
+	run.finishOp(init, "trade_confirm", confirmStart, confirmErr)
+	if confirmErr != nil {
+		return fail(confirmErr)
+	}
+	return nil
+}

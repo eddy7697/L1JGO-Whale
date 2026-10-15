@@ -1,0 +1,1435 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/l1jgo/server/internal/data"
+)
+
+// worldRun 執行 world 情境：依 manifest 登入全部 actor，各自以獨立理想時間軸排程操作，
+// 所有操作以伺服器封包為成功證據，結束時輸出延遲／排程落後／資產守恆／持有明細。
+type worldRun struct {
+	cfg   *loadConfig
+	m     *worldManifest
+	names *itemNameIndex
+
+	clients []*worldClient
+	ledger  *assetLedgerWorld
+	events  *eventLog
+
+	metricsMu sync.Mutex
+	metrics   map[string]*opMetrics // op → 延遲
+	lag       map[string]*opMetrics // op → 排程落後
+	group     map[string]*opMetrics // "hotspot|op" / "spread|op"
+
+	start, measure, stopAt time.Time
+	loginCounts            opCounts
+	loginMetrics           *opMetrics
+
+	schedMu       sync.Mutex
+	sched         map[string]*schedStats // role → 統計
+	actorAchieved map[int]int64          // actor → 實際執行次數（每人活躍核對）
+
+	deaths, restarts, lowMana atomic.Int64
+	withdrawals, buys, sells  atomic.Int64
+	potions, dropPickups      atomic.Int64
+	teleports, kills          atomic.Int64
+	hits, zeroDamage          atomic.Int64 // 近戰有效命中 / 無傷（MISS 或空揮）
+	destroyed, lowResource    atomic.Int64
+	shopPaid                  atomic.Int64 // 購買累計實際扣款
+	shopEarned                atomic.Int64
+	disconnects               atomic.Int64
+
+	startInv map[int]map[int32]int64 // actor → item → 起始背包
+	startWh  map[int]map[int32]int64
+	endWh    map[int]map[int32]int64
+}
+
+type schedStats struct {
+	Offered  int64 `json:"offered"`  // 理想時間軸上應執行的槽位數
+	Achieved int64 `json:"achieved"` // 實際執行的操作數
+	Missed   int64 `json:"missed"`   // 因前一操作尚未完成而略過（不追趕）
+	Idle     int64 `json:"idle"`     // 執行時沒有可做的事（PvE 無目標、等待回魔）
+}
+
+// worldLoadConfig 由旗標填入的 world 專屬設定。
+type worldLoadConfig struct {
+	ManifestPath string
+	EventsPath   string // 資產事件 NDJSON；空字串時與 -json 同名加 .events.ndjson
+}
+
+func (run *worldRun) measured(at time.Time) bool { return !at.Before(run.measure) }
+
+func (run *worldRun) metric(table map[string]*opMetrics, name string) *opMetrics {
+	run.metricsMu.Lock()
+	defer run.metricsMu.Unlock()
+	m := table[name]
+	if m == nil {
+		m = newOpMetrics(run.cfg.MaxSamples, int64(len(table)+7))
+		table[name] = m
+	}
+	return m
+}
+
+// finishOp 登記一次操作結果（延遲、分群、事件）。
+func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, err error) {
+	latency := time.Since(startedAt)
+	measured := run.measured(startedAt)
+	outcome := outcomeSuccess
+	kind := ""
+	switch {
+	case err == nil:
+	case errors.Is(err, errTimeout):
+		outcome, kind = outcomeTimeout, "timeout"
+	case errors.Is(err, errSkipped):
+		outcome, kind = outcomeError, "skipped"
+	default:
+		outcome, kind = outcomeError, "error"
+		if errors.Is(err, errClientClosed) {
+			run.disconnects.Add(1)
+		}
+	}
+	run.metric(run.metrics, op).record(outcome, latency, measured, startedAt)
+	groupKey := "spread|" + op
+	if c.actor.Hotspot {
+		groupKey = "hotspot|" + op
+	}
+	run.metric(run.group, groupKey).record(outcome, latency, measured, startedAt)
+	if kind != "" {
+		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: kind, Detail: err.Error()})
+	}
+}
+
+func (run *worldRun) phase(at time.Time) string {
+	if run.measured(at) {
+		return "measured"
+	}
+	return "warmup"
+}
+
+func (run *worldRun) note(c *worldClient, op, kind, detail string) {
+	now := time.Now()
+	run.events.add(loadEvent{At: now.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(now), Kind: kind, Detail: detail})
+}
+
+func (run *worldRun) stats(role string) *schedStats {
+	run.schedMu.Lock()
+	defer run.schedMu.Unlock()
+	s := run.sched[role]
+	if s == nil {
+		s = &schedStats{}
+		run.sched[role] = s
+	}
+	return s
+}
+
+// ---------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------
+
+func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
+	m, err := loadWorldManifest(wcfg.ManifestPath)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Duration <= 0 || cfg.Warmup < 0 || cfg.OpTimeout <= 0 {
+		return nil, errors.New("-duration / -warmup / -op-timeout 無效")
+	}
+	if cfg.Password == "" && m.PasswordEnv == "" {
+		return nil, errors.New("需要 -password、環境變數 L1JGO_BOT_PASSWORD 或 manifest password_env")
+	}
+	if m.PasswordEnv != "" {
+		if v := lookupEnv(m.PasswordEnv); v != "" {
+			cfg.Password = v
+		}
+	}
+	if !cfg.AllowRemote {
+		if err := validateLoopback(cfg.Addr); err != nil {
+			return nil, err
+		}
+	}
+	names, err := loadWorldItemNames(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	eventsPath := wcfg.EventsPath
+	if eventsPath == "" && cfg.JSONPath != "" {
+		eventsPath = strings.TrimSuffix(cfg.JSONPath, ".json") + ".events.ndjson"
+	}
+
+	run := &worldRun{
+		cfg: cfg, m: m, names: names,
+		events:  newEventLog(cfg.MaxEvents),
+		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{},
+		sched: map[string]*schedStats{}, actorAchieved: map[int]int64{},
+		startInv: map[int]map[int32]int64{}, startWh: map[int]map[int32]int64{}, endWh: map[int]map[int32]int64{},
+	}
+	run.loginMetrics = newOpMetrics(cfg.MaxSamples, 3)
+	run.ledger, err = newAssetLedgerWorld(eventsPath, func(at time.Time) bool {
+		return !run.measure.IsZero() && run.measured(at)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	report := newWorldReport(cfg, m, wcfg.ManifestPath, eventsPath)
+	report.StartedAt = time.Now().Format(time.RFC3339)
+
+	// 1. 登入（記錄登入延遲）
+	if err := run.loginAll(); err != nil {
+		report.Login = run.loginCounts
+		report.Failure = err.Error()
+		run.closeAll()
+		_ = run.ledger.close()
+		return report, err
+	}
+	report.Login = run.loginCounts
+	defer run.closeAll()
+
+	// 2. 起始資產（背包 + 倉庫角色的倉庫持有）
+	if err := run.snapshotStart(); err != nil {
+		report.Failure = err.Error()
+		_ = run.ledger.close()
+		return report, err
+	}
+
+	// 3. 執行
+	run.start = time.Now()
+	run.measure = run.start.Add(cfg.Warmup)
+	run.stopAt = run.measure.Add(cfg.Duration)
+	run.runActors()
+	finishedAt := time.Now()
+	measuredWindow := finishedAt.Sub(run.measure)
+	if measuredWindow < 0 {
+		measuredWindow = 0
+	}
+
+	// 4. 結束持有（倉庫）
+	holdingsErr := run.collectEndWarehouse()
+	if holdingsErr != nil {
+		run.events.add(loadEvent{At: time.Now().Format(time.RFC3339Nano), Op: "assets", Kind: "error", Detail: holdingsErr.Error()})
+	}
+	ledgerErr := run.ledger.close()
+
+	// 5. 報告
+	run.fillReport(report, measuredWindow, finishedAt, holdingsErr, ledgerErr)
+	if !report.OK {
+		return report, errors.New(report.Failure)
+	}
+	return report, nil
+}
+
+func validateLoopback(addr string) error {
+	host, _, err := splitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("-addr 格式錯誤: %w", err)
+	}
+	if !isLoopbackHost(host) {
+		return fmt.Errorf("負載模式預設只允許 loopback（%s）；確定要對遠端施壓請加 -allow-remote", host)
+	}
+	return nil
+}
+
+// loadWorldItemNames 載入完整物品表（商店清單與掉落物都以名稱對應 itemID）。
+func loadWorldItemNames(dataDir string) (*itemNameIndex, error) {
+	table, err := data.LoadItemTable(dataDir+"/weapon_list.yaml", dataDir+"/armor_list.yaml", dataDir+"/etcitem_list.yaml")
+	if err != nil {
+		return nil, fmt.Errorf("載入物品表失敗（-data-dir=%s）: %w", dataDir, err)
+	}
+	idx := newItemNameIndex()
+	// ItemTable 沒有公開列舉；物品 ID 範圍有限（<= 300000），逐一查表成本可忽略。
+	for id := int32(1); id <= 300000; id++ {
+		if info := table.Get(id); info != nil && info.Name != "" {
+			idx.add(id, info.Name)
+		}
+	}
+	if idx.lookup("金幣") == 0 {
+		return nil, fmt.Errorf("物品表缺少金幣（-data-dir=%s）", dataDir)
+	}
+	return idx, nil
+}
+
+// ---------------------------------------------------------------
+// 登入
+// ---------------------------------------------------------------
+
+func (run *worldRun) loginAll() error {
+	cfg, m := run.cfg, run.m
+	run.clients = make([]*worldClient, len(m.Actors))
+	errs := make([]error, len(m.Actors))
+	sem := make(chan struct{}, maxInt(1, cfg.LoginParallel))
+	var wg sync.WaitGroup
+	for i := range m.Actors {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			actor := &m.Actors[i]
+			account := fmt.Sprintf("%s%03d", m.AccountPrefix, m.AccountStart+i)
+			started := time.Now()
+			b, err := dialBot(cfg.Addr, account, i, run.names, cfg.Verbose)
+			if err != nil {
+				errs[i] = fmt.Errorf("%s: %w", account, err)
+				return
+			}
+			if err := b.loginBot(account, cfg.Password, cfg.LoginTimeout); err != nil {
+				b.close()
+				errs[i] = fmt.Errorf("%s: %w", account, err)
+				run.loginMetrics.record(outcomeError, time.Since(started), true, started)
+				return
+			}
+			run.loginMetrics.record(outcomeSuccess, time.Since(started), true, started)
+			c := newWorldClient(b, actor, m.Pace.MaxPacketsPerSec, run.ledger)
+			c.startDispatcher()
+			run.clients[i] = c
+		}(i)
+		time.Sleep(10 * time.Millisecond)
+	}
+	wg.Wait()
+	var failed []string
+	for i, err := range errs {
+		run.loginCounts.Attempts++
+		if err != nil {
+			run.loginCounts.Errors++
+			failed = append(failed, err.Error())
+			run.events.add(loadEvent{At: time.Now().Format(time.RFC3339Nano), Client: fmt.Sprintf("#%d", i), Op: "login", Kind: "error", Detail: err.Error()})
+			continue
+		}
+		run.loginCounts.Success++
+	}
+	if len(failed) > 0 {
+		if len(failed) > 5 {
+			failed = append(failed[:5], fmt.Sprintf("...共 %d 個失敗", len(failed)))
+		}
+		return fmt.Errorf("登入失敗: %s", strings.Join(failed, "; "))
+	}
+	// 出生點核對：伺服器座標須與 manifest 一致，否則 observer／NPC 距離假設不成立。
+	var mismatch []string
+	for _, c := range run.clients {
+		x, y, _ := c.position()
+		if x != c.actor.X || y != c.actor.Y {
+			mismatch = append(mismatch, fmt.Sprintf("%s 在 (%d,%d) 而非 manifest (%d,%d)", c.label, x, y, c.actor.X, c.actor.Y))
+		}
+	}
+	if len(mismatch) > 0 {
+		if len(mismatch) > 5 {
+			mismatch = append(mismatch[:5], fmt.Sprintf("...共 %d 個", len(mismatch)))
+		}
+		return fmt.Errorf("出生點不符: %s", strings.Join(mismatch, "; "))
+	}
+	return nil
+}
+
+func (run *worldRun) closeAll() {
+	for _, c := range run.clients {
+		if c != nil {
+			c.close()
+		}
+	}
+}
+
+// ---------------------------------------------------------------
+// 資產快照
+// ---------------------------------------------------------------
+
+func inventoryCounts(c *worldClient) map[int32]int64 {
+	out := map[int32]int64{}
+	for _, st := range c.inventorySnapshot() {
+		if st.ItemID != 0 {
+			out[st.ItemID] += int64(st.Count)
+		}
+	}
+	return out
+}
+
+func (run *worldRun) warehouseCounts(c *worldClient, st *shopState) (map[int32]int64, error) {
+	rows, err := run.openWarehouseW(c, st)
+	if err != nil {
+		return nil, err
+	}
+	out := map[int32]int64{}
+	for _, row := range rows {
+		if id := run.names.lookup(row.Name); id != 0 {
+			out[id] += int64(row.Count)
+		}
+	}
+	return out, nil
+}
+
+var warehouseShopStates sync.Map // actor index → *shopState
+
+func (run *worldRun) warehouseState(c *worldClient) (*shopState, error) {
+	v, ok := warehouseShopStates.Load(c.actor.Index)
+	if ok {
+		return v.(*shopState), nil
+	}
+	npc := run.m.Npcs[c.actor.WarehouseNpc]
+	id, err := run.resolveNpc(c, npc)
+	if err != nil {
+		return nil, err
+	}
+	st := &shopState{npcObjID: id}
+	warehouseShopStates.Store(c.actor.Index, st)
+	return st, nil
+}
+
+func (run *worldRun) snapshotStart() error {
+	for _, c := range run.clients {
+		run.startInv[c.actor.Index] = inventoryCounts(c)
+		if c.actor.Role == roleWorldWarehouse {
+			st, err := run.warehouseState(c)
+			if err != nil {
+				return err
+			}
+			counts, err := run.warehouseCounts(c, st)
+			if err != nil {
+				return fmt.Errorf("%s 讀取倉庫起始持有: %w", c.label, err)
+			}
+			run.startWh[c.actor.Index] = counts
+		}
+	}
+	return nil
+}
+
+func (run *worldRun) collectEndWarehouse() error {
+	var firstErr error
+	for _, c := range run.clients {
+		if c.actor.Role != roleWorldWarehouse {
+			continue
+		}
+		st, err := run.warehouseState(c)
+		if err == nil {
+			var counts map[int32]int64
+			counts, err = run.warehouseCounts(c, st)
+			if err == nil {
+				run.endWh[c.actor.Index] = counts
+				continue
+			}
+		}
+		if firstErr == nil {
+			firstErr = fmt.Errorf("%s 結束時讀取倉庫失敗: %w", c.label, err)
+		}
+	}
+	return firstErr
+}
+
+// ---------------------------------------------------------------
+// 排程：每個 actor（或配對）一條理想時間軸
+// ---------------------------------------------------------------
+
+type actorSchedule struct {
+	role  string
+	rng   *rand.Rand
+	think [2]int
+	next  time.Time
+}
+
+func (run *worldRun) newSchedule(role string, seed int64) *actorSchedule {
+	s := &actorSchedule{role: role, rng: rand.New(rand.NewSource(seed)), think: run.m.thinkRange(role)}
+	s.next = run.start.Add(s.interval())
+	return s
+}
+
+func (s *actorSchedule) interval() time.Duration {
+	lo, hi := s.think[0], s.think[1]
+	ms := lo
+	if hi > lo {
+		ms += s.rng.Intn(hi - lo + 1)
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// waitSlot 等到下一個理想槽位；回傳排程時間與是否應繼續。
+func (run *worldRun) waitSlot(ctx context.Context, s *actorSchedule) (time.Time, bool) {
+	wait := time.Until(s.next)
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return s.next, false
+		case <-t.C:
+		}
+	}
+	if ctx.Err() != nil {
+		return s.next, false
+	}
+	return s.next, true
+}
+
+// advance 推進理想時間軸；若前一操作完成時間已超過下一槽位，略過被錯過的槽位而不追趕。
+func (run *worldRun) advance(s *actorSchedule, finished time.Time) {
+	stats := run.stats(s.role)
+	interval := s.interval()
+	s.next = s.next.Add(interval)
+	if s.next.Before(finished) {
+		missed := int64(finished.Sub(s.next)/interval) + 1
+		s.next = s.next.Add(time.Duration(missed) * interval)
+		run.schedMu.Lock()
+		stats.Missed += missed
+		stats.Offered += missed
+		run.schedMu.Unlock()
+	}
+}
+
+func (run *worldRun) recordSlot(c *worldClient, op string, scheduled, started time.Time, executed bool) {
+	stats := run.stats(c.actor.Role)
+	run.schedMu.Lock()
+	stats.Offered++
+	if executed {
+		stats.Achieved++
+		run.actorAchieved[c.actor.Index]++
+	} else {
+		stats.Idle++
+	}
+	run.schedMu.Unlock()
+	lag := started.Sub(scheduled)
+	if lag < 0 {
+		lag = 0
+	}
+	run.metric(run.lag, op).record(outcomeSuccess, lag, run.measured(scheduled), started)
+}
+
+// paced 確保同類操作不快於最小間隔（合法遊戲速度）。
+func paced(ctx context.Context, last *time.Time, min time.Duration) bool {
+	if !last.IsZero() {
+		if wait := time.Until(last.Add(min)); wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return false
+			case <-t.C:
+			}
+		}
+	}
+	*last = time.Now()
+	return ctx.Err() == nil
+}
+
+func (run *worldRun) runActors() {
+	ctx, cancel := context.WithDeadline(context.Background(), run.stopAt)
+	defer cancel()
+	var wg sync.WaitGroup
+	driven := map[int]bool{}
+	for _, c := range run.clients {
+		if driven[c.actor.Index] {
+			continue
+		}
+		switch c.actor.Role {
+		case roleWorldTrade:
+			partner := run.clients[*c.actor.PartnerIndex]
+			driven[c.actor.Index], driven[partner.actor.Index] = true, true
+			wg.Add(1)
+			go func(a, b *worldClient) { defer wg.Done(); run.tradePairLoop(ctx, a, b) }(c, partner)
+		case roleWorldMove:
+			obs := run.clients[c.actor.ObserverIndex]
+			if run.teleportPair(c, obs) {
+				driven[c.actor.Index], driven[obs.actor.Index] = true, true
+				wg.Add(1)
+				go func(a, b *worldClient) { defer wg.Done(); run.movePairLoop(ctx, a, b) }(c, obs)
+				continue
+			}
+			driven[c.actor.Index] = true
+			wg.Add(1)
+			go func(a *worldClient) { defer wg.Done(); run.moveLoopW(ctx, a) }(c)
+		default:
+			driven[c.actor.Index] = true
+			wg.Add(1)
+			go func(a *worldClient) { defer wg.Done(); run.singleLoop(ctx, a) }(c)
+		}
+	}
+	wg.Wait()
+}
+
+// teleportPair：兩個 move 角色互為 observer 且都有書籤 → 同一時間軸驅動並一起傳送。
+func (run *worldRun) teleportPair(a, b *worldClient) bool {
+	return run.m.Items.TeleportScroll != 0 && b.actor.Role == roleWorldMove && b.actor.ObserverIndex == a.actor.Index &&
+		a.actor.BookmarkOut != 0 && b.actor.BookmarkOut != 0
+}
+
+// singleLoop 驅動 pve / npc / warehouse / social 單一 actor。
+func (run *worldRun) singleLoop(ctx context.Context, c *worldClient) {
+	s := run.newSchedule(c.actor.Role, int64(c.actor.Index)+1)
+	// 永不銷毀：金幣、藥水、卷軸、換裝武器、交易／倉庫／商店物；其餘物品只保留起始數量。
+	st := &actorState{startSlots: c.slotCount(), reserved: map[int32]bool{}}
+	for _, id := range []int32{run.m.Items.Gold, run.m.Items.HealPotion, run.m.Items.TeleportScroll, run.m.Items.SwapWeaponA, run.m.Items.SwapWeaponB, run.m.Items.ShopBuy, run.m.Items.ShopSell, run.m.Items.TradeItem, run.m.Items.WhItem} {
+		if id != 0 {
+			st.reserved[id] = true
+		}
+	}
+	for {
+		scheduled, ok := run.waitSlot(ctx, s)
+		if !ok {
+			return
+		}
+		started := time.Now()
+		var op string
+		var executed bool
+		var err error
+		switch c.actor.Role {
+		case roleWorldPvE:
+			op, executed, err = run.pveStep(ctx, c, st)
+		case roleWorldNpc:
+			op, executed, err = run.npcStep(ctx, c, st)
+		case roleWorldWarehouse:
+			op, executed, err = run.warehouseStep(ctx, c, st)
+		case roleWorldSocial:
+			op, executed, err = run.socialStep(ctx, c, st)
+		}
+		if errors.Is(err, errClientClosed) {
+			run.finishOp(c, op, started, err)
+			return
+		}
+		run.recordSlot(c, op, scheduled, started, executed)
+		run.advance(s, time.Now())
+	}
+}
+
+// actorState 跨槽位的角色狀態。
+type actorState struct {
+	lastMove, lastAttack, lastCast, lastPotion time.Time
+	lowManaUntil                               time.Time
+	startSlots                                 int
+	reserved                                   map[int32]bool // 起始庫存物品 ID（不可銷毀）
+	fullWarned, potionWarned, scrollWarned     bool
+	zeroDamage                                 int64
+	cycle                                      int
+	steps                                      int
+	kills                                      int
+	attacks                                    int
+	chatSeq                                    int64
+	inParty                                    bool
+	shop, sell, wh                             *shopState
+	swapToB                                    bool
+	away                                       bool // 傳送：目前在遠端書籤
+}
+
+// ---------------------------------------------------------------
+// PvE
+// ---------------------------------------------------------------
+
+func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState) (string, bool, error) {
+	pace := run.m.Pace
+	obs := run.clients[c.actor.ObserverIndex]
+
+	if c.isDead() {
+		started := time.Now()
+		err := run.opRestart(c)
+		run.finishOp(c, "death_restart", started, err)
+		if err == nil {
+			run.restarts.Add(1)
+			rx, ry := mustPos(c)
+			run.note(c, "death_restart", "death", fmt.Sprintf("重生於 (%d,%d)", rx, ry))
+		}
+		return "death_restart", true, err
+	}
+
+	hp, maxHP, mp, _ := c.vitals()
+	needHeal := maxHP > 0 && hp*100/maxHP < int32(pace.HealBelowPercent)
+	manaOK := time.Now().After(st.lowManaUntil)
+	if needHeal {
+		if run.m.Skills.Heal != 0 && manaOK && mp >= 4 {
+			if !paced(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
+				return "cast_heal", false, nil
+			}
+			c.setOp("cast_heal")
+			started := time.Now()
+			err := run.opCastHeal(c, obs, run.m.Skills.Heal)
+			c.setOp("idle")
+			if errors.Is(err, errLowMana) {
+				run.markLowMana(c, st, "cast_heal", mp)
+				err = nil // 資源狀態，不是失敗；改喝水
+			} else {
+				run.finishOp(c, "cast_heal", started, err)
+				return "cast_heal", true, err
+			}
+		}
+		if !paced(ctx, &st.lastPotion, time.Duration(pace.PotionIntervalMS)*time.Millisecond) {
+			return "potion", false, nil
+		}
+		if c.countOf(run.m.Items.HealPotion) == 0 {
+			run.warnResource(c, &st.potionWarned, "potion", "治癒藥水耗盡，PvE 無法補血")
+			return "potion", false, nil
+		}
+		c.setOp("potion")
+		started := time.Now()
+		err := run.opPotion(c)
+		c.setOp("idle")
+		run.finishOp(c, "potion", started, err)
+		if err == nil {
+			run.potions.Add(1)
+		}
+		return "potion", true, err
+	}
+
+	// 背包格數超過起始＋slack：銷毀非保留掉落物（真實 C_DESTROY_ITEM），避免 2 小時塞滿而空揮。
+	if c.slotCount() > st.startSlots+run.m.Items.LootCleanupSlack {
+		c.setOp("destroy_loot")
+		started := time.Now()
+		found, err := run.opDestroyLoot(c, st.reserved, run.startInv[c.actor.Index])
+		c.setOp("idle")
+		if found {
+			run.finishOp(c, "destroy_loot", started, err)
+			if err == nil {
+				run.destroyed.Add(1)
+			}
+			return "destroy_loot", true, err
+		}
+		if !st.fullWarned {
+			st.fullWarned = true
+			run.note(c, "destroy_loot", "resource", fmt.Sprintf("背包 %d 格皆為保留物品，無法再清理", c.slotCount()))
+		}
+	}
+	if st.attacks > 0 && st.attacks%10 == 0 {
+		// 每 10 次攻擊做一次自丟自撿（真實 C_DROP / C_GET 路徑）
+		st.attacks++
+		c.setOp("pickup")
+		err := run.opDropPickup(c)
+		c.setOp("idle")
+		if err == nil {
+			run.dropPickups.Add(1)
+		}
+		return "pickup", true, err
+	}
+
+	id, tx, ty, found := c.nearestMob(run.m.mobGfx())
+	if !found {
+		return "pve_idle", false, nil
+	}
+	px, py, _ := c.position()
+	dist := chebyshev(px, py, tx, ty)
+	useSpell := run.m.Skills.Attack != 0 && manaOK && mp >= 10
+	// 施法可在 2 格內；近戰需靠到 1 格（2 格的近戰會被判 MISS）。
+	reach := int32(1)
+	if useSpell {
+		reach = 2
+	}
+	if dist > reach {
+		// 向目標走一步（南北優先，避免走進鄰人與 NPC 格）
+		if !paced(ctx, &st.lastMove, time.Duration(pace.MoveStepMS)*time.Millisecond) {
+			return "move", false, nil
+		}
+		heading := headingToward(px, py, tx, ty)
+		c.setOp("move")
+		started := time.Now()
+		err := run.opMove(c, obs, heading)
+		c.setOp("idle")
+		run.finishOp(c, "move", started, err)
+		return "move", true, err
+	}
+
+	if useSpell {
+		if !paced(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
+			return "cast_attack", false, nil
+		}
+		c.setOp("cast_attack")
+		started := time.Now()
+		err := run.opCastAttack(c, run.m.Skills.Attack, id, tx, ty)
+		c.setOp("idle")
+		if errors.Is(err, errLowMana) {
+			run.markLowMana(c, st, "cast_attack", mp)
+			// 當槽改近戰，不重複失敗施法
+		} else {
+			run.finishOp(c, "cast_attack", started, err)
+			st.attacks++
+			if err == nil {
+				run.hits.Add(1)
+			}
+			run.checkKill(c, st, id)
+			return "cast_attack", true, err
+		}
+	}
+	if !paced(ctx, &st.lastAttack, time.Duration(pace.AttackIntervalMS)*time.Millisecond) {
+		return "attack", false, nil
+	}
+	c.setOp("attack")
+	started := time.Now()
+	dmg, err := run.opAttack(c, id, tx, ty)
+	c.setOp("idle")
+	run.finishOp(c, "attack", started, err)
+	st.attacks++
+	if err == nil {
+		if dmg == 0 {
+			st.zeroDamage++
+			run.zeroDamage.Add(1)
+		} else {
+			run.hits.Add(1)
+		}
+	}
+	run.checkKill(c, st, id)
+	return "attack", true, err
+}
+
+// warnResource 資源耗盡時記一次事件（報告需明記，不得視為正常 PvE）。
+func (run *worldRun) warnResource(c *worldClient, flag *bool, op, detail string) {
+	if *flag {
+		return
+	}
+	*flag = true
+	run.lowResource.Add(1)
+	run.note(c, op, "resource", detail)
+}
+
+func (run *worldRun) markLowMana(c *worldClient, st *actorState, op string, mp int32) {
+	st.lowManaUntil = time.Now().Add(30 * time.Second)
+	run.lowMana.Add(1)
+	run.note(c, op, "resource", fmt.Sprintf("MP 不足（mp=%d），30 秒內改近戰／藥水等待回魔", mp))
+}
+
+// checkKill 攻擊後短暫等待死亡動作（在同一 tick 送達），計入擊殺數。
+func (run *worldRun) checkKill(c *worldClient, st *actorState, npcID int32) {
+	deadline := time.Now().Add(150 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if c.npcDead(npcID) {
+			st.kills++
+			run.kills.Add(1)
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func headingToward(px, py, tx, ty int32) byte {
+	dx, dy := tx-px, ty-py
+	// 先走南北，再走東西；八方向僅在同時需要時使用
+	switch {
+	case dy < 0 && dx == 0:
+		return 0
+	case dy > 0 && dx == 0:
+		return 4
+	case dx > 0 && dy == 0:
+		return 2
+	case dx < 0 && dy == 0:
+		return 6
+	case dx > 0 && dy < 0:
+		return 1
+	case dx > 0 && dy > 0:
+		return 3
+	case dx < 0 && dy > 0:
+		return 5
+	default:
+		return 7
+	}
+}
+
+func mustPos(c *worldClient) (int32, int32) {
+	x, y, _ := c.position()
+	return x, y
+}
+
+// ---------------------------------------------------------------
+// move：南北往返；配對時每 TeleportEvery 步一起書籤傳送
+// ---------------------------------------------------------------
+
+func (run *worldRun) moveLoopW(ctx context.Context, c *worldClient) {
+	s := run.newSchedule(roleWorldMove, int64(c.actor.Index)+1)
+	obs := run.clients[c.actor.ObserverIndex]
+	st := &actorState{}
+	for {
+		scheduled, ok := run.waitSlot(ctx, s)
+		if !ok {
+			return
+		}
+		started := time.Now()
+		if !paced(ctx, &st.lastMove, time.Duration(run.m.Pace.MoveStepMS)*time.Millisecond) {
+			return
+		}
+		heading := southNorthHeading(st.steps) // fixture 只保證南方一格可走：先南再北
+		c.setOp("move")
+		err := run.opMove(c, obs, heading)
+		c.setOp("idle")
+		run.finishOp(c, "move", started, err)
+		if errors.Is(err, errClientClosed) {
+			return
+		}
+		st.steps++
+		run.recordSlot(c, "move", scheduled, started, true)
+		run.advance(s, time.Now())
+	}
+}
+
+// southNorthHeading：偶數步往南（4）、奇數步往北（0），回到原點。
+func southNorthHeading(step int) byte {
+	if step%2 == 0 {
+		return 4
+	}
+	return 0
+}
+
+func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
+	s := run.newSchedule(roleWorldMove, int64(a.actor.Index)+1)
+	st := &actorState{}
+	pacing := map[*worldClient]*time.Time{a: new(time.Time), b: new(time.Time)} // 每人獨立節奏
+	every := run.m.Items.TeleportEvery
+	for {
+		scheduled, ok := run.waitSlot(ctx, s)
+		if !ok {
+			return
+		}
+		if every > 0 && st.steps > 0 && st.steps%every == 0 {
+			// 兩人依序傳送（出去 / 回家）
+			for _, c := range []*worldClient{a, b} {
+				bookmark, expect := c.actor.BookmarkOut, c.actor.TeleportTo
+				if st.away {
+					bookmark = c.actor.BookmarkHome
+					expect = &worldLoc{MapID: c.actor.MapID, X: c.actor.X, Y: c.actor.Y}
+				}
+				if c.countOf(run.m.Items.TeleportScroll) == 0 {
+					run.warnResource(c, &st.scrollWarned, "teleport", "傳送卷軸耗盡，停止傳送")
+					break
+				}
+				c.setOp("teleport")
+				ts := time.Now()
+				err := run.opTeleport(c, bookmark, expect)
+				c.setOp("idle")
+				run.finishOp(c, "teleport", ts, err)
+				if errors.Is(err, errClientClosed) {
+					return
+				}
+				if err == nil {
+					run.teleports.Add(1)
+				}
+				run.recordSlot(c, "teleport", scheduled, ts, true)
+			}
+			st.away = !st.away
+			st.steps = 0 // 傳送後重置方向：下一步先往南
+			run.advance(s, time.Now())
+			continue
+		}
+		heading := southNorthHeading(st.steps)
+		for _, pair := range [][2]*worldClient{{a, b}, {b, a}} {
+			mover, obs := pair[0], pair[1]
+			if !paced(ctx, pacing[mover], time.Duration(run.m.Pace.MoveStepMS)*time.Millisecond) {
+				return
+			}
+			mover.setOp("move")
+			ms := time.Now()
+			err := run.opMove(mover, obs, heading)
+			mover.setOp("idle")
+			run.finishOp(mover, "move", ms, err)
+			if errors.Is(err, errClientClosed) {
+				return
+			}
+			run.recordSlot(mover, "move", scheduled, ms, true)
+		}
+		st.steps++
+		run.advance(s, time.Now())
+	}
+}
+
+// ---------------------------------------------------------------
+// npc：買 → 喝 → 賣（若有收購 NPC）→ 換裝
+// ---------------------------------------------------------------
+
+func (run *worldRun) npcStep(ctx context.Context, c *worldClient, st *actorState) (string, bool, error) {
+	it := run.m.Items
+	if st.shop == nil {
+		npc := run.m.Npcs[c.actor.ShopNpc]
+		id, err := run.resolveNpc(c, npc)
+		if err != nil {
+			run.finishOp(c, "shop_buy", time.Now(), fmt.Errorf("%w: %v", errSkipped, err))
+			return "shop_buy", true, err
+		}
+		st.shop = &shopState{npcObjID: id}
+		if it.ShopSell != 0 {
+			sell := run.m.Npcs[c.actor.SellNpc]
+			if sid, err := run.resolveNpc(c, sell); err == nil {
+				if sid == id {
+					st.sell = st.shop
+				} else {
+					st.sell = &shopState{npcObjID: sid}
+				}
+			}
+		}
+	}
+	steps := []string{"shop_buy", "potion"}
+	if it.ShopSell != 0 && st.sell != nil {
+		steps = append(steps, "shop_sell")
+	}
+	if it.SwapWeaponA != 0 {
+		steps = append(steps, "equip")
+	}
+	op := steps[st.cycle%len(steps)]
+	st.cycle++
+	c.setOp(op)
+	defer c.setOp("idle")
+	started := time.Now()
+	var err error
+	switch op {
+	case "shop_buy":
+		err = run.opShopBuy(c, st.shop, run.m.Npcs[c.actor.ShopNpc].CastleTaxRate)
+		if err == nil {
+			run.buys.Add(1)
+			run.shopPaid.Add(shopPaymentForListPrice(it.ShopBuyPrice, it.ShopBuyQty, run.m.Npcs[c.actor.ShopNpc].CastleTaxRate))
+		}
+	case "potion":
+		if !paced(ctx, &st.lastPotion, time.Duration(run.m.Pace.PotionIntervalMS)*time.Millisecond) {
+			return op, false, nil
+		}
+		err = run.opPotion(c)
+		if err == nil {
+			run.potions.Add(1)
+		}
+	case "shop_sell":
+		err = run.opShopSell(c, st.sell)
+		if err == nil {
+			run.sells.Add(1)
+			run.shopEarned.Add(int64(it.ShopSellPrice) * int64(it.ShopSellQty))
+		}
+	case "equip":
+		weapon := it.SwapWeaponA
+		if st.swapToB {
+			weapon = it.SwapWeaponB
+		}
+		st.swapToB = !st.swapToB
+		err = run.opEquip(c, weapon)
+	}
+	run.finishOp(c, op, started, err)
+	return op, true, err
+}
+
+// ---------------------------------------------------------------
+// warehouse
+// ---------------------------------------------------------------
+
+func (run *worldRun) warehouseStep(_ context.Context, c *worldClient, st *actorState) (string, bool, error) {
+	if st.wh == nil {
+		ws, err := run.warehouseState(c)
+		if err != nil {
+			run.finishOp(c, "warehouse_cycle", time.Now(), fmt.Errorf("%w: %v", errSkipped, err))
+			return "warehouse_cycle", true, err
+		}
+		st.wh = ws
+	}
+	c.setOp("warehouse_cycle")
+	defer c.setOp("idle")
+	withdrew, err := run.opWarehouseCycle(c, st.wh)
+	if withdrew {
+		run.withdrawals.Add(1)
+	}
+	return "warehouse_cycle", true, err
+}
+
+// ---------------------------------------------------------------
+// social：聊天 → 組隊 → 離隊
+// ---------------------------------------------------------------
+
+func (run *worldRun) socialStep(_ context.Context, c *worldClient, st *actorState) (string, bool, error) {
+	obs := run.clients[c.actor.ObserverIndex]
+	partner := run.clients[*c.actor.PartnerIndex]
+	var op string
+	switch st.cycle % 3 {
+	case 0:
+		op = "chat"
+	case 1:
+		op = "party_invite"
+	default:
+		op = "party_leave"
+	}
+	st.cycle++
+	c.setOp(op)
+	defer c.setOp("idle")
+	started := time.Now()
+	var err error
+	switch op {
+	case "chat":
+		st.chatSeq++
+		err = run.opChat(c, obs, st.chatSeq)
+	case "party_invite":
+		err = run.opPartyInvite(c, partner)
+		st.inParty = err == nil
+	case "party_leave":
+		if !st.inParty {
+			return op, false, nil
+		}
+		err = run.opPartyLeave(c)
+		st.inParty = false
+	}
+	run.finishOp(c, op, started, err)
+	return op, true, err
+}
+
+// ---------------------------------------------------------------
+// trade pair
+// ---------------------------------------------------------------
+
+func (run *worldRun) tradePairLoop(ctx context.Context, a, b *worldClient) {
+	s := run.newSchedule(roleWorldTrade, int64(a.actor.Index)+1)
+	initiatorIsA := true
+	for {
+		scheduled, ok := run.waitSlot(ctx, s)
+		if !ok {
+			return
+		}
+		started := time.Now()
+		init, resp := a, b
+		if !initiatorIsA {
+			init, resp = b, a
+		}
+		init.setOp("trade")
+		resp.setOp("trade")
+		err := run.opTrade(init, resp)
+		init.setOp("idle")
+		resp.setOp("idle")
+		run.finishOp(init, "trade", started, err)
+		if errors.Is(err, errClientClosed) {
+			return
+		}
+		// 配對兩人各算一個活躍槽位
+		run.recordSlot(a, "trade", scheduled, started, true)
+		run.recordSlot(b, "trade", scheduled, started, true)
+		initiatorIsA = !initiatorIsA
+		run.advance(s, time.Now())
+	}
+}
+
+// ---------------------------------------------------------------
+// 報告
+// ---------------------------------------------------------------
+
+func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt time.Time, holdingsErr, ledgerErr error) {
+	r.MeasuredS = window.Seconds()
+	r.FinishedAt = finishedAt.Format(time.RFC3339)
+	r.WorkloadStartedAt = run.start.Format(time.RFC3339Nano)
+	r.MeasuredStartedAt = run.measure.Format(time.RFC3339Nano)
+	r.LoginLatency = run.loginMetrics.report(0).Latency
+
+	run.metricsMu.Lock()
+	for name, m := range run.metrics {
+		r.Ops[name] = m.report(window)
+	}
+	for name, m := range run.lag {
+		r.Lag[name] = m.report(window).Latency
+	}
+	for key, m := range run.group {
+		parts := strings.SplitN(key, "|", 2)
+		if r.ByPlacement[parts[0]] == nil {
+			r.ByPlacement[parts[0]] = map[string]opReport{}
+		}
+		r.ByPlacement[parts[0]][parts[1]] = m.report(window)
+	}
+	run.metricsMu.Unlock()
+
+	run.schedMu.Lock()
+	for role, s := range run.sched {
+		r.Schedule[role] = *s
+	}
+	run.schedMu.Unlock()
+
+	for name, op := range r.Ops {
+		if target, ok := run.m.SLO[name]; ok && op.Success > 0 {
+			r.SLO[name] = sloResult{P95Target: target[0], P99Target: target[1], P95: op.Latency.P95, P99: op.Latency.P99,
+				OK: op.Latency.P95 <= target[0] && op.Latency.P99 <= target[1]}
+		}
+	}
+	if target, ok := run.m.SLO["login"]; ok {
+		r.SLO["login"] = sloResult{P95Target: target[0], P99Target: target[1], P95: r.LoginLatency.P95, P99: r.LoginLatency.P99,
+			OK: r.LoginLatency.P95 <= target[0] && r.LoginLatency.P99 <= target[1]}
+	}
+
+	var sent int64
+	for _, c := range run.clients {
+		r.PacketBufferOverflows += c.overflows.Load()
+		sent += c.sentTotal.Load()
+	}
+	r.SentPackets = sent
+	r.Totals = worldTotals{
+		Kills: run.kills.Load(), Potions: run.potions.Load(), DropPickups: run.dropPickups.Load(),
+		ShopBuys: run.buys.Load(), ShopSells: run.sells.Load(), ShopPaid: run.shopPaid.Load(), ShopEarned: run.shopEarned.Load(),
+		WarehouseWithdrawals: run.withdrawals.Load(), Teleports: run.teleports.Load(),
+		Deaths: run.restarts.Load(), LowManaEvents: run.lowMana.Load(),
+		AttackHits: run.hits.Load(), AttackZeroDamage: run.zeroDamage.Load(),
+		LootDestroyed: run.destroyed.Load(), ResourceExhaustedEvents: run.lowResource.Load(),
+	}
+	if t := r.Totals; t.AttackHits+t.AttackZeroDamage > 0 && t.AttackZeroDamage*2 > t.AttackHits+t.AttackZeroDamage {
+		r.Uncovered = append(r.Uncovered, fmt.Sprintf("attack：無傷攻擊 %d 次佔多數（有效 %d），PvE 可能處於資源耗盡或目標無效，不得視為正常", t.AttackZeroDamage, t.AttackHits))
+	}
+	if r.Totals.ResourceExhaustedEvents > 0 {
+		r.Uncovered = append(r.Uncovered, fmt.Sprintf("resource：%d 位 actor 發生資源耗盡（藥水／卷軸／背包），見 events kind=resource", r.Totals.ResourceExhaustedEvents))
+	}
+	if run.m.Items.ShopSell == 0 {
+		r.Uncovered = append(r.Uncovered, "shop_sell：manifest items.shop_sell=0，NPC 賣出未覆蓋")
+	}
+	if run.m.Items.SwapWeaponA == 0 {
+		r.Uncovered = append(r.Uncovered, "equip：未設定 swap_weapon_a/b，換裝未覆蓋")
+	}
+	if run.m.Items.TeleportScroll == 0 {
+		r.Uncovered = append(r.Uncovered, "teleport：未設定 teleport_scroll／書籤，轉圖未覆蓋")
+	}
+	if run.m.Skills.Attack == 0 {
+		r.Uncovered = append(r.Uncovered, "cast_attack：skills.attack=0，攻擊技能未覆蓋")
+	}
+	for _, name := range []string{"attack", "cast_attack", "cast_heal", "potion", "pickup", "shop_buy", "trade", "warehouse_cycle", "chat", "party_invite", "teleport", "equip", "shop_sell"} {
+		if op, ok := r.Ops[name]; !ok || op.Success+op.Warmup.Success == 0 {
+			if !strings.HasPrefix(joinStrings(r.Uncovered, "\n"), name) {
+				r.Uncovered = append(r.Uncovered, name+"：本輪沒有任何成功樣本，不得視為通過")
+			}
+		}
+	}
+	sort.Strings(r.Uncovered)
+
+	r.AssetAggregates = run.ledger.aggregates()
+	r.AssetEventCount = run.ledger.eventCount()
+	r.Holdings = run.holdings()
+	r.AssetChecks = run.assetChecks()
+	r.Events, r.EventsDropped = run.events.snapshot()
+	r.Disconnects = run.disconnects.Load()
+	r.OK, r.Failure = run.judge(r, holdingsErr, ledgerErr)
+	r.CapacityStatus, r.CapacityPass, r.CapacityReasons = run.capacity(r)
+}
+
+// 第一階段容量判定門檻。
+const (
+	capacityMinWarmup   = 300 * time.Second  // warmup 5 分
+	capacityMinMeasured = 1200 * time.Second // 正式 20 分
+	capacityMinSamples  = 20                 // 每個必要操作至少 20 個量測成功樣本
+	capacityMaxMissed   = 0.05               // 排程略過比例上限
+	capacityMaxIdle     = 0.25               // 無事可做比例上限
+)
+
+// capacity 嚴格判定：OK 只代表沒有錯誤；capacity_pass 另要求必要操作都有足夠樣本、
+// 全部 SLO 達標、無資源耗盡、排程落後／閒置在上限內、每位 actor 都活躍。
+// 短於正式長度的執行標為 incomplete，不得宣稱通過。
+func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons []string) {
+	if !r.OK {
+		reasons = append(reasons, "基本判定失敗: "+r.Failure)
+	}
+	required := []string{"move", "potion", "drop", "pickup", "shop_buy", "trade", "trade_confirm",
+		"warehouse_deposit", "warehouse_withdraw", "warehouse_cycle", "chat", "party_invite", "party_leave"}
+	if run.m.Skills.Attack != 0 {
+		required = append(required, "cast_attack")
+	} else {
+		required = append(required, "attack")
+	}
+	if run.m.Items.TeleportScroll != 0 {
+		required = append(required, "teleport")
+	}
+	if run.m.Items.SwapWeaponA != 0 {
+		required = append(required, "equip")
+	}
+	if run.m.Items.ShopSell != 0 {
+		required = append(required, "shop_sell")
+	}
+	for _, name := range required {
+		op, ok := r.Ops[name]
+		if !ok || op.Success < capacityMinSamples {
+			reasons = append(reasons, fmt.Sprintf("%s 量測成功樣本 %d < %d", name, op.Success, capacityMinSamples))
+		}
+	}
+	for _, name := range sortedSLOKeys(r.SLO) {
+		if s := r.SLO[name]; !s.OK {
+			reasons = append(reasons, fmt.Sprintf("%s p95=%.1f/p99=%.1f 超過目標 %.0f/%.0f", name, s.P95, s.P99, s.P95Target, s.P99Target))
+		}
+	}
+	for _, u := range r.Uncovered {
+		reasons = append(reasons, "未覆蓋: "+u)
+	}
+	if r.Totals.ResourceExhaustedEvents > 0 || r.Totals.LowManaEvents > 0 {
+		reasons = append(reasons, fmt.Sprintf("資源狀態: 耗盡 %d 次、MP 不足 %d 次", r.Totals.ResourceExhaustedEvents, r.Totals.LowManaEvents))
+	}
+	for _, role := range sortedScheduleKeys(r.Schedule) {
+		s := r.Schedule[role]
+		if s.Offered == 0 {
+			reasons = append(reasons, role+" 沒有任何排程槽位")
+			continue
+		}
+		if float64(s.Missed)/float64(s.Offered) > capacityMaxMissed {
+			reasons = append(reasons, fmt.Sprintf("%s 排程略過 %d/%d 超過 %.0f%%", role, s.Missed, s.Offered, capacityMaxMissed*100))
+		}
+		if float64(s.Idle)/float64(s.Offered) > capacityMaxIdle {
+			reasons = append(reasons, fmt.Sprintf("%s 閒置 %d/%d 超過 %.0f%%", role, s.Idle, s.Offered, capacityMaxIdle*100))
+		}
+	}
+	run.schedMu.Lock()
+	inactive := 0
+	for _, c := range run.clients {
+		if run.actorAchieved[c.actor.Index] == 0 {
+			inactive++
+		}
+	}
+	run.schedMu.Unlock()
+	if inactive > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d 位 actor 整場沒有完成任何操作", inactive))
+	}
+	incomplete := run.cfg.Warmup < capacityMinWarmup || time.Duration(r.MeasuredS*float64(time.Second)) < capacityMinMeasured
+	switch {
+	case incomplete:
+		reasons = append([]string{fmt.Sprintf("執行長度不足正式門檻（warmup %.0fs / measured %.0fs，需 %.0fs / %.0fs）", r.WarmupS, r.MeasuredS, capacityMinWarmup.Seconds(), capacityMinMeasured.Seconds())}, reasons...)
+		return "incomplete", false, reasons
+	case len(reasons) == 0:
+		return "pass", true, nil
+	default:
+		return "fail", false, reasons
+	}
+}
+
+func sortedSLOKeys(m map[string]sloResult) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func sortedScheduleKeys(m map[string]schedStats) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (run *worldRun) holdings() []actorHoldings {
+	out := make([]actorHoldings, 0, len(run.clients))
+	for _, c := range run.clients {
+		h := actorHoldings{
+			Actor: c.actor.Index, Account: fmt.Sprintf("%s%03d", run.m.AccountPrefix, run.m.AccountStart+c.actor.Index),
+			CharName: c.charName, CharID: c.charID, Role: c.actor.Role,
+			Inventory: stringKeys(inventoryCounts(c)), StartInv: stringKeys(run.startInv[c.actor.Index]),
+			NetEvents: map[string]int64{},
+		}
+		if wh, ok := run.endWh[c.actor.Index]; ok {
+			h.Warehouse = stringKeys(wh)
+		}
+		if wh, ok := run.startWh[c.actor.Index]; ok {
+			h.StartWh = stringKeys(wh)
+		}
+		run.ledger.mu.Lock()
+		for item, net := range run.ledger.perActor[c.actor.Index] {
+			h.NetEvents[fmt.Sprint(item)] = net
+		}
+		run.ledger.mu.Unlock()
+		out = append(out, h)
+	}
+	return out
+}
+
+func stringKeys(m map[int32]int64) map[string]int64 {
+	out := make(map[string]int64, len(m))
+	for k, v := range m {
+		out[fmt.Sprint(k)] = v
+	}
+	return out
+}
+
+// assetChecks 守恆規則：每條以帳本彙總或總持有核對。
+func (run *worldRun) assetChecks() []assetCheck {
+	it := run.m.Items
+	var checks []assetCheck
+	add := func(name string, item int32, expected, actual int64, note string) {
+		checks = append(checks, assetCheck{Name: name, ItemID: item, Expected: expected, Actual: actual, OK: expected == actual, Note: note})
+	}
+	// 1. 交易對稱：trade 期間金幣與物品淨變動為 0
+	add("trade_gold_symmetric", it.Gold, 0, run.ledger.netFor("trade", it.Gold), "對稱交換後雙方金幣淨變動應為 0")
+	add("trade_item_symmetric", it.TradeItem, 0, run.ledger.netFor("trade", it.TradeItem), "")
+	// 2. 倉庫：物品存領淨 0，金幣 = -手續費×領出次數
+	whNet := run.ledger.netFor("warehouse_deposit", it.WhItem) + run.ledger.netFor("warehouse_withdraw", it.WhItem) + run.ledger.netFor("warehouse_cycle", it.WhItem)
+	add("warehouse_item_roundtrip", it.WhItem, 0, whNet, "存入與領出數量相抵")
+	whGold := run.ledger.netFor("warehouse_deposit", it.Gold) + run.ledger.netFor("warehouse_withdraw", it.Gold) + run.ledger.netFor("warehouse_cycle", it.Gold)
+	add("warehouse_fee", it.Gold, -int64(it.WhFee)*run.withdrawals.Load(), whGold, "每次成功領出扣手續費")
+	// 3. 商店
+	add("shop_buy_gold", it.Gold, -run.shopPaid.Load(), run.ledger.netFor("shop_buy", it.Gold), "列表價＋戰爭稅 15%＋城堡稅")
+	add("shop_buy_item", it.ShopBuy, int64(it.ShopBuyQty)*run.buys.Load(), run.ledger.netFor("shop_buy", it.ShopBuy), "")
+	if it.ShopSell != 0 {
+		add("shop_sell_gold", it.Gold, run.shopEarned.Load(), run.ledger.netFor("shop_sell", it.Gold), "收購價無稅")
+		add("shop_sell_item", it.ShopSell, -int64(it.ShopSellQty)*run.sells.Load(), run.ledger.netFor("shop_sell", it.ShopSell), "")
+	}
+	// 4. 藥水消耗
+	add("potion_consumed", it.HealPotion, -run.potions.Load(), run.ledger.netFor("potion", it.HealPotion), "每次成功喝水 -1")
+	// 5. 自丟自撿淨 0
+	add("drop_pickup_roundtrip", it.HealPotion, 0, run.ledger.netFor("drop", it.HealPotion)+run.ledger.netFor("pickup", it.HealPotion), "")
+	// 6. 每位 actor：結束背包 − 起始背包 = 事件淨額（追蹤一致性）
+	mismatch := 0
+	for _, c := range run.clients {
+		end := inventoryCounts(c)
+		start := run.startInv[c.actor.Index]
+		run.ledger.mu.Lock()
+		nets := run.ledger.perActor[c.actor.Index]
+		run.ledger.mu.Unlock()
+		items := map[int32]bool{}
+		for k := range end {
+			items[k] = true
+		}
+		for k := range start {
+			items[k] = true
+		}
+		for k := range nets {
+			items[k] = true
+		}
+		for item := range items {
+			if end[item]-start[item] != nets[item] {
+				mismatch++
+				if mismatch <= 5 {
+					add(fmt.Sprintf("actor_%d_tracking", c.actor.Index), item, end[item]-start[item], nets[item], "背包變動與事件淨額不一致")
+				}
+			}
+		}
+	}
+	add("actor_tracking_mismatches", 0, 0, int64(mismatch), "所有 actor 的背包變動都有對應事件")
+	// 7. 全域：Σ(背包+倉庫) 結束 = 起始 + Σ 事件淨額（倉庫端變動由領出／存入事件反映在背包）
+	for _, item := range []int32{it.Gold, it.HealPotion} {
+		var startTotal, endTotal, netTotal int64
+		for _, c := range run.clients {
+			startTotal += run.startInv[c.actor.Index][item] + run.startWh[c.actor.Index][item]
+			endTotal += inventoryCounts(c)[item] + run.endWh[c.actor.Index][item]
+		}
+		for _, a := range run.ledger.aggregates() {
+			if a.ItemID == item {
+				netTotal += a.Net
+			}
+		}
+		// 倉庫中持有的變化不產生背包事件；以倉庫起訖差補回
+		var whDelta int64
+		for idx := range run.endWh {
+			whDelta += run.endWh[idx][item] - run.startWh[idx][item]
+		}
+		add("global_conservation", item, startTotal+netTotal+whDelta, endTotal, "Σ背包＋倉庫 = 起始 + 事件淨額 + 倉庫淨額")
+	}
+	return checks
+}
+
+func (run *worldRun) judge(r *worldReport, holdingsErr, ledgerErr error) (bool, string) {
+	var reasons []string
+	for _, chk := range r.AssetChecks {
+		if !chk.OK {
+			reasons = append(reasons, fmt.Sprintf("資產核對失敗 %s item=%d 預期=%d 實際=%d", chk.Name, chk.ItemID, chk.Expected, chk.Actual))
+		}
+	}
+	if holdingsErr != nil {
+		reasons = append(reasons, "結束時倉庫持有讀取失敗: "+holdingsErr.Error())
+	}
+	if ledgerErr != nil {
+		reasons = append(reasons, "資產事件檔寫入失敗: "+ledgerErr.Error())
+	}
+	if r.Disconnects > 0 {
+		reasons = append(reasons, fmt.Sprintf("斷線 %d 次", r.Disconnects))
+	}
+	if r.PacketBufferOverflows > 0 {
+		reasons = append(reasons, fmt.Sprintf("收包緩衝溢出 %d 次", r.PacketBufferOverflows))
+	}
+	for _, name := range sortedOpKeys(r.Ops) {
+		op := r.Ops[name]
+		if op.Errors > 0 || op.Timeouts > 0 || op.Warmup.Errors > 0 || op.Warmup.Timeouts > 0 {
+			reasons = append(reasons, fmt.Sprintf("%s 錯誤=%d 逾時=%d（warmup 錯誤=%d 逾時=%d）", name, op.Errors, op.Timeouts, op.Warmup.Errors, op.Warmup.Timeouts))
+		}
+	}
+	if len(reasons) == 0 {
+		return true, ""
+	}
+	if len(reasons) > 12 {
+		reasons = append(reasons[:12], fmt.Sprintf("...共 %d 項", len(reasons)))
+	}
+	return false, strings.Join(reasons, "; ")
+}

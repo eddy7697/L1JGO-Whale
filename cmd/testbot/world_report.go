@@ -1,0 +1,217 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"sort"
+	"strings"
+)
+
+// worldReport 是 world 情境的 JSON 報告。
+type worldReport struct {
+	Scenario          string         `json:"scenario"`
+	ServerAddr        string         `json:"server_addr"`
+	ManifestPath      string         `json:"manifest_path"`
+	Clients           int            `json:"clients"`
+	Roles             map[string]int `json:"roles"`
+	HotspotActors     int            `json:"hotspot_actors"`
+	StartedAt         string         `json:"started_at"`
+	WorkloadStartedAt string         `json:"workload_started_at"`
+	MeasuredStartedAt string         `json:"measured_started_at"`
+	FinishedAt        string         `json:"finished_at"`
+	WarmupS           float64        `json:"warmup_s"`
+	DurationS         float64        `json:"duration_s"`
+	MeasuredS         float64        `json:"measured_s"`
+	OpTimeoutS        float64        `json:"op_timeout_s"`
+	Pace              worldPace      `json:"pace"`
+
+	Login        opCounts      `json:"login"`
+	LoginLatency latencyReport `json:"login_latency"`
+
+	// Ops 以 client 端完成時間計；Lag 為實際開始時間減理想排程時間（排程落後）。
+	Ops         map[string]opReport            `json:"ops"`
+	Lag         map[string]latencyReport       `json:"lag"`
+	ByPlacement map[string]map[string]opReport `json:"by_placement"` // hotspot / spread → op
+	Schedule    map[string]schedStats          `json:"schedule"`     // role → offered/achieved/missed/idle
+	SLO         map[string]sloResult           `json:"slo"`
+	Totals      worldTotals                    `json:"totals"`
+	Uncovered   []string                       `json:"uncovered"`
+
+	AssetEventsFile string          `json:"asset_events_file"`
+	AssetEventCount int64           `json:"asset_event_count"`
+	AssetAggregates []assetAgg      `json:"asset_aggregates"`
+	AssetChecks     []assetCheck    `json:"asset_checks"`
+	Holdings        []actorHoldings `json:"holdings"`
+
+	Events                []loadEvent `json:"events"`
+	EventsDropped         int64       `json:"events_dropped"`
+	Disconnects           int64       `json:"disconnects"`
+	PacketBufferOverflows int64       `json:"packet_buffer_overflows"`
+	SentPackets           int64       `json:"sent_packets"`
+	// OK：沒有錯誤／逾時／斷線／溢出／資產不符。
+	OK      bool   `json:"ok"`
+	Failure string `json:"failure,omitempty"`
+	// CapacityStatus：pass / fail / incomplete；pass 另要求必要操作樣本、SLO、資源、排程與每人活躍全部達標。
+	CapacityStatus  string   `json:"capacity_status"`
+	CapacityPass    bool     `json:"capacity_pass"`
+	CapacityReasons []string `json:"capacity_reasons,omitempty"`
+}
+
+type sloResult struct {
+	P95Target float64 `json:"p95_target_ms"`
+	P99Target float64 `json:"p99_target_ms"`
+	P95       float64 `json:"p95_ms"`
+	P99       float64 `json:"p99_ms"`
+	OK        bool    `json:"ok"`
+}
+
+type worldTotals struct {
+	Kills                int64 `json:"kills"`
+	Potions              int64 `json:"potions"`
+	DropPickups          int64 `json:"drop_pickups"`
+	ShopBuys             int64 `json:"shop_buys"`
+	ShopSells            int64 `json:"shop_sells"`
+	ShopPaid             int64 `json:"shop_paid_gold"`
+	ShopEarned           int64 `json:"shop_earned_gold"`
+	WarehouseWithdrawals int64 `json:"warehouse_withdrawals"`
+	Teleports            int64 `json:"teleports"`
+	Deaths               int64 `json:"deaths"`
+	LowManaEvents        int64 `json:"low_mana_events"`
+	AttackHits           int64 `json:"attack_hits"`
+	AttackZeroDamage     int64 `json:"attack_zero_damage"`
+	LootDestroyed        int64 `json:"loot_destroyed"`
+	// ResourceExhaustedEvents：藥水／卷軸耗盡或背包滿且無可清理物的 actor 數（報告必須明記）。
+	ResourceExhaustedEvents int64 `json:"resource_exhausted_events"`
+}
+
+func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {
+	r := &worldReport{
+		Scenario: "world", ServerAddr: cfg.Addr, ManifestPath: manifestPath, Clients: len(m.Actors), Roles: m.roleCounts(),
+		WarmupS: cfg.Warmup.Seconds(), DurationS: cfg.Duration.Seconds(), OpTimeoutS: cfg.OpTimeout.Seconds(), Pace: m.Pace,
+		Ops: map[string]opReport{}, Lag: map[string]latencyReport{}, ByPlacement: map[string]map[string]opReport{},
+		Schedule: map[string]schedStats{}, SLO: map[string]sloResult{}, AssetEventsFile: eventsPath,
+	}
+	for _, a := range m.Actors {
+		if a.Hotspot {
+			r.HotspotActors++
+		}
+	}
+	return r
+}
+
+func writeWorldJSON(path string, r *worldReport) error {
+	data, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o644)
+}
+
+func printWorldSummary(r *worldReport) {
+	fmt.Println("========================================")
+	fmt.Printf("  world 結果  clients=%d warmup=%.0fs measured=%.1fs hotspot=%d\n", r.Clients, r.WarmupS, r.MeasuredS, r.HotspotActors)
+	roles := make([]string, 0, len(r.Roles))
+	for k := range r.Roles {
+		roles = append(roles, k)
+	}
+	sort.Strings(roles)
+	for _, k := range roles {
+		s := r.Schedule[k]
+		fmt.Printf("  role %-9s n=%-4d offered=%d achieved=%d missed=%d idle=%d\n", k, r.Roles[k], s.Offered, s.Achieved, s.Missed, s.Idle)
+	}
+	fmt.Printf("  登入: %d/%d 成功  p95=%.1fms p99=%.1fms\n", r.Login.Success, r.Login.Attempts, r.LoginLatency.P95, r.LoginLatency.P99)
+	for _, name := range sortedOpKeys(r.Ops) {
+		op := r.Ops[name]
+		if op.Attempts == 0 && op.Warmup.Attempts == 0 {
+			continue
+		}
+		lag := r.Lag[name]
+		slo := ""
+		if s, ok := r.SLO[name]; ok {
+			if s.OK {
+				slo = " SLO✅"
+			} else {
+				slo = fmt.Sprintf(" SLO❌(%.0f/%.0f)", s.P95Target, s.P99Target)
+			}
+		}
+		fmt.Printf("  %-19s ok=%d err=%d timeout=%d  p50=%.1f p95=%.1f p99=%.1f max=%.1fms  %.2f/s  lag p95=%.0fms%s\n",
+			name, op.Success, op.Errors, op.Timeouts, op.Latency.P50, op.Latency.P95, op.Latency.P99, op.Latency.Max, op.Throughput, lag.P95, slo)
+	}
+	t := r.Totals
+	fmt.Printf("  totals: kills=%d potions=%d drop/pickup=%d buys=%d(paid %d) sells=%d(earned %d) withdrawals=%d teleports=%d deaths=%d lowMana=%d sent=%d\n",
+		t.Kills, t.Potions, t.DropPickups, t.ShopBuys, t.ShopPaid, t.ShopSells, t.ShopEarned, t.WarehouseWithdrawals, t.Teleports, t.Deaths, t.LowManaEvents, r.SentPackets)
+	for _, chk := range r.AssetChecks {
+		mark := "✅"
+		if !chk.OK {
+			mark = "❌"
+		}
+		fmt.Printf("  %s %s item=%d expected=%d actual=%d\n", mark, chk.Name, chk.ItemID, chk.Expected, chk.Actual)
+	}
+	fmt.Printf("  資產事件 %d 筆 → %s\n", r.AssetEventCount, r.AssetEventsFile)
+	for _, u := range r.Uncovered {
+		fmt.Printf("  ⚠️  未覆蓋: %s\n", u)
+	}
+	if r.Disconnects > 0 {
+		fmt.Printf("  ⚠️  斷線次數: %d\n", r.Disconnects)
+	}
+	if r.PacketBufferOverflows > 0 {
+		fmt.Printf("  ⚠️  收包緩衝溢出: %d\n", r.PacketBufferOverflows)
+	}
+	if len(r.Events) > 0 {
+		fmt.Printf("  事件 %d 筆（另略過 %d）：\n", len(r.Events), r.EventsDropped)
+		for i, ev := range r.Events {
+			if i >= 10 {
+				fmt.Printf("    ... 其餘見 JSON\n")
+				break
+			}
+			fmt.Printf("    [%s] %s %s %s: %s\n", ev.Phase, ev.Client, ev.Op, ev.Kind, ev.Detail)
+		}
+	}
+	if r.OK {
+		fmt.Println("  基本判定: OK（無錯誤／逾時／斷線／資產不符）")
+	} else {
+		fmt.Printf("  基本判定: FAIL — %s\n", r.Failure)
+	}
+	fmt.Printf("  容量判定: %s\n", strings.ToUpper(r.CapacityStatus))
+	for i, reason := range r.CapacityReasons {
+		if i >= 12 {
+			fmt.Printf("    ... 其餘 %d 項見 JSON\n", len(r.CapacityReasons)-12)
+			break
+		}
+		fmt.Printf("    - %s\n", reason)
+	}
+	fmt.Println("========================================")
+}
+
+func lookupEnv(name string) string { return os.Getenv(name) }
+
+func splitHostPort(addr string) (string, string, error) { return net.SplitHostPort(addr) }
+
+// runWorldMain 執行 world 情境並輸出摘要／JSON；回傳程序結束碼（同 runLoadMain 慣例）。
+func runWorldMain(cfg *loadConfig, wcfg worldLoadConfig) int {
+	fmt.Println("========================================")
+	fmt.Println("  L1JGO Test Bot — world 混合負載")
+	fmt.Printf("  伺服器: %s  manifest: %s  暖身: %s  量測: %s\n", cfg.Addr, wcfg.ManifestPath, cfg.Warmup, cfg.Duration)
+	fmt.Println("========================================")
+	report, err := runWorld(cfg, wcfg)
+	if report != nil {
+		printWorldSummary(report)
+		if cfg.JSONPath != "" {
+			if werr := writeWorldJSON(cfg.JSONPath, report); werr != nil {
+				fmt.Printf("❌ 寫入 JSON 報告失敗: %v\n", werr)
+				return 3
+			}
+			fmt.Printf("JSON 報告: %s\n", cfg.JSONPath)
+		}
+	}
+	if err != nil {
+		fmt.Printf("❌ world 負載失敗: %v\n", err)
+		if report != nil && report.Login.Success == report.Login.Attempts && report.Login.Attempts > 0 {
+			return 2
+		}
+		return 1
+	}
+	return 0
+}

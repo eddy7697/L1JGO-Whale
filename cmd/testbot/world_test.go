@@ -1,0 +1,413 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/l1jgo/server/internal/net/packet"
+)
+
+func writeManifest(t *testing.T, m *worldManifest) string {
+	t.Helper()
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestWorldManifestExampleValid(t *testing.T) {
+	m, err := loadWorldManifest(writeManifest(t, exampleWorldManifest()))
+	if err != nil {
+		t.Fatalf("範例 manifest 應通過驗證: %v", err)
+	}
+	if m.Items.ShopBuyPrice != 37 || m.Items.TeleportEvery != 400 || m.Pace.MaxPacketsPerSec != 20 {
+		t.Fatalf("預設值未套用: %+v %+v", m.Items, m.Pace)
+	}
+	counts := m.roleCounts()
+	if counts[roleWorldPvE] != 2 || counts[roleWorldTrade] != 2 || counts[roleWorldSocial] != 1 {
+		t.Fatalf("角色計數錯誤: %v", counts)
+	}
+	if _, ok := m.SLO["trade_confirm"]; !ok {
+		t.Fatal("預設 SLO 未填入")
+	}
+}
+
+func TestWorldManifestRejectsUnknownFieldAndBadRefs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(path, []byte(`{"schema_version":1,"actors":[],"unknown":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadWorldManifest(path); err == nil || !strings.Contains(err.Error(), "unknown") {
+		t.Fatalf("未知欄位應被拒絕: %v", err)
+	}
+
+	m := exampleWorldManifest()
+	m.Actors[0].ObserverIndex = 0 // 指向自己
+	m.Actors[2].PartnerIndex = nil
+	m.Actors[4].ShopNpc = 1 // warehouse NPC 當商店
+	m.Actors[1].X = 32100   // 與 observer 太遠
+	_, err := loadWorldManifest(writeManifest(t, m))
+	if err == nil {
+		t.Fatal("錯誤 manifest 應被拒絕")
+	}
+	for _, want := range []string{"observer_index 不可指向自己", "需 partner_index", "shop_npc", "距離 <= 15"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("錯誤訊息缺少 %q:\n%v", want, err)
+		}
+	}
+}
+
+func TestWorldManifestBookmarkRequiresScroll(t *testing.T) {
+	m := exampleWorldManifest()
+	m.Actors[1].BookmarkOut, m.Actors[1].BookmarkHome = 1, 2
+	m.Actors[1].TeleportTo = &worldLoc{MapID: 0, X: 32600, Y: 32800}
+	if _, err := loadWorldManifest(writeManifest(t, m)); err == nil || !strings.Contains(err.Error(), "teleport_scroll") {
+		t.Fatalf("設定書籤但無卷軸應被拒絕: %v", err)
+	}
+	m.Items.TeleportScroll = 40100
+	if _, err := loadWorldManifest(writeManifest(t, m)); err != nil {
+		t.Fatalf("補上卷軸後應通過: %v", err)
+	}
+}
+
+func TestShopPaymentIncludesTaxes(t *testing.T) {
+	// 70008 治癒藥水 37：戰爭稅 37×15/100=5 → 42；城堡稅 10% 再加 3 → 45
+	if got := shopPaymentForListPrice(37, 1, 0); got != 42 {
+		t.Fatalf("無城堡稅應為 42，得 %d", got)
+	}
+	if got := shopPaymentForListPrice(37, 1, 10); got != 45 {
+		t.Fatalf("城堡稅 10%% 應為 45，得 %d", got)
+	}
+	if got := shopPaymentForListPrice(37, 3, 0); got != 111+16 {
+		t.Fatalf("三瓶：111 + 戰爭稅 16 = 127，得 %d", got)
+	}
+}
+
+// newTestWorldClient 建立不連線的 worldClient，直接餵封包給 dispatcher。
+func newTestWorldClient(t *testing.T, ledger *assetLedgerWorld) *worldClient {
+	t.Helper()
+	names := newItemNameIndex()
+	names.add(40308, "金幣")
+	names.add(40010, "治癒藥水")
+	b := &botClient{label: "t", names: names, inv: map[int32]*invStack{}, objects: map[int32]seenObject{},
+		packets: make(chan *ReceivedPacket, 64), done: make(chan struct{})}
+	b.charID = 1001
+	actor := &worldActor{Index: 0, Role: roleWorldPvE}
+	c := newWorldClient(b, actor, 50, ledger)
+	c.startDispatcher()
+	return c
+}
+
+func buildRaw(opcode byte, body func(w *packet.Writer)) *ReceivedPacket {
+	w := packet.NewWriterWithOpcode(opcode)
+	body(w)
+	return &ReceivedPacket{Raw: w.Bytes()}
+}
+
+func TestWorldDispatcherDeliversToAllMatchingWaitersOnce(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	w1 := c.expect(predOpcode(opWorldHP))
+	w2 := c.expect(predOpcode(opWorldHP))
+	w3 := c.expect(predOpcode(opWorldMana))
+	c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(500); w.WriteD(800) })
+	for _, w := range []*pktWaiter{w1, w2} {
+		if _, err := c.wait(w, time.Second); err != nil {
+			t.Fatalf("兩個等待者都應收到: %v", err)
+		}
+	}
+	if _, err := c.wait(w3, 50*time.Millisecond); err != errTimeout {
+		t.Fatalf("不相符的等待者應逾時: %v", err)
+	}
+	hp, maxHP, _, _ := c.vitals()
+	if hp != 500 || maxHP != 800 {
+		t.Fatalf("HP 狀態未更新: %d/%d", hp, maxHP)
+	}
+	// 第二個 HP 封包不應再送給已命中的等待者（一次性）
+	c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(400); w.WriteD(800) })
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-w1.ch:
+		t.Fatal("一次性等待者不應再收到")
+	default:
+	}
+}
+
+func TestWorldDispatcherTracksDeathAndAutoAcceptsParty(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	c.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(actionCodeDie) })
+	c.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(777); w.WriteC(actionCodeDie) })
+	time.Sleep(20 * time.Millisecond)
+	if !c.isDead() || !c.npcDead(777) {
+		t.Fatal("死亡狀態未追蹤")
+	}
+	// 自身 PutObject 代表重生
+	c.packets <- buildRaw(opPutObject, func(w *packet.Writer) {
+		w.WriteH(100)
+		w.WriteH(200)
+		w.WriteD(1001)
+		w.WriteH(734)
+		w.WriteC(0)
+		w.WriteC(2)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteD(1)
+		w.WriteH(0)
+		w.WriteS("t")
+	})
+	time.Sleep(20 * time.Millisecond)
+	x, y, _ := c.position()
+	if c.isDead() || x != 100 || y != 200 {
+		t.Fatalf("重生後狀態錯誤 dead=%v pos=(%d,%d)", c.isDead(), x, y)
+	}
+	// 組隊邀請：send 會因無連線失敗，但不應 panic；預期以 nil conn 的 send 回錯誤
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("自動回覆組隊不應 panic: %v", r)
+		}
+	}()
+	c.conn = nil
+	// 無 conn 時 send 會 panic，因此只驗證述詞與型別：parseYesNo 讀回 953
+	rp := buildRaw(opYesNo, func(w *packet.Writer) { w.WriteH(0); w.WriteD(1); w.WriteH(partyInviteYN); w.WriteS("A") })
+	if typ, name := parseYesNo(rp); typ != partyInviteYN || name != "A" {
+		t.Fatalf("S_Message_YN 解析錯誤 %d %s", typ, name)
+	}
+}
+
+func TestWorldLedgerRecordsInventoryDeltas(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.ndjson")
+	ledger, err := newAssetLedgerWorld(path, func(time.Time) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newTestWorldClient(t, ledger)
+	c.setOp("shop_buy")
+	// 新增一堆藥水 5 → 數量改 8 → 移除
+	c.packets <- buildRaw(opAddItem, func(w *packet.Writer) {
+		w.WriteD(50)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteD(5)
+		w.WriteC(0)
+		w.WriteS("治癒藥水 (5)")
+	})
+	c.packets <- buildRaw(opItemCount, func(w *packet.Writer) { w.WriteD(50); w.WriteS("治癒藥水 (8)"); w.WriteD(8) })
+	c.packets <- buildRaw(opRemoveItem, func(w *packet.Writer) { w.WriteD(50) })
+	time.Sleep(30 * time.Millisecond)
+	close(c.packets)
+	<-c.dispatchDone
+	if err := ledger.close(); err != nil {
+		t.Fatal(err)
+	}
+	if ledger.eventCount() != 3 {
+		t.Fatalf("應有 3 筆事件，得 %d", ledger.eventCount())
+	}
+	if net := ledger.netFor("shop_buy", 40010); net != 0 {
+		t.Fatalf("+5 +3 -8 淨額應為 0，得 %d", net)
+	}
+	aggs := ledger.aggregates()
+	if len(aggs) != 1 || aggs[0].Plus != 8 || aggs[0].Minus != 8 {
+		t.Fatalf("彙總錯誤: %+v", aggs)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	lines := 0
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var ev assetEvent
+		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+			t.Fatalf("NDJSON 解析失敗: %v", err)
+		}
+		if ev.Op != "shop_buy" || ev.ItemID != 40010 || ev.Phase != "measured" {
+			t.Fatalf("事件欄位錯誤: %+v", ev)
+		}
+		lines++
+	}
+	if lines != 3 {
+		t.Fatalf("NDJSON 應有 3 行，得 %d", lines)
+	}
+}
+
+func TestWorldScheduleSkipsMissedSlotsWithoutBurst(t *testing.T) {
+	run := &worldRun{m: &worldManifest{ThinkTimeMS: map[string][2]int{roleWorldPvE: {1000, 1000}}}, sched: map[string]*schedStats{}}
+	run.start = time.Now()
+	s := run.newSchedule(roleWorldPvE, 1)
+	first := s.next
+	// 前一操作花了 3.5 秒：下一槽位 first+1s 已過，應略過 3 個槽位，不追趕
+	run.advance(s, first.Add(3500*time.Millisecond))
+	if got := s.next.Sub(first); got != 4*time.Second {
+		t.Fatalf("下一槽位應為 first+4s，得 %v", got)
+	}
+	st := run.stats(roleWorldPvE)
+	if st.Missed != 3 || st.Offered != 3 {
+		t.Fatalf("missed/offered 應為 3/3，得 %+v", st)
+	}
+	// 準時完成：不略過
+	run.advance(s, s.next.Add(-500*time.Millisecond))
+	if st.Missed != 3 {
+		t.Fatalf("準時完成不應增加 missed: %+v", st)
+	}
+}
+
+func TestWorldPredicates(t *testing.T) {
+	atk := buildRaw(opWorldAttack, func(w *packet.Writer) {
+		w.WriteC(1)
+		w.WriteD(1001)
+		w.WriteD(55)
+		w.WriteH(12)
+		w.WriteC(0)
+		w.WriteD(0)
+		w.WriteC(0)
+	})
+	if !predAttackBy(1001, 55, 1)(atk) || predAttackBy(1001, 56, 1)(atk) || predAttackBy(1002, 55, 1)(atk) {
+		t.Fatal("predAttackBy 判斷錯誤")
+	}
+	eq := buildRaw(opWorldCharSync, func(w *packet.Writer) { w.WriteC(0x42); w.WriteD(9); w.WriteC(1); w.WriteC(1) })
+	if !predEquipSlot(9, true)(eq) || predEquipSlot(9, false)(eq) {
+		t.Fatal("predEquipSlot 判斷錯誤")
+	}
+	say := buildRaw(opWorldSay, func(w *packet.Writer) { w.WriteC(0); w.WriteD(1001); w.WriteS("t: wl0-7") })
+	if !predSayFrom(1001, "wl0-7")(say) || predSayFrom(1001, "wl0-8")(say) {
+		t.Fatal("predSayFrom 判斷錯誤")
+	}
+	msg := buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(424); w.WriteC(1); w.WriteS("B") })
+	if !predMessage(424)(msg) || predMessage(420)(msg) {
+		t.Fatal("predMessage 判斷錯誤")
+	}
+	if h := headingToward(0, 0, 0, -3); h != 0 {
+		t.Fatalf("北應為 0，得 %d", h)
+	}
+	if h := headingToward(0, 0, 2, 2); h != 3 {
+		t.Fatalf("東南應為 3，得 %d", h)
+	}
+}
+
+func TestWorldSellListParse(t *testing.T) {
+	rp := buildRaw(opWorldSellList, func(w *packet.Writer) {
+		w.WriteD(500)
+		w.WriteH(2)
+		w.WriteD(0)
+		w.WriteH(1)
+		w.WriteD(9)
+		w.WriteS("箭 (9)")
+		w.WriteC(0)
+		w.WriteD(29)
+		w.WriteH(2)
+		w.WriteD(37)
+		w.WriteS("治癒藥水")
+		w.WriteC(2)
+		w.WriteBytes([]byte{1, 2})
+		w.WriteH(7)
+	})
+	npc, rows := parseSellList(rp)
+	if npc != 500 || len(rows) != 2 || rows[1].Index != 29 || rows[1].Price != 37 || baseItemName(rows[1].Name) != "治癒藥水" {
+		t.Fatalf("清單解析錯誤 npc=%d rows=%+v", npc, rows)
+	}
+}
+
+func TestWorldCapacityIncompleteForShortRun(t *testing.T) {
+	m := exampleWorldManifest()
+	m.Skills.Attack = 10
+	run := &worldRun{cfg: &loadConfig{Warmup: 5 * time.Second}, m: m,
+		sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}}
+	r := &worldReport{OK: true, MeasuredS: 30, WarmupS: 5, Ops: map[string]opReport{}, SLO: map[string]sloResult{}, Schedule: map[string]schedStats{}}
+	status, pass, reasons := run.capacity(r)
+	if status != "incomplete" || pass {
+		t.Fatalf("短測應為 incomplete，得 %s/%v", status, pass)
+	}
+	if len(reasons) == 0 || !strings.Contains(reasons[0], "執行長度不足") {
+		t.Fatalf("第一個理由應為長度不足: %v", reasons)
+	}
+	joined := strings.Join(reasons, "\n")
+	for _, want := range []string{"trade_confirm 量測成功樣本", "cast_attack 量測成功樣本"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("缺少理由 %q", want)
+		}
+	}
+}
+
+func TestWorldCapacityFailsOnSLOAndIdle(t *testing.T) {
+	m := exampleWorldManifest()
+	m.Skills.Attack = 0
+	run := &worldRun{cfg: &loadConfig{Warmup: capacityMinWarmup}, m: m, sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}}
+	for i := range m.Actors {
+		run.actorAchieved[i] = 1
+	}
+	ops := map[string]opReport{}
+	for _, name := range []string{"move", "attack", "potion", "drop", "pickup", "shop_buy", "trade", "trade_confirm",
+		"warehouse_deposit", "warehouse_withdraw", "warehouse_cycle", "chat", "party_invite", "party_leave"} {
+		ops[name] = opReport{opCounts: opCounts{Success: 50}}
+	}
+	r := &worldReport{OK: true, MeasuredS: capacityMinMeasured.Seconds(), WarmupS: 300, Ops: ops,
+		SLO: map[string]sloResult{"move": {OK: true}}, Schedule: map[string]schedStats{"pve": {Offered: 100, Achieved: 100}}}
+	if status, pass, reasons := run.capacity(r); status != "pass" || !pass || len(reasons) != 0 {
+		t.Fatalf("全部達標應 pass，得 %s %v %v", status, pass, reasons)
+	}
+	r.SLO["trade_confirm"] = sloResult{P95: 900, P99: 1500, P95Target: 200, P99Target: 500}
+	r.Schedule["pve"] = schedStats{Offered: 100, Achieved: 60, Idle: 40}
+	status, pass, reasons := run.capacity(r)
+	if status != "fail" || pass {
+		t.Fatalf("SLO 超標與閒置過高應 fail，得 %s/%v", status, pass)
+	}
+	joined := strings.Join(reasons, "\n")
+	if !strings.Contains(joined, "trade_confirm p95=900.0") || !strings.Contains(joined, "pve 閒置 40/100") {
+		t.Fatalf("理由不完整: %v", reasons)
+	}
+}
+
+func TestWorldDestroyLootKeepsStartCount(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	c.names.add(1, "匕首")
+	c.names.add(23, "短劍")
+	// 起始：匕首 2 把（兩個堆疊）、金幣；掉落：匕首 1 把、短劍 1 把
+	c.mu.Lock()
+	c.inv[10] = &invStack{ObjectID: 10, ItemID: 1, Name: "匕首", Count: 1}
+	c.inv[11] = &invStack{ObjectID: 11, ItemID: 1, Name: "匕首", Count: 1}
+	c.inv[12] = &invStack{ObjectID: 12, ItemID: 1, Name: "匕首", Count: 1}
+	c.inv[13] = &invStack{ObjectID: 13, ItemID: 23, Name: "短劍", Count: 1}
+	c.inv[14] = &invStack{ObjectID: 14, ItemID: 40308, Name: "金幣", Count: 999}
+	c.mu.Unlock()
+	start := map[int32]int64{1: 2, 40308: 999}
+	keep := map[int32]bool{40308: true}
+	run := &worldRun{cfg: &loadConfig{OpTimeout: 200 * time.Millisecond}}
+	// 無連線：send 會失敗，但目標選擇邏輯可由錯誤訊息／未選到驗證
+	c.conn = nil
+	found, err := func() (found bool, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				found, err = true, nil // send 對 nil conn panic 代表已選到目標並嘗試送出
+			}
+		}()
+		return run.opDestroyLoot(c, keep, start)
+	}()
+	if !found {
+		t.Fatalf("超出起始數量的掉落應被選為銷毀目標 err=%v", err)
+	}
+	// 全部等於起始數量時不應選到任何目標
+	c.mu.Lock()
+	delete(c.inv, 12)
+	delete(c.inv, 13)
+	c.mu.Unlock()
+	found, err = run.opDestroyLoot(c, keep, start)
+	if found || err != nil {
+		t.Fatalf("無超出時不應銷毀 found=%v err=%v", found, err)
+	}
+}

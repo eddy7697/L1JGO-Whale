@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -750,7 +751,30 @@ func main() {
 	npcGfx := flag.Int("warehouse-npc-gfx", 10669, "倉庫 NPC 的 gfx（以最近者為準）")
 	npcObjID := flag.Int("warehouse-npc-id", 0, "倉庫 NPC objectID（指定則不自動尋找）")
 	dataDir := flag.String("data-dir", "data/yaml", "物品表目錄（封包不含 itemID，需以名稱對應）")
+	worldManifestPath := flag.String("world-manifest", "", "world 情境 manifest JSON（搭配 -load -scenario world）")
+	worldEventsPath := flag.String("world-events", "", "world 資產事件 NDJSON 輸出（預設與 -json 同名加 .events.ndjson）")
+	worldExample := flag.Bool("world-manifest-example", false, "輸出 world manifest 範例 JSON 後結束")
 	flag.Parse()
+
+	if *worldExample {
+		data, _ := json.MarshalIndent(exampleWorldManifest(), "", "  ")
+		fmt.Println(string(data))
+		return
+	}
+
+	if *load && *scenario == scenarioWorld {
+		cfg := &loadConfig{
+			Addr: *addr, AllowRemote: *allowRemote, Duration: *duration, Warmup: *warmup, Scenario: *scenario,
+			Password: loadPasswordFromEnv(passwordFlagValue(*password)), JSONPath: *jsonPath, Verbose: *verbose,
+			OpTimeout: *opTimeout, LoginTimeout: *loginTimeout, LoginParallel: *loginParallel,
+			MaxEvents: *maxEvents, MaxSamples: *maxSamples, DataDir: *dataDir,
+		}
+		if *worldManifestPath == "" {
+			fmt.Println("❌ -scenario world 需要 -world-manifest")
+			os.Exit(1)
+		}
+		os.Exit(runWorldMain(cfg, worldLoadConfig{ManifestPath: *worldManifestPath, EventsPath: *worldEventsPath}))
+	}
 
 	if *load {
 		cfg := &loadConfig{
