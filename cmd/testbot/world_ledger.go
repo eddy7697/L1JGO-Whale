@@ -57,6 +57,8 @@ type assetLedgerWorld struct {
 	lootByOp         map[assetAggKey]int64
 	unexplained      []unexplainedGain
 	unexplainedCount int64
+	evidence         []lootEvidence
+	evidenceCount    int64
 }
 
 func newAssetLedgerWorld(path string, measured func(time.Time) bool) (*assetLedgerWorld, error) {
@@ -157,6 +159,48 @@ func (l *assetLedgerWorld) lootFor(op string, itemID int32) int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.lootByOp[assetAggKey{Op: op, ItemID: itemID}]
+}
+
+// lootEvidence 已配對的掉落證據：背包增額與原始 msg 143／813，供報告逐筆追溯。
+type lootEvidence struct {
+	Actor  int    `json:"actor"`
+	Op     string `json:"op"`
+	ItemID int32  `json:"item_id"`
+	Qty    int64  `json:"qty"`
+	GainAt string `json:"gain_at"`
+	MsgAt  string `json:"msg_at"`
+	MsgID  uint16 `json:"msg_id"`
+	Raw    string `json:"raw"` // npcName|itemView[|playerName]
+}
+
+const lootEvidenceKeep = 2000
+
+func (l *assetLedgerWorld) recordLootEvidence(e lootEvidence) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.evidenceCount++
+	if len(l.evidence) < lootEvidenceKeep {
+		l.evidence = append(l.evidence, e)
+	}
+	if l.w != nil && l.writeErr == nil {
+		// 同一 NDJSON 串流保留全部證據（kind=loot_evidence），不受記憶體保留上限影響
+		data, err := json.Marshal(struct {
+			Kind string `json:"kind"`
+			lootEvidence
+		}{"loot_evidence", e})
+		if err == nil {
+			_, err = l.w.Write(append(data, '\n'))
+		}
+		if err != nil {
+			l.writeErr = err
+		}
+	}
+}
+
+func (l *assetLedgerWorld) lootEvidenceSnapshot() (int64, []lootEvidence) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.evidenceCount, append([]lootEvidence(nil), l.evidence...)
 }
 
 // unexplainedGain 無掉落證據的正向變動（最終核對必 fail）。

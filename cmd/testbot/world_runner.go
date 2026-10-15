@@ -1661,6 +1661,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 	r.Holdings = run.holdings()
 	r.AssetChecks = run.assetChecks()
 	_, r.UnexplainedGains = run.ledger.unexplainedGains()
+	r.LootEvidenceCount, r.LootEvidence = run.ledger.lootEvidenceSnapshot()
 	r.Totals.UnmatchedLootMessages = run.unmatchedLootMessages
 	r.Events, r.EventsDropped = run.events.snapshot()
 	r.Disconnects = run.disconnects.Load()

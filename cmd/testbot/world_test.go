@@ -1369,3 +1369,150 @@ func TestWorldRestockRequiresNpcRangeAndReturnsHome(t *testing.T) {
 		t.Fatalf("重建後應解析到新 objectID 4242，得 %d", id)
 	}
 }
+
+func sellListPacket(npcObjID int32) *ReceivedPacket {
+	return buildRaw(opWorldSellList, func(w *packet.Writer) {
+		w.WriteD(npcObjID)
+		w.WriteH(1)
+		w.WriteD(29)
+		w.WriteH(2)
+		w.WriteD(37)
+		w.WriteS("治癒藥水")
+		w.WriteC(0)
+		w.WriteH(7)
+	})
+}
+
+func potionCount(objID, count int32) *ReceivedPacket {
+	return buildRaw(opItemCount, func(w *packet.Writer) {
+		w.WriteD(objID)
+		w.WriteS(fmt.Sprintf("治癒藥水 (%d)", count))
+		w.WriteD(count)
+	})
+}
+
+// runPurchaseWithLoot 以 net.Pipe 連線跑真正的 opShopBuyQty：伺服器端由測試依 lootBeforeList 決定掉落 +45 在清單回覆前或後到達。
+func runPurchaseWithLoot(t *testing.T, lootBeforeList bool, withMsg bool) error {
+	m := exampleWorldManifest()
+	run := &worldRun{cfg: &loadConfig{OpTimeout: time.Second}, m: m, events: newEventLog(20), sched: map[string]*schedStats{}, actorAchieved: map[int]int64{},
+		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, detail: newDetailStats(), neutralByOp: map[string]*neutralCounts{}}
+	run.names = newItemNameIndex()
+	run.names.add(40308, "金幣")
+	run.names.add(40010, "治癒藥水")
+	c := newPipedWorldClient(t, run, &m.Actors[4])
+	defer close(c.packets)
+	c.names = run.names
+	c.acquisitions = run.acquisitionSet()
+	ledger, _ := newAssetLedgerWorld("", func(time.Time) bool { return true })
+	c.ledger = ledger // 正向變動只有在帳本啟用時才登記為待證明增額（與正式執行一致）
+	// 起始：金幣 1000（obj 90）、藥水 10（obj 70）
+	c.packets <- buildRaw(opAddItem, func(w *packet.Writer) {
+		w.WriteD(90)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteH(1)
+		w.WriteC(1)
+		w.WriteD(1000)
+		w.WriteC(0)
+		w.WriteS("金幣 (1000)")
+	})
+	c.packets <- buildRaw(opAddItem, func(w *packet.Writer) {
+		w.WriteD(70)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteH(2)
+		w.WriteC(1)
+		w.WriteD(10)
+		w.WriteC(0)
+		w.WriteS("治癒藥水 (10)")
+	})
+	time.Sleep(20 * time.Millisecond)
+	c.stateMu.Lock()
+	c.pendingGains, c.lootCredits, c.unmatchedGains = nil, nil, 0
+	c.stateMu.Unlock()
+	st := &shopState{npcObjID: 4242, opened: true}
+	loot := func() {
+		c.packets <- goldCount(90, 1045)
+		if withMsg {
+			c.packets <- lootMsg("金幣 (45)")
+		}
+	}
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		if lootBeforeList {
+			loot() // 掉落在等待清單期間到達（基準快照之後、清單回覆之前）
+			time.Sleep(20 * time.Millisecond)
+		}
+		c.packets <- sellListPacket(4242)
+		time.Sleep(40 * time.Millisecond)
+		if !lootBeforeList {
+			loot() // 掉落在送出購買之後到達
+			time.Sleep(20 * time.Millisecond)
+		}
+		// 購買 2 瓶：扣 74 + 戰爭稅 11 = 85；藥水 +2
+		base := int32(1000)
+		if lootBeforeList || !lootBeforeList {
+			base = 1045
+		}
+		c.packets <- goldCount(90, base-85)
+		c.packets <- potionCount(70, 12)
+	}()
+	c.setOp("shop_buy")
+	defer c.setOp("idle")
+	return run.opShopBuyQty(c, st, 0, 2)
+}
+
+func TestWorldPurchaseToleratesEvidencedLootBeforeAndAfterList(t *testing.T) {
+	if err := runPurchaseWithLoot(t, true, true); err != nil {
+		t.Fatalf("掉落在清單回覆前到達且有 msg 143，購買應成功: %v", err)
+	}
+	if err := runPurchaseWithLoot(t, false, true); err != nil {
+		t.Fatalf("掉落在送出購買後到達且有 msg 143，購買應成功: %v", err)
+	}
+}
+
+func TestWorldPurchaseFailsOnUnexplainedLoot(t *testing.T) {
+	err := runPurchaseWithLoot(t, true, false)
+	if err == nil || !errors.Is(err, errTimeout) {
+		t.Fatalf("無 msg 143 的 +45 不得讓購買核對成立，應逾時: %v", err)
+	}
+}
+
+func TestWorldLootEvidenceRetainsRawMessage(t *testing.T) {
+	c, ledger := newLootTestClient(t)
+	defer close(c.packets)
+	c.setOp("restock")
+	c.packets <- goldCount(90, 1045)
+	c.packets <- lootMsg("金幣 (45)")
+	time.Sleep(30 * time.Millisecond)
+	count, list := ledger.lootEvidenceSnapshot()
+	if count != 1 || len(list) != 1 {
+		t.Fatalf("應保留 1 筆證據，得 %d/%d", count, len(list))
+	}
+	e := list[0]
+	if e.MsgID != 143 || e.Qty != 45 || e.ItemID != 40308 || e.Op != "restock" || e.Raw != "奇岩 蜥蜴人|金幣 (45)" || e.GainAt == "" || e.MsgAt == "" {
+		t.Fatalf("證據欄位錯誤: %+v", e)
+	}
+}
+
+func TestWorldBalanceSnapshotIsConsistentWithLedger(t *testing.T) {
+	c, _ := newLootTestClient(t)
+	defer close(c.packets)
+	counts, at := c.balanceSnapshot(40308, 40010)
+	if counts[40308] != 1000 || counts[40010] != 0 {
+		t.Fatalf("快照餘額錯誤: %v", counts)
+	}
+	c.setOp("restock")
+	c.packets <- goldCount(90, 1045)
+	c.packets <- lootMsg("金幣 (45)")
+	time.Sleep(30 * time.Millisecond)
+	if c.explainedGainsSince(40308, at) != 45 {
+		t.Fatal("快照之後的已證實掉落應被計入")
+	}
+	later := time.Now()
+	if c.explainedGainsSince(40308, later) != 0 {
+		t.Fatal("快照之前的掉落不得計入之後的起算點")
+	}
+}

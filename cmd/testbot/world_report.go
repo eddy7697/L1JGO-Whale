@@ -49,7 +49,10 @@ type worldReport struct {
 	AssetChecks     []assetCheck `json:"asset_checks"`
 	// UnexplainedGains：沒有掉落訊息證據的正向背包變動（前 200 筆；任何一筆都使 unexplained_asset_gains 失敗）。
 	UnexplainedGains []unexplainedGain `json:"unexplained_gains"`
-	Holdings         []actorHoldings   `json:"holdings"`
+	// LootEvidence：已配對掉落證據（背包增額＋原始 msg 143／813）；報告保留前 2000 筆，NDJSON 事件檔以 kind=loot_evidence 保留全部。
+	LootEvidenceCount int64           `json:"loot_evidence_count"`
+	LootEvidence      []lootEvidence  `json:"loot_evidence"`
+	Holdings          []actorHoldings `json:"holdings"`
 
 	// DeathAttackers：死亡時死前 15 秒內攻擊者數 → 次數（集火分析，key 為攻擊者數）。
 	DeathAttackers map[string]int64 `json:"death_attackers"`

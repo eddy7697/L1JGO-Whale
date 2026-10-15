@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -259,11 +260,11 @@ func (c *worldClient) handle(rp *ReceivedPacket, recordAssets bool) {
 		case id == 143 && len(args) >= 2:
 			// 本人撿獲：[npcName][itemView]
 			item, qty := c.parseLootName(args[1])
-			c.addLootCredit(item, qty, time.Now())
+			c.addLootCredit(item, qty, time.Now(), id, strings.Join(args, "|"))
 		case id == 813 && len(args) >= 3 && args[2] == c.charName:
 			// 隊伍分配：[npcName][itemView][playerName]，只有分給自己的才算
 			item, qty := c.parseLootName(args[1])
-			c.addLootCredit(item, qty, time.Now())
+			c.addLootCredit(item, qty, time.Now(), id, strings.Join(args, "|"))
 		}
 	case opWorldAttack:
 		// 記錄正在攻擊自己的 NPC（S_ATTACK [C action][D attacker][D target]）
@@ -400,6 +401,24 @@ type lootRecord struct {
 	ItemID int32
 	Qty    int64
 	At     time.Time
+	MsgID  uint16 // 143 本人撿獲／813 隊伍分配
+	Raw    string // 原始訊息參數（npcName、itemView、playerName），供報告追溯
+}
+
+// balanceSnapshot 在同一把 stateMu 下取出「已登記帳本」的餘額與起算時間：
+// 之後任何正向變動事件的 At 都不早於此時點，用於購買精確核對，避免 countOf 已更新但 shadow 尚未發佈的競態。
+func (c *worldClient) balanceSnapshot(items ...int32) (counts map[int32]int64, at time.Time) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	counts = make(map[int32]int64, len(items))
+	for _, sh := range c.objCount {
+		for _, id := range items {
+			if sh.itemID == id {
+				counts[id] += sh.count
+			}
+		}
+	}
+	return counts, time.Now()
 }
 
 // lootMatchWindow：掉落訊息與背包變動配對的時間容忍（同一 tick 送出，允許排隊延遲）。
@@ -431,11 +450,11 @@ type acqKey struct {
 }
 
 // addLootCredit 記錄一筆掉落訊息並嘗試配對（呼叫端持有 stateMu）。
-func (c *worldClient) addLootCredit(itemID int32, qty int64, at time.Time) {
+func (c *worldClient) addLootCredit(itemID int32, qty int64, at time.Time, msgID uint16, raw string) {
 	if itemID == 0 || qty <= 0 {
 		return
 	}
-	c.lootCredits = append(c.lootCredits, lootRecord{ItemID: itemID, Qty: qty, At: at})
+	c.lootCredits = append(c.lootCredits, lootRecord{ItemID: itemID, Qty: qty, At: at, MsgID: msgID, Raw: raw})
 	c.matchLoot()
 }
 
@@ -457,6 +476,8 @@ func (c *worldClient) matchLoot() {
 				c.lootMatched = append(c.lootMatched, g)
 				if c.ledger != nil {
 					c.ledger.recordLootMatch(g.Op, g.ItemID, g.Delta)
+					c.ledger.recordLootEvidence(lootEvidence{Actor: c.actor.Index, Op: g.Op, ItemID: g.ItemID, Qty: g.Delta,
+						GainAt: g.At.Format(time.RFC3339Nano), MsgAt: l.At.Format(time.RFC3339Nano), MsgID: l.MsgID, Raw: l.Raw})
 				}
 				matched = true
 				break
