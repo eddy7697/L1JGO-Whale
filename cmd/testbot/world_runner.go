@@ -69,6 +69,7 @@ type worldRun struct {
 	selfConfirmedHeals        atomic.Int64              // 無旁觀者、以 MP 扣除＋自身特效＋HP 上升／滿血三項權威證據確認的治療
 	healObserverConfirmed     atomic.Int64              // 三項自身證據之外，旁觀者也收到施法動作的治療
 	healBroadcastMissing      atomic.Int64              // 自身證據齊全但起始在視野的 observer 未收到廣播（漏廣播診斷，非失敗）
+	diagWG                    sync.WaitGroup            // 背景診斷（旁觀者覆蓋追蹤）收尾，報告前等待
 	homeReturns               atomic.Int64              // 死亡重生後以卷軸回家次數
 	shopPaid                  atomic.Int64              // 購買累計實際扣款
 	shopEarned                atomic.Int64
@@ -505,6 +506,9 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 	if measuredWindow < 0 {
 		measuredWindow = 0
 	}
+
+	// 背景診斷（旁觀者覆蓋追蹤）以原操作時間窗為限，報告前收尾
+	run.diagWG.Wait()
 
 	// 4. 結束持有（倉庫）
 	holdingsErr := run.collectEndWarehouse()

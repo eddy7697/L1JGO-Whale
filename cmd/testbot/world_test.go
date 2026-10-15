@@ -1743,12 +1743,38 @@ func TestWorldHealSucceedsOnSelfEvidenceWhenObserverLeaves(t *testing.T) {
 	if err := run.opCastHeal(c, obs, 1); err != nil {
 		t.Fatalf("三項自身證據齊全不應因 observer 離開而逾時: %v", err)
 	}
-	if time.Since(started) > run.cfg.OpTimeout+200*time.Millisecond {
-		t.Fatal("不得超過單一 deadline")
+	if elapsed := time.Since(started); elapsed > 200*time.Millisecond {
+		t.Fatalf("旁觀者診斷不得留在關鍵路徑：三證據 30ms 到齊卻耗時 %v", elapsed)
 	}
+	if run.healBroadcastMissing.Load() != 0 {
+		t.Fatal("op 返回時旁觀者仍在時間窗內，不應已判 missing")
+	}
+	run.diagWG.Wait() // 報告前收尾：以原操作 deadline（600ms）為限
 	if run.healBroadcastMissing.Load() != 1 || run.healObserverConfirmed.Load() != 0 {
-		t.Fatalf("應記漏廣播診斷: missing=%d confirmed=%d", run.healBroadcastMissing.Load(), run.healObserverConfirmed.Load())
+		t.Fatalf("收尾後應記漏廣播診斷: missing=%d confirmed=%d", run.healBroadcastMissing.Load(), run.healObserverConfirmed.Load())
 	}
+	evs, _ := run.events.snapshot()
+	if len(evs) != 1 || evs[0].Kind != "broadcast_missing" || !strings.Contains(evs[0].Detail, "observer dead=") {
+		t.Fatalf("應留下含 observer 狀態的診斷事件: %+v", evs)
+	}
+}
+
+func TestWorldHealRejectWinsOverSimultaneousEvidence(t *testing.T) {
+	run, c, obs := healTestRun(t)
+	defer close(c.packets)
+	defer close(obs.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		// 拒絕與三證據同時排隊（拒絕在前）：不得先回 success
+		c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(msgCastFailWorld); w.WriteC(0) })
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(96); w.WriteD(500) })
+		c.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(744) })
+		c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(306); w.WriteD(800) })
+	}()
+	if err := run.opCastHeal(c, obs, 1); !errors.Is(err, errRejected) {
+		t.Fatalf("同時排隊時明確拒絕應優先: %v", err)
+	}
+	run.diagWG.Wait()
 }
 
 func TestWorldHealFailsWithoutHPEvidenceAndRecordsObserverConfirmation(t *testing.T) {
@@ -1780,6 +1806,7 @@ func TestWorldHealFailsWithoutHPEvidenceAndRecordsObserverConfirmation(t *testin
 	if err := run2.opCastHeal(c2, obs2, 1); err != nil {
 		t.Fatalf("三項證據＋旁觀者應成功: %v", err)
 	}
+	run2.diagWG.Wait()
 	if run2.healObserverConfirmed.Load() != 1 || run2.healBroadcastMissing.Load() != 0 {
 		t.Fatalf("應記旁觀者確認: confirmed=%d missing=%d", run2.healObserverConfirmed.Load(), run2.healBroadcastMissing.Load())
 	}

@@ -497,17 +497,44 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 		return err
 	}
 	if seen != nil {
-		// 旁觀者證據為額外覆蓋：在同一 deadline 剩餘時間內非阻塞檢查，收到計 confirmed，否則記漏廣播診斷
-		if rp := c.firedWithin(obs, seen, run.cfg.OpTimeout-time.Since(sentAt)); rp != nil {
-			run.healObserverConfirmed.Add(1)
-		} else {
-			run.healBroadcastMissing.Add(1)
-			run.note(c, "cast_heal", "broadcast_missing", fmt.Sprintf("自身三項證據齊全，但 observer %s 在期限內未收到施法動作（可能已離開／重生）", obs.label))
-		}
+		// 旁觀者證據只是覆蓋診斷，不在操作關鍵路徑：三項自身證據齊全即返回；
+		// 旁觀者等待交給有界的背景追蹤（仍以原操作時間窗為限），報告前統一收尾。
+		run.trackHealBroadcast(c, obs, seen, sentAt.Add(run.cfg.OpTimeout))
 	} else {
 		run.selfConfirmedHeals.Add(1)
 	}
 	return nil
+}
+
+// trackHealBroadcast 在原操作的 deadline 內等待 observer 的施法動作廣播：收到計 confirmed，
+// 逾期計 missing 並記錄 observer 當時是否已死亡／換圖／離開視野，供漏廣播診斷。
+func (run *worldRun) trackHealBroadcast(c, obs *worldClient, seen *pktWaiter, deadline time.Time) {
+	run.diagWG.Add(1)
+	go func() {
+		defer run.diagWG.Done()
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		select {
+		case _, ok := <-seen.ch:
+			if ok {
+				run.healObserverConfirmed.Add(1)
+				return
+			}
+		case <-timer.C:
+		case <-obs.dispatchDone:
+		}
+		obs.cancel(seen)
+		run.healBroadcastMissing.Add(1)
+		ox, oy, _ := obs.position()
+		cx, cy, _ := c.position()
+		obs.stateMu.Lock()
+		om := obs.mapID
+		obs.stateMu.Unlock()
+		c.stateMu.Lock()
+		cm := c.mapID
+		c.stateMu.Unlock()
+		run.note(c, "cast_heal", "broadcast_missing", fmt.Sprintf("自身三項證據齊全，但 observer %s 在操作時間窗內未收到施法動作；observer dead=%v map=%d→%d 距離=%d", obs.label, obs.isDead(), cm, om, chebyshev(cx, cy, ox, oy)))
+	}()
 }
 
 // waitHealEvidence 在單一 deadline 內同時監看 MP 扣除、自身特效、HP 上升事件、明確拒絕與死亡。
@@ -528,7 +555,26 @@ func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaite
 		}
 		return manaOK && effectOK && hpOK
 	}
+	rejectErr := func(rp *ReceivedPacket) error {
+		id, _ := parseMessageCode(rp)
+		switch id {
+		case msgNotEnoughMPWorld:
+			return errLowMana
+		case msgOverweightCast:
+			return fmt.Errorf("%w: 施法被 msg 316 拒絕（負重 %d%%）", errOverweight, c.weightPercent())
+		}
+		return fmt.Errorf("%w: msg %d 於送出後 %.0fms", errRejected, id, float64(time.Since(sentAt))/float64(time.Millisecond))
+	}
 	for {
+		// 已到達的明確拒絕優先於成功判定：三證據與拒絕同時排隊時不得先回 success
+		select {
+		case rp, ok := <-fail.ch:
+			if !ok {
+				return errClientClosed
+			}
+			return rejectErr(rp)
+		default:
+		}
 		if check() {
 			return nil
 		}
@@ -547,14 +593,7 @@ func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaite
 			if !ok {
 				return errClientClosed
 			}
-			id, _ := parseMessageCode(rp)
-			switch id {
-			case msgNotEnoughMPWorld:
-				return errLowMana
-			case msgOverweightCast:
-				return fmt.Errorf("%w: 施法被 msg 316 拒絕（負重 %d%%）", errOverweight, c.weightPercent())
-			}
-			return fmt.Errorf("%w: msg %d 於送出後 %.0fms", errRejected, id, float64(time.Since(sentAt))/float64(time.Millisecond))
+			return rejectErr(rp)
 		case <-tick.C:
 			if c.isDead() {
 				return fmt.Errorf("%w: 施法期間死亡", errInterrupted)
