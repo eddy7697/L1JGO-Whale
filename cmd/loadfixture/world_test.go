@@ -140,6 +140,10 @@ func TestWorldFixturePostgres(t *testing.T) {
 	if accounts != 100 || characters != 100 || items != 3200 {
 		t.Fatalf("seed mismatch %d/%d/%d", accounts, characters, items)
 	}
+	var equipped int
+	if err = pool.QueryRow(context.Background(), `SELECT count(*) FROM character_items WHERE equipped AND enchant_lvl=0 AND equip_slot IN (1,2,4,6,11)`).Scan(&equipped); err != nil || equipped != 250 {
+		t.Fatal("normal PvE equipment missing", equipped, err)
+	}
 	base, err := data.LoadSpawnList(filepath.Join(o.source, "data/yaml/spawn_list.yaml"))
 	if err != nil {
 		t.Fatal(err)

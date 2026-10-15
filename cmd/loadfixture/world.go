@@ -398,8 +398,8 @@ func copyWorldTree(src, dst string) error {
 }
 
 func runWorldFixture(ctx context.Context, pool *pgxpool.Pool, o options) error {
-	if (o.worldLayout != "spread" && o.worldLayout != "hotspot") || o.clients%20 != 0 || o.slots < 8 {
-		return fmt.Errorf("world fixture needs spread/hotspot, clients divisible by20, slots>=8")
+	if (o.worldLayout != "spread" && o.worldLayout != "hotspot") || o.clients%20 != 0 || o.slots < 13 {
+		return fmt.Errorf("world fixture needs spread/hotspot, clients divisible by20, slots>=13 for normal equipment")
 	}
 	if o.mode == "verify" {
 		return verifyWorldFixture(ctx, pool, o)
