@@ -35,9 +35,10 @@ type worldRun struct {
 	loginCounts            opCounts
 	loginMetrics           *opMetrics
 
-	schedMu       sync.Mutex
-	sched         map[string]*schedStats // role → 統計
-	actorAchieved map[int]int64          // actor → 實際執行次數（每人活躍核對）
+	schedMu        sync.Mutex
+	sched          map[string]*schedStats // role → 統計
+	actorAchieved  map[int]int64          // actor → 實際執行次數（每人活躍核對）
+	deathAttackers map[int]int64          // 死亡時攻擊者數 → 次數
 
 	deaths, restarts, lowMana atomic.Int64
 	withdrawals, buys, sells  atomic.Int64
@@ -705,6 +706,88 @@ func (run *worldRun) newActorState(c *worldClient) *actorState {
 	return st
 }
 
+// healObserver：施法動作證據用的 observer；沒有可用者時回固定 observer（opCastHeal 會改用自身證據並計 fallback）。
+func (run *worldRun) healObserver(c *worldClient) *worldClient {
+	if obs := run.pickObserver(c); obs != nil {
+		return obs
+	}
+	return run.clients[c.actor.ObserverIndex]
+}
+
+// recordDeathAttackers 記錄死亡時有幾隻怪在攻擊（集火分析）。
+func (run *worldRun) recordDeathAttackers(n int) {
+	run.schedMu.Lock()
+	defer run.schedMu.Unlock()
+	if run.deathAttackers == nil {
+		run.deathAttackers = map[int]int64{}
+	}
+	run.deathAttackers[n]++
+}
+
+// pickObserver 選擇可量測移動／施法的 observer：固定 observer 存活且在視野內優先，
+// 否則任一同圖、15 格內、存活且連線中的其他 bot；都沒有則回 nil（呼叫端不得送出可量測移動）。
+func (run *worldRun) pickObserver(c *worldClient) *worldClient {
+	fixed := run.clients[c.actor.ObserverIndex]
+	if run.observerInRange(c, fixed) {
+		return fixed
+	}
+	cx, cy, _ := c.position()
+	c.stateMu.Lock()
+	cm := c.mapID
+	c.stateMu.Unlock()
+	var best *worldClient
+	bestDist := int32(worldObserverMaxDist + 1)
+	for _, other := range run.clients {
+		if other == c || other == nil || other.isDead() {
+			continue
+		}
+		select {
+		case <-other.dispatchDone:
+			continue
+		default:
+		}
+		other.stateMu.Lock()
+		om := other.mapID
+		other.stateMu.Unlock()
+		if om != cm {
+			continue
+		}
+		ox, oy, _ := other.position()
+		if d := chebyshev(cx, cy, ox, oy); d < bestDist {
+			best, bestDist = other, d
+		}
+	}
+	if best != nil {
+		run.observerFallbacks.Add(1)
+	}
+	return best
+}
+
+// afterMoveResult：移動未被確認（逾時）時座標不可信，禁止用未確認座標丟物／施法，
+// 以真實回家傳送（權威 PutObject）重新同步。回彈已由權威封包同步座標，不需要。
+func (run *worldRun) afterMoveResult(c *worldClient, st *actorState, err error) {
+	if err == nil || errors.Is(err, errMoveRejected) || errors.Is(err, errClientClosed) {
+		return
+	}
+	if !st.posUnverified {
+		run.note(c, "move", "resync", "移動未確認，座標不可信；以回家傳送重新同步後才恢復丟物／施法")
+	}
+	st.posUnverified = true
+	st.needsHomeRecovery = true
+	st.homeFailed = false
+}
+
+// noObserver：沒有可用 observer 時不發可量測移動；若已離開出生點則安全回家。
+func (run *worldRun) noObserver(c *worldClient, st *actorState) (string, bool, error) {
+	px, py, _ := c.position()
+	if (px != c.actor.X || py != c.actor.Y) && !st.needsHomeRecovery {
+		st.needsHomeRecovery = true
+		st.homeFailed = false
+		run.note(c, "move", "resync", "沒有可用 observer，離開出生點後改以回家傳送恢復")
+	}
+	return "move", false, errNoAction
+}
+
 // rejectAvoidDuration：被伺服器 LOS／距離拒絕後避開同一目標的時間。
 const rejectAvoidDuration = 20 * time.Second
 
@@ -719,6 +802,8 @@ type actorState struct {
 	restock                                    *shopState
 	restockFailed, restockWarned               bool
 	avoidTargets                               map[int32]time.Time // 被明確拒絕的目標 → 避開到期時間
+	targetID                                   int32               // 鎖定中的目標（直到死亡／消失／被拒絕）
+	posUnverified                              bool                // 移動未確認後座標不可信，回家同步前禁止丟物／施法
 	needsHomeRecovery                          bool                // 重生成功後且重生點≠出生點時設定，成功回家才清除
 	needsHealRecovery                          bool                // 重生後先補到 recoverHPPercent
 	needsPostHome                              bool                // 回家後恢復朝向／步數
@@ -741,7 +826,6 @@ type actorState struct {
 
 func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState) (string, bool, error) {
 	pace := run.m.Pace
-	obs := run.clients[c.actor.ObserverIndex]
 
 	// 負重達 45% 或格數超過起始＋slack：先以真實 C_DESTROY_ITEM 清理非保留戰利品（在補血／攻擊之前）
 	if op, done, err := run.weightCleanup(c, st); done {
@@ -762,7 +846,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 			}
 			c.setOp("cast_heal")
 			started := time.Now()
-			err := run.opCastHeal(c, obs, run.m.Skills.Heal)
+			err := run.opCastHeal(c, run.healObserver(c), run.m.Skills.Heal)
 			c.setOp("idle")
 			if errors.Is(err, errLowMana) {
 				run.markLowMana(c, st, "cast_heal", mp)
@@ -790,8 +874,8 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 		return "potion", true, err
 	}
 
-	if st.attacks > 0 && st.attacks%10 == 0 {
-		// 每 10 次攻擊做一次自丟自撿（真實 C_DROP / C_GET 路徑）
+	if st.attacks > 0 && st.attacks%10 == 0 && !st.posUnverified {
+		// 每 10 次攻擊做一次自丟自撿（真實 C_DROP / C_GET 路徑；座標未確認時不做）
 		st.attacks++
 		c.setOp("pickup")
 		err := run.opDropPickup(c)
@@ -802,9 +886,27 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 		return "pickup", true, err
 	}
 
-	id, tx, ty, found := c.nearestMob(run.m.mobGfx(), st.avoidTargets)
-	if !found {
+	// 座標未確認：不得丟物／施法／選怪，等生命週期回家同步
+	if st.posUnverified {
 		return "pve_idle", false, nil
+	}
+	// 鎖定目標：沿用現有目標直到死亡／消失／被拒絕，不每槽換怪把多隻引到同一對
+	id, tx, ty, found := int32(0), int32(0), int32(0), false
+	if st.targetID != 0 {
+		if until, skip := st.avoidTargets[st.targetID]; skip && time.Now().Before(until) {
+			st.targetID = 0
+		} else if x, y, ok := c.objectPos(st.targetID); ok {
+			id, tx, ty, found = st.targetID, x, y, true
+		} else {
+			st.targetID = 0
+		}
+	}
+	if !found {
+		id, tx, ty, found = c.nearestMob(run.m.mobGfx(), st.avoidTargets)
+		if !found {
+			return "pve_idle", false, nil
+		}
+		st.targetID = id
 	}
 	px, py, _ := c.position()
 	dist := chebyshev(px, py, tx, ty)
@@ -820,11 +922,16 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 			return "move", false, nil
 		}
 		heading := headingToward(px, py, tx, ty)
+		mobs := run.pickObserver(c)
+		if mobs == nil {
+			return run.noObserver(c, st)
+		}
 		c.setOp("move")
 		started := time.Now()
-		err := run.opMove(c, obs, heading)
+		err := run.opMove(c, mobs, heading)
 		c.setOp("idle")
 		run.finishOp(c, "move", started, err)
+		run.afterMoveResult(c, st, err)
 		return "move", true, err
 	}
 
@@ -940,7 +1047,6 @@ func mustPos(c *worldClient) (int32, int32) {
 
 func (run *worldRun) moveLoopW(ctx context.Context, c *worldClient) {
 	s := run.newSchedule(roleWorldMove, int64(c.actor.Index)+1)
-	obs := run.clients[c.actor.ObserverIndex]
 	st := run.newActorState(c)
 	for {
 		scheduled, ok := run.waitSlot(ctx, s)
@@ -960,6 +1066,13 @@ func (run *worldRun) moveLoopW(ctx context.Context, c *worldClient) {
 			return
 		}
 		heading := southNorthHeading(st.steps) // fixture 只保證南方一格可走：先南再北
+		obs := run.pickObserver(c)
+		if obs == nil {
+			op, executed, nerr := run.noObserver(c, st)
+			run.recordSlot(c, op, scheduled, started, executed, nerr)
+			run.advance(s, time.Now())
+			continue
+		}
 		c.setOp("move")
 		err := run.opMove(c, obs, heading)
 		c.setOp("idle")
@@ -967,7 +1080,10 @@ func (run *worldRun) moveLoopW(ctx context.Context, c *worldClient) {
 		if errors.Is(err, errClientClosed) {
 			return
 		}
-		st.steps++
+		run.afterMoveResult(c, st, err)
+		if err == nil {
+			st.steps++
+		}
 		run.recordSlot(c, "move", scheduled, started, true, err)
 		run.advance(s, time.Now())
 	}
@@ -1042,8 +1158,18 @@ func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
 			continue
 		}
 		heading := southNorthHeading(st.steps)
+		moved := true
 		for _, pair := range [][2]*worldClient{{a, b}, {b, a}} {
 			mover, obs := pair[0], pair[1]
+			if !run.observerInRange(mover, obs) {
+				obs = run.pickObserver(mover)
+			}
+			if obs == nil {
+				op, executed, nerr := run.noObserver(mover, states[mover])
+				run.recordSlot(mover, op, scheduled, time.Now(), executed, nerr)
+				moved = false
+				continue
+			}
 			if !paced(ctx, pacing[mover], time.Duration(run.m.Pace.MoveStepMS)*time.Millisecond) {
 				return
 			}
@@ -1055,7 +1181,16 @@ func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
 			if errors.Is(err, errClientClosed) {
 				return
 			}
+			run.afterMoveResult(mover, states[mover], err)
+			if err != nil {
+				moved = false
+			}
 			run.recordSlot(mover, "move", scheduled, ms, true, err)
+		}
+		if !moved {
+			// 任一人未確認移動：不推進步數，等生命週期把兩人同步回家後重置
+			run.advance(s, time.Now())
+			continue
 		}
 		st.steps++
 		run.advance(s, time.Now())
@@ -1313,6 +1448,11 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 	}
 	run.metricsMu.Unlock()
 	r.Neutral = run.neutralSnapshot()
+	run.schedMu.Lock()
+	for n, count := range run.deathAttackers {
+		r.DeathAttackers[fmt.Sprint(n)] = count
+	}
+	run.schedMu.Unlock()
 	r.PerActor = run.detail.actorReports()
 	r.PerMinute = run.detail.minuteReports()
 	if t := r.Totals; t.AttackHits+t.AttackZeroDamage > 0 && t.AttackZeroDamage*2 > t.AttackHits+t.AttackZeroDamage {

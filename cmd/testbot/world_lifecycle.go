@@ -41,7 +41,11 @@ func (run *worldRun) lifecycleStep(ctx context.Context, c *worldClient, st *acto
 		if err == nil {
 			run.restarts.Add(1)
 			rx, ry := mustPos(c)
-			run.note(c, "death_restart", "death", fmt.Sprintf("重生於 (%d,%d)", rx, ry))
+			attackers := c.attackerCount(15 * time.Second)
+			run.recordDeathAttackers(attackers)
+			run.note(c, "death_restart", "death", fmt.Sprintf("重生於 (%d,%d)；死前 15 秒內有 %d 隻怪攻擊", rx, ry, attackers))
+			st.targetID = 0
+			st.posUnverified = false
 			st.needsHomeRecovery = rx != c.actor.X || ry != c.actor.Y
 			st.needsHealRecovery = true
 			st.homeFailed = false
@@ -82,6 +86,8 @@ func (run *worldRun) lifecycleStep(ctx context.Context, c *worldClient, st *acto
 			run.homeReturns.Add(1)
 			st.needsHomeRecovery = false
 			st.needsPostHome = true
+			st.posUnverified = false // 權威 PutObject 已同步座標
+			st.targetID = 0
 		} else if !errors.Is(err, errClientClosed) {
 			st.homeFailed = true
 		}

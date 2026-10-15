@@ -281,6 +281,9 @@ func predGroundItemNamedAt(selfID int32, name string, x, y int32) func(*Received
 // ---- 操作 ----
 
 // opMove 一步移動：observer 收到 S_MOVE_OBJECT 才算成功；自身回彈 PutObject 視為被拒。
+// errMoveRejected：伺服器以自身 S_PUT_OBJECT 回彈拒絕移動；座標已由回彈封包（權威）同步。
+var errMoveRejected = fmt.Errorf("%w: 移動回彈", errRejected)
+
 func (run *worldRun) opMove(c, obs *worldClient, heading byte) error {
 	px, py, _ := c.position()
 	confirm := obs.expect(predMoveOf(c.charID))
@@ -290,16 +293,37 @@ func (run *worldRun) opMove(c, obs *worldClient, heading byte) error {
 		c.cancel(reject)
 		return err
 	}
-	_, err := obs.wait(confirm, run.cfg.OpTimeout)
-	if err != nil {
-		c.cancel(reject)
-		return fmt.Errorf("observer 未收到移動廣播: %w", err)
+	defer obs.cancel(confirm)
+	defer c.cancel(reject)
+	deadline := time.NewTimer(run.cfg.OpTimeout)
+	defer deadline.Stop()
+	select {
+	case _, ok := <-confirm.ch:
+		if !ok {
+			return fmt.Errorf("%w: observer 連線已關閉", errClientClosed)
+		}
+		if rp := c.fired(reject); rp != nil {
+			x, y, _, _, _ := parsePutObjectHead(rp)
+			c.setPosition(x, y, heading)
+			return errMoveRejected
+		}
+		c.setPosition(px+headingDeltaX[heading&7], py+headingDeltaY[heading&7], heading)
+		return nil
+	case rp, ok := <-reject.ch:
+		// 明確回彈：立即判定拒絕並以權威座標同步，不等 5 秒
+		if !ok {
+			return errClientClosed
+		}
+		x, y, _, _, _ := parsePutObjectHead(rp)
+		c.setPosition(x, y, heading)
+		return errMoveRejected
+	case <-c.dispatchDone:
+		return errClientClosed
+	case <-obs.dispatchDone:
+		return fmt.Errorf("%w: observer 連線已關閉", errClientClosed)
+	case <-deadline.C:
+		return fmt.Errorf("observer %s 未收到移動廣播: %w", obs.label, errTimeout)
 	}
-	if rp := c.fired(reject); rp != nil {
-		return errors.New("移動被伺服器拒絕（自身 S_PUT_OBJECT 回彈）")
-	}
-	c.setPosition(px+headingDeltaX[heading&7], py+headingDeltaY[heading&7], heading)
-	return nil
 }
 
 // opAttack 近戰一次：自身收到 S_ATTACK(action 1, attacker=自己, target=怪) 為受理證據。

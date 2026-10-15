@@ -65,9 +65,10 @@ type worldClient struct {
 	heading              byte
 	dead                 bool
 	deadNpcs             map[int32]bool
-	equipped             map[int32]bool // 已裝備物件 ID（S_EquipmentSlot）
-	weight242            byte           // 伺服器負重條（0..242），來自 S_OwnCharStatus 與 S_PacketBox(10)
-	lastOverweightAt     time.Time      // 最近收到 msg 110／316／82（超重拒絕）的時間
+	equipped             map[int32]bool      // 已裝備物件 ID（S_EquipmentSlot）
+	weight242            byte                // 伺服器負重條（0..242），來自 S_OwnCharStatus 與 S_PacketBox(10)
+	attackers            map[int32]time.Time // 最近攻擊自己的 NPC → 最後一次 S_ATTACK 時間
+	lastOverweightAt     time.Time           // 最近收到 msg 110／316／82（超重拒絕）的時間
 	recent               []*ReceivedPacket
 	// objCount 以 objectID 追蹤背包數量，用於計算資產事件 delta。
 	objCount map[int32]invShadow
@@ -95,6 +96,7 @@ func newWorldClient(b *botClient, actor *worldActor, ppsMax int, ledger *assetLe
 		waiters:      map[uint64]*pktWaiter{},
 		deadNpcs:     map[int32]bool{},
 		equipped:     map[int32]bool{},
+		attackers:    map[int32]time.Time{},
 		objCount:     map[int32]invShadow{},
 		ledger:       ledger,
 		autoParty:    true,
@@ -225,6 +227,14 @@ func (c *worldClient) handle(rp *ReceivedPacket, recordAssets bool) {
 		if id, _ := parseMessageCode(rp); id == 110 || id == 316 || id == 82 {
 			c.lastOverweightAt = time.Now()
 		}
+	case opWorldAttack:
+		// 記錄正在攻擊自己的 NPC（S_ATTACK [C action][D attacker][D target]）
+		r := rp.NewReader()
+		_ = r.ReadC()
+		attacker, target := r.ReadD(), r.ReadD()
+		if target == c.charID && attacker != c.charID {
+			c.attackers[attacker] = time.Now()
+		}
 	case opWorldCharSync:
 		// S_EquipmentSlot 0x42：[D obj][C slot][C equipped] — 追蹤已裝備物件
 		r := rp.NewReader()
@@ -335,6 +345,36 @@ func (c *worldClient) committedCount(itemID int32) int64 {
 		}
 	}
 	return total
+}
+
+// attackerCount 回傳最近 window 內攻擊過自己的 NPC 數（供死亡事件與集火分析）。
+func (c *worldClient) attackerCount(window time.Duration) int {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	cutoff := time.Now().Add(-window)
+	n := 0
+	for id, at := range c.attackers {
+		if at.Before(cutoff) {
+			delete(c.attackers, id)
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// objectPos 回傳可見物件座標（存在且未死亡時 ok=true）。
+func (c *worldClient) objectPos(id int32) (x, y int32, ok bool) {
+	if c.npcDead(id) {
+		return 0, 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	obj, found := c.objects[id]
+	if !found {
+		return 0, 0, false
+	}
+	return obj.X, obj.Y, true
 }
 
 // weightPercent 回傳伺服器負重條百分比（242 = 100%）。

@@ -849,3 +849,112 @@ func TestWorldRecordSlotTreatsNoActionAsIdle(t *testing.T) {
 		t.Fatal("空處理槽位不得算 completed")
 	}
 }
+
+func TestWorldAttackerTrackingAndObjectPos(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	c.packets <- buildRaw(opPutObject, func(w *packet.Writer) {
+		w.WriteH(100)
+		w.WriteH(100)
+		w.WriteD(555)
+		w.WriteH(1173)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteD(5)
+		w.WriteH(0)
+		w.WriteS("$x")
+	})
+	for _, id := range []int32{555, 556} {
+		c.packets <- buildRaw(opWorldAttack, func(w *packet.Writer) {
+			w.WriteC(1)
+			w.WriteD(id)
+			w.WriteD(1001)
+			w.WriteH(3)
+			w.WriteC(0)
+			w.WriteD(0)
+			w.WriteC(0)
+		})
+	}
+	// 自己打怪不算攻擊者
+	c.packets <- buildRaw(opWorldAttack, func(w *packet.Writer) {
+		w.WriteC(1)
+		w.WriteD(1001)
+		w.WriteD(555)
+		w.WriteH(3)
+		w.WriteC(0)
+		w.WriteD(0)
+		w.WriteC(0)
+	})
+	time.Sleep(20 * time.Millisecond)
+	if n := c.attackerCount(10 * time.Second); n != 2 {
+		t.Fatalf("應有 2 隻攻擊者，得 %d", n)
+	}
+	if x, y, ok := c.objectPos(555); !ok || x != 100 || y != 100 {
+		t.Fatalf("objectPos 錯誤 (%d,%d) ok=%v", x, y, ok)
+	}
+	c.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(555); w.WriteC(actionCodeDie) })
+	time.Sleep(20 * time.Millisecond)
+	if _, _, ok := c.objectPos(555); ok {
+		t.Fatal("死亡目標不應視為有效")
+	}
+}
+
+func TestWorldPickObserverFallsBackToNearbyAliveBot(t *testing.T) {
+	m := exampleWorldManifest()
+	run := &worldRun{cfg: &loadConfig{}, m: m}
+	mk := func(i int, x, y int32, dead bool) *worldClient {
+		c := newTestWorldClient(t, nil)
+		c.actor = &m.Actors[i]
+		c.setPosition(x, y, 0)
+		c.stateMu.Lock()
+		c.mapID, c.dead = 4, dead
+		c.stateMu.Unlock()
+		return c
+	}
+	a := mk(0, 100, 100, false)
+	fixed := mk(1, 140, 100, false) // 固定 observer 太遠
+	near := mk(2, 105, 100, false)
+	deadNear := mk(3, 101, 100, true)
+	run.clients = []*worldClient{a, fixed, near, deadNear}
+	defer func() {
+		for _, c := range run.clients {
+			close(c.packets)
+		}
+	}()
+	if got := run.pickObserver(a); got != near {
+		t.Fatalf("應改選同圖 15 格內的存活 bot，得 %v", got)
+	}
+	if run.observerFallbacks.Load() != 1 {
+		t.Fatalf("改選應計 fallback，得 %d", run.observerFallbacks.Load())
+	}
+	near.setPosition(130, 100, 0)
+	if got := run.pickObserver(a); got != nil {
+		t.Fatalf("沒有可用 observer 時應回 nil，得 %v", got)
+	}
+	fixed.setPosition(102, 100, 0)
+	if got := run.pickObserver(a); got != fixed {
+		t.Fatal("固定 observer 回到視野內時應優先")
+	}
+}
+
+func TestWorldAfterMoveResultMarksPositionUnverified(t *testing.T) {
+	run := &worldRun{cfg: &loadConfig{}, m: exampleWorldManifest(), events: newEventLog(10)}
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	c.actor = &run.m.Actors[0]
+	st := &actorState{}
+	run.afterMoveResult(c, st, nil)
+	if st.posUnverified || st.needsHomeRecovery {
+		t.Fatal("成功移動不應標記")
+	}
+	run.afterMoveResult(c, st, errMoveRejected)
+	if st.posUnverified {
+		t.Fatal("回彈已由權威座標同步，不應標記未確認")
+	}
+	run.afterMoveResult(c, st, fmt.Errorf("observer x: %w", errTimeout))
+	if !st.posUnverified || !st.needsHomeRecovery {
+		t.Fatal("逾時後座標應標為未確認並要求回家同步")
+	}
+}

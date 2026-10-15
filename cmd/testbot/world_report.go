@@ -49,6 +49,8 @@ type worldReport struct {
 	AssetChecks     []assetCheck    `json:"asset_checks"`
 	Holdings        []actorHoldings `json:"holdings"`
 
+	// DeathAttackers：死亡時死前 15 秒內攻擊者數 → 次數（集火分析，key 為攻擊者數）。
+	DeathAttackers map[string]int64 `json:"death_attackers"`
 	// PerActor：量測期每位 actor 的 attempted/completed/failed/neutral/idle 與各操作延遲摘要。
 	PerActor []actorReport `json:"per_actor"`
 	// PerMinute：量測期每分鐘各操作的成功數與延遲，不能只看整體平均。
@@ -111,7 +113,7 @@ func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath 
 		Scenario: "world", ServerAddr: cfg.Addr, ManifestPath: manifestPath, Clients: len(m.Actors), Roles: m.roleCounts(),
 		WarmupS: cfg.Warmup.Seconds(), DurationS: cfg.Duration.Seconds(), OpTimeoutS: cfg.OpTimeout.Seconds(), Pace: m.Pace,
 		Ops: map[string]opReport{}, Lag: map[string]latencyReport{}, RejectedLatency: map[string]latencyReport{}, ByPlacement: map[string]map[string]opReport{},
-		Schedule: map[string]schedStats{}, SLO: map[string]sloResult{}, AssetEventsFile: eventsPath,
+		Schedule: map[string]schedStats{}, SLO: map[string]sloResult{}, AssetEventsFile: eventsPath, DeathAttackers: map[string]int64{},
 	}
 	for _, a := range m.Actors {
 		if a.Hotspot {
