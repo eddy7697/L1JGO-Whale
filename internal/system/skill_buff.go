@@ -536,11 +536,9 @@ func (s *SkillSystem) removeBuffAndRevert(target *world.PlayerInfo, skillID int3
 		if skillID == 174 {
 			handler.SendUpdateER(target.Session, calcPlayerErLikeYiwei(target))
 		}
-		// 法利昂覺醒（190）外部移除（exclusions/解除）時連帶清除 Physical Power（169）。
-		// 對齊 Java `skillmode/AWAKEN_FAFURION.java:36-40 stop()` 的 `killSkillEffectTimer(169)`，
-		// 與 `tickPlayerBuffs:803-806` 自然到期路徑共用此 cleanup（避免 185 exclusions 移除 190 後 169 殘留）。
-		if skillID == 190 {
-			s.removeBuffAndRevert(target, 169)
+		// 龍騎士覺醒（185/190/195）移除：解除 6894 變身、停止 MP 消耗並送狀態封包（Java L1Awake.stop）。
+		if world.IsAwakeSkill(skillID) {
+			s.onAwakeRemoved(target, skillID)
 		}
 
 		if s.deps.Skills != nil {
@@ -842,6 +840,8 @@ func (s *SkillSystem) tickPlayerBuffsAt(p *world.PlayerInfo, now time.Time) {
 	if p.InvisDelayTicks > 0 {
 		p.InvisDelayTicks--
 	}
+	// 龍騎士覺醒 MP 消耗（Java: MpReductionByAwake 計時器）
+	s.tickAwakeMP(p)
 	if p.ActiveBuffs == nil {
 		return
 	}
@@ -921,11 +921,6 @@ func (s *SkillSystem) tickPlayerBuffsAt(p *world.PlayerInfo, now time.Time) {
 			// 對齊 Java L1SkillStop case STRIKER_GALE。
 			if skillID == 174 {
 				handler.SendUpdateER(p.Session, calcPlayerErLikeYiwei(p))
-			}
-
-			// 法利昂覺醒（190）到期時連帶清除 Physical Power（169）
-			if skillID == 190 {
-				s.removeBuffAndRevert(p, 169)
 			}
 
 			if s.deps.Skills != nil {
@@ -1302,28 +1297,10 @@ func (s *SkillSystem) executeBuffSkill(sess *net.Session, player *world.PlayerIn
 		return
 	}
 
-	// 覺醒系統（185/190/195）：對齊 Java skillmode AWAKEN_ANTHARAS/FAFURION/VALAKAS
-	// - 首次施放：套用屬性 buff（exclusions 由 buffs.lua 處理）+ 廣播音效 + 同步狀態
-	// - 再施放（已有效）：僅廣播音效，不刷新計時器（Java skillmode 的 `if (!hasSkillEffect(N))` 守衛跳過 setSkillEffect/stat 修改，但 sendPacketsX8 仍執行）
-	// Java 並無「再施放解除」行為（_awakeSkillId 從未被 setAwakeSkillId 設定，L1SkillUse2:1678 條件永遠為 false）
-	if skill.SkillID == 185 || skill.SkillID == 190 || skill.SkillID == 195 {
-		if !target.HasBuff(skill.SkillID) {
-			s.applyBuffEffect(target, skill)
-			// 法利昂（190）啟動時同時設定 Physical Power（169）timer（Java AWAKEN_FAFURION skillmode setSkillEffect(169)）
-			if skill.SkillID == 190 {
-				if sk169 := s.deps.Skills.Get(169); sk169 != nil {
-					s.applyBuffEffect(target, sk169)
-				}
-			}
-			handler.SendPlayerStatus(target.Session, target)
-			if skill.SysMsgHappen > 0 {
-				handler.SendServerMessage(target.Session, uint16(skill.SysMsgHappen))
-			}
-		}
-		// 無論首次或再施放都廣播音效（Java skillmode sendPacketsX8）
-		if skill.CastGfx > 0 {
-			handler.BroadcastToPlayers(nearby, handler.BuildSkillEffect(target.CharID, skill.CastGfx))
-		}
+	// 龍騎士覺醒（185/190/195）：對齊 Java L1Awake（owner: skill_awake.go）。
+	// 施放者本人即目標；再次施放解除、互斥、6894 變身與 MP 消耗皆在 handleAwakeCast。
+	if world.IsAwakeSkill(skill.SkillID) {
+		s.handleAwakeCast(player, skill)
 		return
 	}
 

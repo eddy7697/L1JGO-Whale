@@ -603,12 +603,31 @@ func loadAndRestoreBuffs(player *world.PlayerInfo, deps *Deps) {
 		return
 	}
 
+	restoreBuffRows(player, rows, deps)
+
+	// Delete persisted buffs after loading (they live in memory now)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	if err := deps.BuffRepo.DeleteByCharID(ctx2, player.CharID); err != nil {
+		deps.Log.Error("清除已載入buff失敗", zap.String("name", player.Name), zap.Error(err))
+	}
+
+	deps.Log.Info(fmt.Sprintf("恢復buff  角色=%s  數量=%d", player.Name, len(rows)))
+}
+
+// restoreBuffRows 將已載入的 buff 列套回記憶體狀態（純狀態，不發封包）。
+func restoreBuffRows(player *world.PlayerInfo, rows []persist.BuffRow, deps *Deps) {
 	for i := range rows {
 		row := &rows[i]
 		if row.RemainingTime <= 0 {
 			continue // expired
 		}
 		if skipRestoredMoveSpeedBuffForHasteItem(player, row.SkillID, row.SetMoveSpeed) {
+			continue
+		}
+		if skipLegacyAwakeBuffRow(row.SkillID) {
+			// 舊版（yiwei timed buff）殘留列：還原會套用舊 AC/抗性並被 AwakeSkillID() 誤判為覺醒，
+			// 卻無 6894 變身與 MP 消耗。Java 覺醒不持久化；呼叫端載入後 DeleteByCharID 會清掉此列。
 			continue
 		}
 
@@ -682,15 +701,12 @@ func loadAndRestoreBuffs(player *world.PlayerInfo, deps *Deps) {
 			}
 		}
 	}
+}
 
-	// Delete persisted buffs after loading (they live in memory now)
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel2()
-	if err := deps.BuffRepo.DeleteByCharID(ctx2, player.CharID); err != nil {
-		deps.Log.Error("清除已載入buff失敗", zap.String("name", player.Name), zap.Error(err))
-	}
-
-	deps.Log.Info(fmt.Sprintf("恢復buff  角色=%s  數量=%d", player.Name, len(rows)))
+// skipLegacyAwakeBuffRow 回傳是否為不可還原的龍騎士覺醒列（185/190/195）。
+// 新版覺醒為永久記憶體狀態（TicksLeft=0，BuffRowsFromPlayer 不輸出），DB 中只會有升級前的舊列。
+func skipLegacyAwakeBuffRow(skillID int32) bool {
+	return world.IsAwakeSkill(skillID)
 }
 
 func skipRestoredMoveSpeedBuffForHasteItem(player *world.PlayerInfo, skillID int32, setMoveSpeed byte) bool {

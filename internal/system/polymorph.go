@@ -74,6 +74,15 @@ func (s *PolymorphSystem) DoPoly(player *world.PlayerInfo, polyID int32, duratio
 		return
 	}
 
+	// 龍騎士覺醒中不可變身為其他形態（Java C_ItemUSe.usePolyScroll/usePolyScale/usePolyPotion、
+	// C_NPCAction.poly/polyByKeplisha、L1ArmorSet.PolymorphEffect.giveEffect → S_ServerMessage 1384）。
+	if player.AwakeSkillID() != 0 && polyID != world.AwakePolyID {
+		if player.Session != nil {
+			handler.SendServerMessage(player.Session, 1384) // 目前狀態中無法變身。
+		}
+		return
+	}
+
 	// Cause check (Java: isMatchCause)
 	if !poly.IsMatchCause(cause) {
 		return
@@ -159,6 +168,14 @@ func (s *PolymorphSystem) UndoPoly(player *world.PlayerInfo) {
 	if player.TempCharGfx == 0 {
 		return // 未變身
 	}
+	// 覺醒外觀 6894 只能由覺醒解除（L1Awake.stop → undoPoly）還原；
+	// 其他解除路徑對齊 Java L1ArmorSet.PolymorphEffect.cancelEffect 回 1384 並保留外觀。
+	if player.AwakeSkillID() != 0 && player.TempCharGfx == world.AwakePolyID {
+		if player.Session != nil {
+			handler.SendServerMessage(player.Session, 1384) // 目前狀態中無法變身。
+		}
+		return
+	}
 
 	player.TempCharGfx = 0
 	player.PolyID = 0
@@ -193,6 +210,12 @@ func (s *PolymorphSystem) UndoPoly(player *world.PlayerInfo) {
 // UsePolyScroll 處理變身卷軸使用（業務邏輯從 handler/polymorph.go 搬入）。
 // monsterName="" 表示取消目前變身。
 func (s *PolymorphSystem) UsePolyScroll(sess *net.Session, player *world.PlayerInfo, invItem *world.InvItem, monsterName string) {
+	// Java C_ItemUSe.usePolyScroll：覺醒中回 1384 並 return false（卷軸不消耗，包含取消變身）。
+	if player.AwakeSkillID() != 0 {
+		handler.SendServerMessage(sess, 1384) // 目前狀態中無法變身。
+		return
+	}
+
 	// 空字串 = 取消變身（Java: s.equals("")）
 	if monsterName == "" {
 		if player.TempCharGfx != 0 {
@@ -268,7 +291,11 @@ func (s *PolymorphSystem) UseDirectPolyScroll(sess *net.Session, player *world.P
 		return
 	}
 
-	// TODO: PlayerInfo 尚未暴露龍騎士覺醒狀態；待覺醒狀態資料化後需對齊 Java 185/190/195 變身限制。
+	// Java C_ItemUSe.usePolyScale：覺醒中回 1384，不變身也不消耗。
+	if player.AwakeSkillID() != 0 {
+		handler.SendServerMessage(sess, 1384) // 目前狀態中無法變身。
+		return
+	}
 	s.applyPoly(player, poly, directPolyScrollDurationSec)
 	consumePolyScroll(sess, player, invItem)
 }
