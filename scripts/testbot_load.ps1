@@ -215,6 +215,7 @@ finally {
         try {
             $ErrorActionPreference='Continue'
             & docker exec $taskContainer psql -U fixture -d $taskDB -c "COPY (SELECT 'inventory' AS location,char_id AS owner,item_id,count::bigint,obj_id FROM character_items UNION ALL SELECT 'warehouse',c.id,w.item_id,w.count::bigint,w.item_obj_id FROM warehouse_items w LEFT JOIN characters c ON c.account_name=w.account_name AND c.name=w.char_name) TO STDOUT WITH CSV HEADER" 2> (Join-Path $taskRun 'db-assets.stderr.log') | Set-Content -LiteralPath (Join-Path $taskRun 'db-assets.csv') -Encoding UTF8
+            & docker exec $taskContainer psql -U fixture -d $taskDB -c "COPY (SELECT id,name,level,exp,hp,mp,max_hp,max_mp,x,y,map_id,heading,food,online_status FROM characters ORDER BY id) TO STDOUT WITH CSV HEADER" 2> (Join-Path $taskRun 'db-characters.stderr.log') | Set-Content -LiteralPath (Join-Path $taskRun 'db-characters.csv') -Encoding UTF8
         } finally { $ErrorActionPreference=$savedErrorPreference }
     }
     if ($null -ne $serverProcess) { $serverProcess.Refresh(); if (!$serverProcess.HasExited) { Stop-Process -Id $serverProcess.Id -Force } }

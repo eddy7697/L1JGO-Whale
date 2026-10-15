@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/l1jgo/server/internal/data"
 	"github.com/l1jgo/server/internal/persist"
+	"github.com/l1jgo/server/internal/scripting"
+	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
 )
@@ -444,12 +446,21 @@ func runWorldFixture(ctx context.Context, pool *pgxpool.Pool, o options) error {
 	if _, err = tx.Exec(ctx, `INSERT INTO world_fixture_marker VALUES($1,$2)`, string(raw), o.slots); err != nil {
 		return err
 	}
+	engine, err := scripting.NewEngine(filepath.Join(o.source, "scripts"), zap.NewNop())
+	if err != nil {
+		return err
+	}
+	fixtureExp := engine.ExpForLevel(50)
+	engine.Close()
+	if fixtureExp <= 0 {
+		return fmt.Errorf("invalid level50 experience from original scripts")
+	}
 	for _, a := range f.Actors {
 		batch := &pgx.Batch{}
 		account, name := fmt.Sprintf("%s%03d", o.prefix, a.Index), fmt.Sprintf("load%03d", a.Index)
 		batch.Queue(`INSERT INTO accounts(name,password_hash) VALUES($1,$2)`, account, string(hash))
 		// Ordinary level50 wizard: normal regeneration/cooldowns, no GM access.
-		batch.Queue(`INSERT INTO characters(id,account_name,name,class_type,sex,class_id,str,dex,con,wis,cha,intel,original_str,original_con,level,hp,mp,max_hp,max_mp,x,y,map_id,heading,food,known_spells) VALUES($1,$2,$3,3,0,734,8,7,16,18,8,18,8,16,50,500,500,500,500,$4,$5,$6,$7,225,'[1,10]')`, 10000+a.Index, account, name, a.X, a.Y, a.MapID, a.Heading)
+		batch.Queue(`INSERT INTO characters(id,account_name,name,class_type,sex,class_id,str,dex,con,wis,cha,intel,original_str,original_con,level,exp,hp,mp,max_hp,max_mp,x,y,map_id,heading,food,known_spells) VALUES($1,$2,$3,3,0,734,8,7,16,18,8,18,8,16,50,$8,500,500,500,500,$4,$5,$6,$7,225,'[1,10]')`, 10000+a.Index, account, name, a.X, a.Y, a.MapID, a.Heading, fixtureExp)
 		if a.BookmarkHome != 0 {
 			marks, e := json.Marshal([]persist.BookmarkRow{{ID: a.BookmarkOut, Name: "load-out", X: a.Teleport.X, Y: a.Teleport.Y, MapID: a.Teleport.MapID}, {ID: a.BookmarkHome, Name: "load-home", X: a.X, Y: a.Y, MapID: a.MapID}})
 			if e != nil {
@@ -492,6 +503,15 @@ func runWorldFixture(ctx context.Context, pool *pgxpool.Pool, o options) error {
 
 func writeWorldTopology(o options, f fixtureManifest, spawns []data.SpawnEntry) error {
 	counts := map[string][]int{"all": {}, "spread": {}, "hotspot": {}}
+	engine, err := scripting.NewEngine(filepath.Join(o.source, "scripts"), zap.NewNop())
+	if err != nil {
+		return err
+	}
+	fixtureExp := engine.ExpForLevel(50)
+	engine.Close()
+	if fixtureExp <= 0 {
+		return fmt.Errorf("invalid level50 experience from original scripts")
+	}
 	for _, a := range f.Actors {
 		n := 0
 		for _, b := range f.Actors {
