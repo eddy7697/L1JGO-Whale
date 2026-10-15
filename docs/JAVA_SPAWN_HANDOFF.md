@@ -48,4 +48,4 @@ V-19 應在測試伺服器重啟載入後確認青蛙、地圖 13 的七組怪�
 
 - `cmd/sqlconv/spawn_java_test.go`：完整匯入、原始欄位、跨表同 ID、重複座標、停用／殘留排除、NPC 表怪物、近玩家旗標、重跑一致、錯誤來源不覆寫與不混合快照。
 - `internal/data/java_spawn_snapshot_test.go`：實際 YAML 的數量、所有模板引用、唯一來源 ID、青蛙 46 點／95 隻、七筆現行 DB 修正，以及 Java/extra 合併、兩個副本入口、7785 內容、GM 查詢與衝突拒絕。
-- 匯入與資料載入相關測試已通過；完整整合驗證結果由本批收尾補記。
+- `5d24cc7` 與 Claude 的 `86f4a46` 整合為 `ab07e33` 後，`go build ./...`、`go vet ./...`、`go test ./... -count=1` 全部通過（system 99.047 秒），`git diff --check` 通過。Claude 唯讀審查提出的 Go 入口遺失問題已以 extra 資料與回歸測試修正。
