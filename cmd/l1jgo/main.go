@@ -799,6 +799,9 @@ func run() error {
 	auctionSys := system.NewAuctionSystem(worldState, deps, auctionRepo)
 	deps.Auction = auctionSys
 	runner.Register(auctionSys)
+	houseTaxSys := system.NewHouseTaxSystem(worldState, deps, houseRepo, auctionSys)
+	deps.HouseTax = houseTaxSys
+	runner.Register(houseTaxSys)
 	deps.Fishing = system.NewFishingSystem(deps)
 	runner.Register(system.NewTrapRespawnSystem(trapMgr))
 	runner.Register(system.NewCastleWarTickSystem(deps.Castle))

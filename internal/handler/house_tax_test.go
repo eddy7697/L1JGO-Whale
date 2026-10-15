@@ -453,7 +453,7 @@ func assertExpelCloseWindow(t *testing.T, issuer *world.PlayerInfo) {
 
 // --- rem ---
 
-func TestHouseRemClosesWindowWithoutPackets(t *testing.T) {
+func TestHouseRemIsNoOpWithoutPackets(t *testing.T) {
 	deps, _, member := newHouseTaxTestDeps(t, nil)
 	sess := newHandlerTestSession(t, 1)
 	member.Session = sess

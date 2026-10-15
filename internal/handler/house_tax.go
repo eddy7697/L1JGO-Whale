@@ -17,7 +17,7 @@ import (
 type HouseTaxPayResult int
 
 const (
-	// HouseTaxPayFailed 系統層失敗（找不到屋、持久化錯誤等），不送任何封包。
+	// HouseTaxPayFailed 系統層失敗（找不到屋、持久化錯誤等），由 handler 關窗。
 	HouseTaxPayFailed HouseTaxPayResult = iota
 	// HouseTaxPayExempt 剩餘租期 ≥ 一半，免繳（Java payFee 直接 return true）。
 	HouseTaxPayExempt

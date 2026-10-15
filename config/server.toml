@@ -81,7 +81,7 @@ base_ac = 10                       # 基礎防禦等級
 max_food_satiety = 225             # 飽食度上限
 house_hpr_bonus = 10               # 血盟小屋 HP 回復加成（Java: HOMEHPR）
 house_mpr_bonus = 10               # 血盟小屋 MP 回復加成（Java: HOMEMPR）
-house_tax_interval_days = 10       # 拍賣結標後的盟屋稅期（Java: HouseTaxInterval；盟屋收稅另列待辦）
+house_tax_interval_days = 10       # 盟屋稅期／繳稅延期（Java: HouseTaxInterval；每次 2000 金幣）
 rate_weight_limit = 1.0            # 最大負重倍率（Java: RATE_WEIGHT_LIMIT；0 = 負重條永遠為 0）
 enable_tomb_effect = false         # 3.80C 原生客戶端沒有墓碑圖檔；安裝 yiwei 額外圖檔後才可開啟
 war_time = "2h"                    # 單場攻城戰持續時間（Java: WarTime）
