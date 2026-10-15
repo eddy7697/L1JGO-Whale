@@ -782,3 +782,70 @@ func TestWorldNearestMobSkipsAvoidedTarget(t *testing.T) {
 		t.Fatalf("避開到期後應回到最近目標 555，得 %d", id)
 	}
 }
+
+func TestWorldCapacityRequiresCompletedEveryMinutePerActor(t *testing.T) {
+	m := exampleWorldManifest()
+	m.Skills.Attack = 0
+	run := &worldRun{cfg: &loadConfig{Warmup: capacityMinWarmup}, m: m, sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats()}
+	for i := range m.Actors {
+		a := &m.Actors[i]
+		run.clients = append(run.clients, &worldClient{botClient: &botClient{label: fmt.Sprintf("a%d", i)}, actor: a})
+		st := &actorStat{Actor: a.Index, Role: a.Role, Completed: 3, ops: map[string]*opMetrics{}, minutes: map[int]*actorMinute{}}
+		for minute := 0; minute < 3; minute++ {
+			st.minutes[minute] = &actorMinute{Minute: minute, Attempted: 1, Completed: 1}
+		}
+		run.detail.actors[i] = st
+	}
+	ops := map[string]opReport{}
+	for _, name := range []string{"move", "attack", "potion", "drop", "pickup", "shop_buy", "trade", "trade_confirm",
+		"warehouse_deposit", "warehouse_withdraw", "warehouse_cycle", "chat", "party_invite", "party_leave"} {
+		ops[name] = opReport{opCounts: opCounts{Success: 50}}
+	}
+	// 量測 3 分 20 秒：3 個完整桶，最後 20 秒不計
+	r := &worldReport{OK: true, MeasuredS: capacityMinMeasured.Seconds(), WarmupS: 300, Ops: ops, SLO: map[string]sloResult{},
+		Schedule: map[string]schedStats{"pve": {Offered: 100, Attempted: 100, Completed: 100}}, Neutral: map[string]neutralCounts{}}
+	r.MeasuredS = 200
+	status, _, reasons := run.capacity(r)
+	joined := strings.Join(reasons, "\n")
+	if strings.Contains(joined, "沒有任何真正 completed") {
+		t.Fatalf("每人每完整分鐘都有 completed 時不應報缺口: %v", reasons)
+	}
+	_ = status
+	// actor 2 第 1 分鐘沒有任何槽位（漏掉也算 0）
+	delete(run.detail.actors[2].minutes, 1)
+	_, _, reasons = run.capacity(r)
+	joined = strings.Join(reasons, "\n")
+	if !strings.Contains(joined, "1 個 (actor, 分鐘) 桶沒有任何真正 completed") || !strings.Contains(joined, "a2 第 1 分鐘") {
+		t.Fatalf("應報出 actor 2 第 1 分鐘缺口: %v", reasons)
+	}
+}
+
+func TestWorldCapacityRejectedRatioPerOperation(t *testing.T) {
+	m := exampleWorldManifest()
+	run := &worldRun{cfg: &loadConfig{Warmup: capacityMinWarmup}, m: m, sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats()}
+	r := &worldReport{OK: true, MeasuredS: capacityMinMeasured.Seconds(), WarmupS: 300, SLO: map[string]sloResult{}, Schedule: map[string]schedStats{},
+		Ops:     map[string]opReport{"move": {opCounts: opCounts{Success: 100000}}, "cast_attack": {opCounts: opCounts{Success: 90}}},
+		Neutral: map[string]neutralCounts{"cast_attack": {Rejected: 10}}}
+	_, _, reasons := run.capacity(r)
+	joined := strings.Join(reasons, "\n")
+	if !strings.Contains(joined, "cast_attack 明確拒絕 10 / 100 超過 1%") {
+		t.Fatalf("施法拒絕 10%% 不得被全體移動量稀釋: %v", reasons)
+	}
+}
+
+func TestWorldRecordSlotTreatsNoActionAsIdle(t *testing.T) {
+	run := &worldRun{cfg: &loadConfig{}, m: exampleWorldManifest(), sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats(),
+		lag: map[string]*opMetrics{}, metrics: map[string]*opMetrics{}, group: map[string]*opMetrics{}}
+	run.measure = time.Now().Add(-time.Minute)
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	now := time.Now()
+	run.recordSlot(c, "restock", now, now, true, errNoAction)
+	st := run.stats(c.actor.Role)
+	if st.Attempted != 0 || st.Completed != 0 || st.Idle != 1 {
+		t.Fatalf("errNoAction 應記為 idle: %+v", st)
+	}
+	if run.detail.completedOf(c.actor.Index) != 0 {
+		t.Fatal("空處理槽位不得算 completed")
+	}
+}

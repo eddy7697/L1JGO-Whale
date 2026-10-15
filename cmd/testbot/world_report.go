@@ -33,6 +33,8 @@ type worldReport struct {
 	// Ops 以 client 端完成時間計；Lag 為實際開始時間減理想排程時間（排程落後）。
 	Ops map[string]opReport      `json:"ops"`
 	Lag map[string]latencyReport `json:"lag"`
+	// Neutral：各操作不計成功／失敗的結果（rejected／interrupted／target_lost／overweight），逐操作列出。
+	Neutral map[string]neutralCounts `json:"neutral"`
 	// RejectedLatency：各操作從送出到收到明確拒絕的耗時（毫秒）。
 	RejectedLatency map[string]latencyReport       `json:"rejected_latency"`
 	ByPlacement     map[string]map[string]opReport `json:"by_placement"` // hotspot / spread → op

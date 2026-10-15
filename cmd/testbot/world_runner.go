@@ -45,17 +45,19 @@ type worldRun struct {
 	teleports, kills          atomic.Int64
 	hits, zeroDamage          atomic.Int64 // 近戰有效命中 / 無傷（MISS 或空揮）
 	destroyed, lowResource    atomic.Int64
-	interrupted               atomic.Int64          // 操作期間死亡被忽略的請求
-	overweight                atomic.Int64          // 超重被 msg 110／316 拒絕
-	rejected                  atomic.Int64          // 受理後被系統訊息明確拒絕（msg 280 LOS 等）
-	rejectedLag               map[string]*opMetrics // op → 拒絕耗時
-	restocks, restockQty      atomic.Int64          // 補給購買次數／瓶數
-	restockPaid               atomic.Int64          // 補給實際扣款（含稅）
-	detail                    *detailStats          // 每 actor／每分鐘統計
-	targetLost                atomic.Int64          // 施法／攻擊受理後目標被他人擊殺
-	observerFallbacks         atomic.Int64          // observer 不在視野而改用自身證據的次數
-	homeReturns               atomic.Int64          // 死亡重生後以卷軸回家次數
-	shopPaid                  atomic.Int64          // 購買累計實際扣款
+	interrupted               atomic.Int64 // 操作期間死亡被忽略的請求
+	overweight                atomic.Int64 // 超重被 msg 110／316 拒絕
+	rejected                  atomic.Int64 // 受理後被系統訊息明確拒絕（msg 280 LOS 等）
+	neutralMu                 sync.Mutex
+	neutralByOp               map[string]*neutralCounts // op → 不計成敗的結果分類
+	rejectedLag               map[string]*opMetrics     // op → 拒絕耗時
+	restocks, restockQty      atomic.Int64              // 補給購買次數／瓶數
+	restockPaid               atomic.Int64              // 補給實際扣款（含稅）
+	detail                    *detailStats              // 每 actor／每分鐘統計
+	targetLost                atomic.Int64              // 施法／攻擊受理後目標被他人擊殺
+	observerFallbacks         atomic.Int64              // observer 不在視野而改用自身證據的次數
+	homeReturns               atomic.Int64              // 死亡重生後以卷軸回家次數
+	shopPaid                  atomic.Int64              // 購買累計實際扣款
 	shopEarned                atomic.Int64
 	disconnects               atomic.Int64
 
@@ -102,22 +104,26 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 	case errors.Is(err, errInterrupted):
 		// 角色在操作期間死亡，伺服器依規則忽略請求：不計成功／失敗，另計 interrupted 並留事件
 		run.interrupted.Add(1)
+		run.addNeutral(op, func(n *neutralCounts) { n.Interrupted++ })
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "interrupted", Detail: err.Error()})
 		return
 	case errors.Is(err, errTargetLost):
 		// 目標被同伴先殺死：不計成功／失敗，另計 target_lost，下一槽立刻換目標
 		run.targetLost.Add(1)
+		run.addNeutral(op, func(n *neutralCounts) { n.TargetLost++ })
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "target_lost", Detail: err.Error()})
 		return
 	case errors.Is(err, errRejected):
 		// 伺服器明確拒絕（msg 280 等）：不是成功也不是逾時，另計 rejected 並留事件（含訊息號與耗時）
 		run.rejected.Add(1)
+		run.addNeutral(op, func(n *neutralCounts) { n.Rejected++ })
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "rejected", Detail: err.Error()})
 		run.metric(run.rejectedLag, op).record(outcomeSuccess, latency, measured, startedAt)
 		return
 	case errors.Is(err, errOverweight):
 		// 伺服器以 msg 110／316 拒絕：角色超重，立刻分類並在下一槽清理戰利品，不等 5 秒逾時
 		run.overweight.Add(1)
+		run.addNeutral(op, func(n *neutralCounts) { n.Overweight++ })
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "overweight", Detail: err.Error()})
 		return
 	case errors.Is(err, errTimeout):
@@ -142,6 +148,35 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 	if kind != "" {
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: kind, Detail: err.Error()})
 	}
+}
+
+// neutralCounts 單一操作中不計成功／失敗的結果；報告逐操作列出，容量門檻逐操作計算拒絕比例。
+type neutralCounts struct {
+	Rejected    int64 `json:"rejected"`
+	Interrupted int64 `json:"interrupted"`
+	TargetLost  int64 `json:"target_lost"`
+	Overweight  int64 `json:"overweight"`
+}
+
+func (run *worldRun) addNeutral(op string, f func(*neutralCounts)) {
+	run.neutralMu.Lock()
+	defer run.neutralMu.Unlock()
+	n := run.neutralByOp[op]
+	if n == nil {
+		n = &neutralCounts{}
+		run.neutralByOp[op] = n
+	}
+	f(n)
+}
+
+func (run *worldRun) neutralSnapshot() map[string]neutralCounts {
+	run.neutralMu.Lock()
+	defer run.neutralMu.Unlock()
+	out := make(map[string]neutralCounts, len(run.neutralByOp))
+	for op, n := range run.neutralByOp {
+		out[op] = *n
+	}
+	return out
 }
 
 // mirrorOp 把配對操作的結果也記到另一位參與者的每 actor 統計（整體 ops 只記一次，避免重複計數）。
@@ -223,7 +258,8 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 		cfg: cfg, m: m, names: names, items: itemIdx,
 		events:  newEventLog(cfg.MaxEvents),
 		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, rejectedLag: map[string]*opMetrics{},
-		sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats(),
+		neutralByOp: map[string]*neutralCounts{},
+		sched:       map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats(),
 		startInv: map[int]map[int32]int64{}, startWh: map[int]map[int32]int64{}, endWh: map[int]map[int32]int64{},
 	}
 	run.loginMetrics = newOpMetrics(cfg.MaxSamples, 3)
@@ -538,6 +574,10 @@ func (run *worldRun) advance(s *actorSchedule, finished time.Time) {
 // recordSlot 登記一個槽位：Attempted=實際執行、Completed=成功、Idle=無事可做；
 // 每 actor 的 attempted/completed/failed/neutral 另記於 detail（僅量測期）。
 func (run *worldRun) recordSlot(c *worldClient, op string, scheduled, started time.Time, executed bool, err error) {
+	if errors.Is(err, errNoAction) {
+		// 生命週期／補給分支占用槽位但沒有送出任何封包：是 idle，不是 attempted／completed
+		executed, err = false, nil
+	}
 	stats := run.stats(c.actor.Role)
 	run.schedMu.Lock()
 	stats.Offered++
@@ -1272,6 +1312,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		r.RejectedLatency[name] = m.report(window).Latency
 	}
 	run.metricsMu.Unlock()
+	r.Neutral = run.neutralSnapshot()
 	r.PerActor = run.detail.actorReports()
 	r.PerMinute = run.detail.minuteReports()
 	if t := r.Totals; t.AttackHits+t.AttackZeroDamage > 0 && t.AttackZeroDamage*2 > t.AttackHits+t.AttackZeroDamage {
@@ -1367,8 +1408,23 @@ func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons
 	if totalOps > 0 && r.Totals.Interrupted*100 > totalOps {
 		reasons = append(reasons, fmt.Sprintf("死亡中斷 %d 次超過操作數 %d 的 1%%", r.Totals.Interrupted, totalOps))
 	}
-	if totalOps > 0 && r.Totals.Rejected*100 > totalOps {
-		reasons = append(reasons, fmt.Sprintf("明確拒絕 %d 次超過操作數 %d 的 1%%（見 events kind=rejected 與 rejected_latency）", r.Totals.Rejected, totalOps))
+	// 拒絕比例逐操作判定：分母 = 該操作 success + errors + timeouts + rejected，不以全體移動量稀釋施法拒絕
+	for _, name := range sortedNeutralKeys(r.Neutral) {
+		n := r.Neutral[name]
+		if n.Rejected == 0 {
+			continue
+		}
+		op := r.Ops[name]
+		denom := op.Success + op.Errors + op.Timeouts + n.Rejected
+		if denom > 0 && n.Rejected*100 > denom {
+			reasons = append(reasons, fmt.Sprintf("%s 明確拒絕 %d / %d 超過 1%%（見 events kind=rejected、rejected_latency.%s）", name, n.Rejected, denom, name))
+		}
+	}
+	// 每位 actor 在每個完整 60 秒桶至少 1 次真正 completed；漏掉的分鐘算 0，最後未滿 60 秒的桶不計
+	if completeMinutes := int(r.MeasuredS / 60); completeMinutes > 0 {
+		if gaps, examples := run.detail.minuteGaps(run.clients, completeMinutes); gaps > 0 {
+			reasons = append(reasons, fmt.Sprintf("%d 個 (actor, 分鐘) 桶沒有任何真正 completed（共 %d actor × %d 分鐘），例如 %s", gaps, len(run.clients), completeMinutes, strings.Join(examples, "、")))
+		}
 	}
 	if r.Totals.Overweight > 0 {
 		reasons = append(reasons, fmt.Sprintf("超重拒絕 %d 次（msg 110／316），戰利品清理不足", r.Totals.Overweight))
@@ -1408,6 +1464,15 @@ func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons
 	default:
 		return "fail", false, reasons
 	}
+}
+
+func sortedNeutralKeys(m map[string]neutralCounts) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func sortedSLOKeys(m map[string]sloResult) []string {

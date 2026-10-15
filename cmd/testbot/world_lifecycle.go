@@ -24,6 +24,10 @@ const (
 // errOverweight：伺服器以 msg 110（攻擊）／316（施法）拒絕，角色超重。
 var errOverweight = errors.New("角色超重")
 
+// errNoAction：生命週期／補給分支占用了槽位但沒有送出任何封包（例如只記了資源事件）。
+// recordSlot 將其視為 idle，不得計入 attempted／completed。
+var errNoAction = errors.New("本槽未送出任何動作")
+
 // lifecycleStep 在每個槽位開頭執行；回傳 handled=true 表示本槽已被生命週期動作占用。
 // 順序：死亡 → C_RESTART；重生後血量 < 80% → 治癒術／藥水；仍在重生點 → 卷軸回 home；
 // 回家後依角色恢復（trade 朝向、move 步數重置）。
@@ -50,20 +54,23 @@ func (run *worldRun) lifecycleStep(ctx context.Context, c *worldClient, st *acto
 		if maxHP > 0 && hp*100/maxHP >= recoverHPPercent || st.recoverHeals >= recoverMaxHealsPerSlot*3 {
 			st.needsHealRecovery = false
 		} else {
-			op, err = run.recoverHP(ctx, c, st)
-			return op, true, err
+			op, acted, rerr := run.recoverHP(ctx, c, st)
+			if !acted && rerr == nil {
+				rerr = errNoAction
+			}
+			return op, true, rerr
 		}
 	}
 	if st.needsHomeRecovery && !st.homeFailed {
 		if c.actor.BookmarkHome == 0 || run.m.Items.TeleportScroll == 0 {
 			run.warnResource(c, &st.scrollWarned, "teleport", "沒有 home 書籤或傳送卷軸設定，死亡後無法回出生點")
 			st.homeFailed = true
-			return "teleport", true, nil
+			return "teleport", true, errNoAction
 		}
 		if c.countOf(run.m.Items.TeleportScroll) == 0 {
 			run.warnResource(c, &st.scrollWarned, "teleport", "傳送卷軸耗盡，死亡後無法回出生點")
 			st.homeFailed = true
-			return "teleport", true, nil
+			return "teleport", true, errNoAction
 		}
 		c.setOp("teleport")
 		started := time.Now()
@@ -101,25 +108,27 @@ func (run *worldRun) lifecycleStep(ctx context.Context, c *worldClient, st *acto
 }
 
 // recoverHP 在重生點補血：有 MP 先用治癒術（observer 多半不在視野，改用自身證據），否則喝藥水。
-func (run *worldRun) recoverHP(ctx context.Context, c *worldClient, st *actorState) (string, error) {
+// 回傳 acted=false 表示本次沒有送出任何補血封包（呼叫端記為 idle，不算 completed）。
+func (run *worldRun) recoverHP(ctx context.Context, c *worldClient, st *actorState) (op string, acted bool, lastErr error) {
 	obs := run.clients[c.actor.ObserverIndex]
 	pace := run.m.Pace
-	var lastErr error
+	op = "cast_heal"
 	for n := 0; n < recoverMaxHealsPerSlot; n++ {
 		hp, maxHP, mp, _ := c.vitals()
 		if maxHP > 0 && hp*100/maxHP >= recoverHPPercent {
 			st.needsHealRecovery = false
-			return "cast_heal", lastErr
+			return op, acted, lastErr
 		}
 		st.recoverHeals++
 		if run.m.Skills.Heal != 0 && mp >= 4 && time.Now().After(st.lowManaUntil) {
 			if !paced(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
-				return "cast_heal", lastErr
+				return op, acted, lastErr
 			}
 			c.setOp("cast_heal")
 			started := time.Now()
 			err := run.opCastHeal(c, obs, run.m.Skills.Heal)
 			c.setOp("idle")
+			acted = true
 			if errors.Is(err, errLowMana) {
 				run.markLowMana(c, st, "cast_heal", mp)
 				continue
@@ -128,34 +137,36 @@ func (run *worldRun) recoverHP(ctx context.Context, c *worldClient, st *actorSta
 			if err != nil {
 				lastErr = err
 				if errors.Is(err, errClientClosed) {
-					return "cast_heal", err
+					return op, acted, err
 				}
 			}
 			continue
 		}
+		op = "potion"
 		if c.countOf(run.m.Items.HealPotion) == 0 {
 			run.warnResource(c, &st.potionWarned, "potion", "治癒藥水耗盡，重生後無法補血")
 			st.needsHealRecovery = false
-			return "potion", lastErr
+			return op, acted, lastErr
 		}
 		if !paced(ctx, &st.lastPotion, time.Duration(pace.PotionIntervalMS)*time.Millisecond) {
-			return "potion", lastErr
+			return op, acted, lastErr
 		}
 		c.setOp("potion")
 		started := time.Now()
 		err := run.opPotion(c)
 		c.setOp("idle")
+		acted = true
 		run.finishOp(c, "potion", started, err)
 		if err == nil {
 			run.potions.Add(1)
 		} else {
 			lastErr = err
 			if errors.Is(err, errClientClosed) {
-				return "potion", err
+				return op, acted, err
 			}
 		}
 	}
-	return "cast_heal", lastErr
+	return op, acted, lastErr
 }
 
 // opChangeHeading 送 C_CHANGE_DIRECTION [C heading]；observer 收到 S_CHANGEHEADING [D id][C heading]。
@@ -200,20 +211,20 @@ func (run *worldRun) restockPotions(c *worldClient, st *actorState) (op string, 
 	if c.actor.ShopNpc < 0 || c.actor.ShopNpc >= len(run.m.Npcs) {
 		run.warnResource(c, &st.restockWarned, "restock", "藥水低於門檻但 manifest 未提供 shop_npc，無法補給")
 		st.restockFailed = true
-		return "restock", true, nil
+		return "restock", true, errNoAction
 	}
 	npc := run.m.Npcs[c.actor.ShopNpc]
 	if st.restock == nil {
 		id, rerr := run.resolveNpc(c, npc)
 		if rerr != nil {
 			run.warnResource(c, &st.restockWarned, "restock", "藥水低於門檻但補給商人不在視野: "+rerr.Error())
-			return "restock", true, nil // 下一槽再試（商人可能稍後進入視野）
+			return "restock", true, errNoAction // 下一槽再試（商人可能稍後進入視野）
 		}
 		st.restock = &shopState{npcObjID: id}
 	}
 	if c.weightPercent() >= weightCleanupPercent {
 		run.warnResource(c, &st.restockWarned, "restock", fmt.Sprintf("負重 %d%% 無法補給藥水", c.weightPercent()))
-		return "restock", true, nil
+		return "restock", true, errNoAction
 	}
 	need := int64(it.RestockTo) - c.countOf(it.HealPotion)
 	qty := int32(need)
@@ -227,7 +238,7 @@ func (run *worldRun) restockPotions(c *worldClient, st *actorState) (op string, 
 	if c.countOf(it.Gold) < price {
 		run.warnResource(c, &st.restockWarned, "restock", fmt.Sprintf("金幣 %d 不足補給 %d 瓶（需 %d）", c.countOf(it.Gold), qty, price))
 		st.restockFailed = true
-		return "restock", true, nil
+		return "restock", true, errNoAction
 	}
 	c.setOp("restock")
 	started := time.Now()
@@ -400,6 +411,31 @@ func (d *detailStats) recordSlot(c *worldClient, executed bool, err error, at ti
 		am.Attempted++
 		am.Failed++
 	}
+}
+
+// minuteGaps 回傳量測期每個完整 60 秒桶中沒有任何真正 completed 的 (actor, minute) 數量與前幾筆說明。
+// 漏掉的分鐘（沒有任何槽位）也算 0；最後未滿 60 秒的桶不納入。
+func (d *detailStats) minuteGaps(actors []*worldClient, completeMinutes int) (gaps int, examples []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, c := range actors {
+		a := d.actors[c.actor.Index]
+		for minute := 0; minute < completeMinutes; minute++ {
+			var completed int64
+			if a != nil {
+				if am := a.minutes[minute]; am != nil {
+					completed = am.Completed
+				}
+			}
+			if completed == 0 {
+				gaps++
+				if len(examples) < 5 {
+					examples = append(examples, fmt.Sprintf("%s 第 %d 分鐘", c.label, minute))
+				}
+			}
+		}
+	}
+	return gaps, examples
 }
 
 // completedOf 回傳 actor 在量測期的真實成功次數（供每人活躍判定）。
