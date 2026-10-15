@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/l1jgo/server/internal/data"
+	"github.com/l1jgo/server/internal/world"
 )
 
 func TestWorldManifestRealMaps(t *testing.T) {
@@ -189,6 +190,7 @@ func TestWorldFixturePostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	weights := make([]int32, 100)
 	for objectRows.Next() {
 		var actor int
 		var obj worldObjectHolding
@@ -196,6 +198,7 @@ func TestWorldFixturePostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		info := catalog.items.Get(obj.ItemID)
+		weights[actor] += world.StackWeight(info.Weight, int32(obj.Count))
 		obj.Name, obj.Gfx, obj.Desc, obj.Bless = info.Name, uint16(info.InvGfx), uint16(info.ItemDescID), 1
 		obj.Candidates = catalog.candidates(obj)
 		obj.Ambiguous = len(obj.Candidates) > 1
@@ -205,6 +208,13 @@ func TestWorldFixturePostgres(t *testing.T) {
 	if err = objectRows.Err(); err != nil {
 		t.Fatal(err)
 	}
+	for actor, weight := range weights {
+		// Verify the actual seeded catalog weights, not a separately invented inventory.
+		if weight*100 >= world.MaxWeight(8, 16)*45 {
+			t.Fatalf("actor %d starts above cleanup threshold: weight %d", actor, weight)
+		}
+	}
+	t.Logf("initial inventory display weight=%d, base capacity=%d", weights[0], world.MaxWeight(8, 16))
 	report, err := json.Marshal(map[string]any{"scenario": "world", "clients": 100, "holdings": holdings, "asset_checks": []map[string]any{{"name": "fixture-baseline", "ok": true}}})
 	if err != nil {
 		t.Fatal(err)

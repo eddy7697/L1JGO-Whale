@@ -248,9 +248,9 @@ func makeWorldManifest(o options) (fixtureManifest, []data.SpawnEntry, error) {
 	// cohort active through a two-hour run without changing server item rules.
 	f.Items["shop_buy_qty"] = 2
 	f.Items["teleport_scroll"], f.Items["teleport_every"] = 40100, 400
-	mob := npcs.Get(45009)
+	mob := npcs.Get(45156)
 	if mob == nil {
-		return f, nil, fmt.Errorf("missing mob45009")
+		return f, nil, fmt.Errorf("missing mob45156")
 	}
 	f.Mobs = []map[string]any{{"npc_id": mob.NpcID, "gfx_id": mob.GfxID, "name_id": mob.NameID, "respawn_s": 5}}
 	var spawns []data.SpawnEntry
@@ -298,7 +298,7 @@ func makeWorldManifest(o options) (fixtureManifest, []data.SpawnEntry, error) {
 			}
 			f.Actors = append(f.Actors, a)
 			if a.Role == "pve" {
-				spawns = append(spawns, data.SpawnEntry{ID: 1000000 + int32(len(spawns)), Source: "mob", NpcID: mob.NpcID, MapID: p.MapID, X: p.X + int32(k), Y: p.Y + 1, Count: 2, Heading: 0, RespawnDelay: 5, MinRespawnDelay: 5, MaxRespawnDelay: 5, RespawnScreen: true, MovementDist: 3, Spread: "point"})
+				spawns = append(spawns, data.SpawnEntry{ID: 1000000 + int32(len(spawns)), Source: "mob", NpcID: mob.NpcID, MapID: p.MapID, X: p.X + int32(k), Y: p.Y + 1, Count: 3, Heading: 0, RespawnDelay: 5, MinRespawnDelay: 5, MaxRespawnDelay: 5, RespawnScreen: true, MovementDist: 3, Spread: "point"})
 			}
 		}
 	}
@@ -562,7 +562,7 @@ func writeWorldTopology(o options, f fixtureManifest, spawns []data.SpawnEntry) 
 	for _, s := range spawns {
 		added += s.Count
 	}
-	raw, err := json.MarshalIndent(map[string]any{"layout": o.worldLayout, "clients": o.clients, "inventory_slots": o.slots, "added_npc_instances": added, "original_world_preserved": true, "placement_excludes_original_hostile_spawn_envelopes": true, "nearby_players_chebyshev_20": summary, "character": map[string]any{"class": "wizard", "level": 50, "str": 8, "dex": 7, "con": 16, "wis": 18, "cha": 8, "int": 18, "hp": 500, "mp": 500, "gm": false}, "limitations": []string{"PvE uses original orc45009 templates; this does not represent every boss or large spell interaction.", "Hotspot covers a 40x40 area; edge actors see fewer neighbors than central actors.", "One machine hosts server, PostgreSQL container and bots; network delay is excluded."}}, "", "  ")
+	raw, err := json.MarshalIndent(map[string]any{"layout": o.worldLayout, "clients": o.clients, "inventory_slots": o.slots, "added_npc_instances": added, "original_world_preserved": true, "placement_excludes_original_hostile_spawn_envelopes": true, "nearby_players_chebyshev_20": summary, "character": map[string]any{"class": "wizard", "level": 50, "str": 8, "dex": 7, "con": 16, "wis": 18, "cha": 8, "int": 18, "hp": 500, "mp": 500, "gm": false}, "limitations": []string{"PvE uses original level15 lizardman45156 (HP160), three per actor; this does not represent every boss or large spell interaction.", "Hotspot covers a 40x40 area; edge actors see fewer neighbors than central actors.", "One machine hosts server, PostgreSQL container and bots; network delay is excluded."}}, "", "  ")
 	if err != nil {
 		return err
 	}
