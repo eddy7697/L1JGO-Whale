@@ -41,6 +41,12 @@ func TestWorldManifestRealMaps(t *testing.T) {
 					if a.Observer < 0 || a.Observer >= n || f.Actors[a.Observer].MapID != a.MapID {
 						t.Fatal("invalid observer")
 					}
+					if a.BookmarkHome != 2 || a.BookmarkOut != 1 {
+						t.Fatalf("actor%d missing recovery bookmarks", a.Index)
+					}
+					if a.Role == "trade" && a.Heading != 2+4*(a.Index%2) {
+						t.Fatalf("trade actor%d is not facing partner", a.Index)
+					}
 					roles[a.Role]++
 					maps[a.MapID] = true
 					if a.Hotspot {

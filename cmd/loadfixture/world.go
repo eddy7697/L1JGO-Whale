@@ -260,9 +260,12 @@ func makeWorldManifest(o options) (fixtureManifest, []data.SpawnEntry, error) {
 			i := pair*2 + k
 			pos := fixturePoint{p.MapID, p.X + int32(k), p.Y}
 			partner := i ^ 1
-			a := fixtureActor{fixturePoint: pos, Index: i, Role: fixtureRole(i), Heading: 4, Hotspot: hot[pair], Observer: partner, Shop: shop, Sell: -1, Warehouse: wh, Teleport: pos}
+			a := fixtureActor{fixturePoint: pos, Index: i, Role: fixtureRole(i), Heading: 4, Hotspot: hot[pair], Observer: partner, Shop: shop, Sell: -1, Warehouse: wh, Teleport: pos, BookmarkOut: 1, BookmarkHome: 2}
 			if a.Role == "npc" {
 				a.Sell = shop
+			}
+			if a.Role == "trade" {
+				a.Heading = 2 + 4*k // Trade finds the adjacent character in the facing direction.
 			}
 			if a.Role == "trade" || a.Role == "social" {
 				a.Partner = &partner
@@ -447,7 +450,7 @@ func runWorldFixture(ctx context.Context, pool *pgxpool.Pool, o options) error {
 		batch.Queue(`INSERT INTO accounts(name,password_hash) VALUES($1,$2)`, account, string(hash))
 		// Ordinary level50 wizard: normal regeneration/cooldowns, no GM access.
 		batch.Queue(`INSERT INTO characters(id,account_name,name,class_type,sex,class_id,str,dex,con,wis,cha,intel,original_str,original_con,level,hp,mp,max_hp,max_mp,x,y,map_id,heading,food,known_spells) VALUES($1,$2,$3,3,0,734,8,7,16,18,8,18,8,16,50,500,500,500,500,$4,$5,$6,$7,225,'[1,10]')`, 10000+a.Index, account, name, a.X, a.Y, a.MapID, a.Heading)
-		if a.Role == "move" {
+		if a.BookmarkHome != 0 {
 			marks, e := json.Marshal([]persist.BookmarkRow{{ID: a.BookmarkOut, Name: "load-out", X: a.Teleport.X, Y: a.Teleport.Y, MapID: a.Teleport.MapID}, {ID: a.BookmarkHome, Name: "load-home", X: a.X, Y: a.Y, MapID: a.MapID}})
 			if e != nil {
 				return e
