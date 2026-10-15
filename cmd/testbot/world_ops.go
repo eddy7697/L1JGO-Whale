@@ -382,6 +382,8 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 	if mpBefore <= 0 {
 		return errLowMana
 	}
+	// 攻擊技能同樣會對旁觀者廣播同 caster 的施法 S_ACTION：送出前終止上一次尚未完成的治療旁觀者觀察
+	run.supersedeHealTrack(c)
 	mana := c.expect(predManaBelow(mpBefore))
 	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
 	action := c.expect(predAny(predAttackBy(c.charID, targetID, 18), predEffectOn(targetID)))
@@ -464,15 +466,15 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 		return errLowMana
 	}
 	hpSeqBefore := c.hpIncreases()
+	// 同一 actor 只允許一個在途的旁觀者觀察：任何新施法（不論 observer 是否在 15 格內，廣播範圍是 20 格）
+	// 送出前都先終止上一次尚未完成者（記 superseded），避免舊 waiter 被這次的 S_ACTION 命中而假 confirmed。
+	run.supersedeHealTrack(c)
 	observerNear := run.observerInRange(c, obs)
 	mana := c.expect(predManaBelow(mpBefore))
 	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
 	self := c.expect(predEffectOn(c.charID))
 	var seen *pktWaiter
 	if observerNear {
-		// 同一 actor 只允許一個在途的旁觀者觀察：先終止上一次尚未完成者（記 superseded），
-		// 再註冊新的等待，避免上一筆漏廣播被下一筆施法的 S_ACTION 命中而假 confirmed。
-		run.supersedeHealTrack(c)
 		seen = obs.expect(predActionOf(c.charID))
 	}
 	cancelAll := func() {

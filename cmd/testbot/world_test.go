@@ -1888,3 +1888,75 @@ func TestWorldHealBroadcastMissingEventUsesSentTimePhase(t *testing.T) {
 		t.Fatalf("missing 事件應依原送出時間分到暖機: %+v", evs)
 	}
 }
+
+func TestWorldHealTrackSupersededByAttackCastOrFarObserver(t *testing.T) {
+	// 情境一：第一次治療 observer 在 15 格內但沒廣播；第二次是攻擊施法，旁觀者這時才收到同 caster 的 S_ACTION
+	run, c, obs := healTestRun(t)
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.measure = time.Now().Add(-time.Minute)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(96); w.WriteD(500) })
+		c.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(744) })
+		c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(306); w.WriteD(800) })
+	}()
+	if err := run.opCastHeal(c, obs, 1); err != nil {
+		t.Fatalf("第一次治療應成功: %v", err)
+	}
+	// 攻擊施法：MP 扣除 ＋ 對目標的 S_ATTACK(18)；同時旁觀者收到 caster 的施法動作
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(88); w.WriteD(500) })
+		c.packets <- buildRaw(opWorldAttack, func(w *packet.Writer) {
+			w.WriteC(18)
+			w.WriteD(1001)
+			w.WriteD(555)
+			w.WriteH(20)
+			w.WriteC(0)
+			w.WriteD(1)
+			w.WriteH(0)
+			w.WriteC(6)
+		})
+		obs.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(19) })
+	}()
+	if err := run.opCastAttack(c, 10, 555, 101, 100); err != nil {
+		t.Fatalf("攻擊施法應成功: %v", err)
+	}
+	run.diagWG.Wait()
+	if run.healObserverConfirmed.Load() != 0 || run.healBroadcastSuperseded.Load() != 1 {
+		t.Fatalf("攻擊施法前應先終止舊治療觀察，不得假 confirmed：confirmed=%d superseded=%d",
+			run.healObserverConfirmed.Load(), run.healBroadcastSuperseded.Load())
+	}
+
+	// 情境二：第二次治療時 observer 已在 15 格門檻外（仍在 20 格廣播內），不註冊新 waiter，但舊觀察仍須被終止
+	run2, c2, obs2 := healTestRun(t)
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c2.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(96); w.WriteD(500) })
+		c2.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(744) })
+		c2.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(306); w.WriteD(800) })
+	}()
+	if err := run2.opCastHeal(c2, obs2, 1); err != nil {
+		t.Fatalf("第一次治療應成功: %v", err)
+	}
+	ox, oy, _ := obs2.position()
+	obs2.setPosition(ox+18, oy, 0) // 15 格外、20 格內
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c2.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(92); w.WriteD(500) })
+		c2.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(744) })
+		c2.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(312); w.WriteD(800) })
+		obs2.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(19) }) // 20 格內仍會收到廣播
+	}()
+	if err := run2.opCastHeal(c2, obs2, 1); err != nil {
+		t.Fatalf("第二次治療（無 near observer）應以自身證據成功: %v", err)
+	}
+	run2.diagWG.Wait()
+	if run2.healObserverConfirmed.Load() != 0 || run2.healBroadcastSuperseded.Load() != 1 || run2.selfConfirmedHeals.Load() != 1 {
+		t.Fatalf("舊觀察應被終止而非被第二次廣播假 confirmed：confirmed=%d superseded=%d self=%d",
+			run2.healObserverConfirmed.Load(), run2.healBroadcastSuperseded.Load(), run2.selfConfirmedHeals.Load())
+	}
+}
