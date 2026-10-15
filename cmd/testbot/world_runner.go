@@ -49,6 +49,7 @@ type worldRun struct {
 	interrupted               atomic.Int64 // 操作期間死亡被忽略的請求
 	overweight                atomic.Int64 // 超重被 msg 110／316 拒絕
 	rejected                  atomic.Int64 // 受理後被系統訊息明確拒絕（msg 280 LOS 等）
+	unmatchedLootMessages     int64        // 有掉落訊息但無對應背包變動（資訊，不影響判定）
 	recentMu                  sync.Mutex
 	recentTimeoutRing         []string // 最近 3 筆逾時（進度列用）
 	neutralMu                 sync.Mutex
@@ -183,6 +184,20 @@ func (run *worldRun) neutralSnapshot() map[string]neutralCounts {
 		out[op] = *n
 	}
 	return out
+}
+
+// acquisitionSet 列出不需掉落證據的正向變動：購買／補給得商品、撿回藥水、倉庫領出、賣出得金幣、交易（對稱）。
+// 其餘任何正向變動都必須對應 msg 143／813 的掉落證據，否則列為 unexplained。
+func (run *worldRun) acquisitionSet() map[acqKey]bool {
+	it := run.m.Items
+	set := map[acqKey]bool{
+		{"shop_buy", it.ShopBuy}: true, {"restock", it.ShopBuy}: true, {"restock", it.HealPotion}: true,
+		{"pickup", it.HealPotion}: true, {"drop", it.HealPotion}: true,
+		{"warehouse_withdraw", it.WhItem}: true, {"warehouse_cycle", it.WhItem}: true,
+		{"shop_sell", it.Gold}: true,
+		{"trade", it.Gold}:     true, {"trade", it.TradeItem}: true, {"trade_confirm", it.Gold}: true, {"trade_confirm", it.TradeItem}: true,
+	}
+	return set
 }
 
 // startProgress 每 period 在 stdout 印一行簡短進度（只讀計數，不序列化報告），供長測監看。
@@ -497,6 +512,7 @@ func (run *worldRun) loginAll() error {
 			}
 			run.loginMetrics.record(outcomeSuccess, time.Since(started), true, started)
 			c := newWorldClient(b, actor, m.Pace.MaxPacketsPerSec, run.ledger)
+			c.acquisitions = run.acquisitionSet()
 			c.startDispatcher()
 			run.clients[i] = c
 		}(i)
@@ -1644,6 +1660,8 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 	r.AssetEventCount = run.ledger.eventCount()
 	r.Holdings = run.holdings()
 	r.AssetChecks = run.assetChecks()
+	_, r.UnexplainedGains = run.ledger.unexplainedGains()
+	r.Totals.UnmatchedLootMessages = run.unmatchedLootMessages
 	r.Events, r.EventsDropped = run.events.snapshot()
 	r.Disconnects = run.disconnects.Load()
 	r.OK, r.Failure = run.judge(r, holdingsErr, ledgerErr)
@@ -1872,7 +1890,8 @@ func (run *worldRun) assetChecks() []assetCheck {
 	whGold := run.ledger.netFor("warehouse_deposit", it.Gold) + run.ledger.netFor("warehouse_withdraw", it.Gold) + run.ledger.netFor("warehouse_cycle", it.Gold)
 	add("warehouse_fee", it.Gold, -int64(it.WhFee)*run.withdrawals.Load(), whGold, "每次成功領出扣手續費")
 	// 3. 商店
-	add("shop_buy_gold", it.Gold, run.shopPaid.Load(), run.ledger.minusFor("shop_buy", it.Gold), "列表價＋戰爭稅 15%＋城堡稅；操作期間同時入帳的掉落另見 incidental")
+	add("shop_buy_gold", it.Gold, run.shopPaid.Load(), run.ledger.minusFor("shop_buy", it.Gold), "列表價＋戰爭稅 15%＋城堡稅")
+	add("shop_buy_gold_evidenced", it.Gold, run.ledger.lootFor("shop_buy", it.Gold), run.ledger.plusFor("shop_buy", it.Gold), "購買期間的金幣增加須全部有掉落訊息證據")
 	add("shop_buy_item", it.ShopBuy, int64(it.ShopBuyQty)*run.buys.Load(), run.ledger.plusFor("shop_buy", it.ShopBuy), "")
 	if it.ShopSell != 0 {
 		add("shop_sell_gold", it.Gold, run.shopEarned.Load(), run.ledger.netFor("shop_sell", it.Gold), "收購價無稅")
@@ -1880,16 +1899,26 @@ func (run *worldRun) assetChecks() []assetCheck {
 	}
 	// 3b. 補給購買（PvE 長測）：列表價＋稅，數量入帳
 	if it.RestockBelow > 0 {
-		add("restock_gold", it.Gold, run.restockPaid.Load(), run.ledger.minusFor("restock", it.Gold), "補給購買扣款（含稅）；與補給並行入帳的擊殺金幣記在 incidental_restock_gold")
+		add("restock_gold", it.Gold, run.restockPaid.Load(), run.ledger.minusFor("restock", it.Gold), "補給購買扣款（含稅）")
 		add("restock_item", it.HealPotion, run.restockQty.Load(), run.ledger.plusFor("restock", it.HealPotion), "")
-		// 並行入帳的掉落（例如 msg 143 擊殺金幣）如實列出，不調帳：預期即實際，只供 DB 核對對照
-		incidental := run.ledger.plusFor("restock", it.Gold)
-		add("incidental_restock_gold", it.Gold, incidental, incidental, "補給操作期間同時到達的擊殺金幣（非購買）")
+		// 補給期間的金幣增加只能來自已由 msg 143／813 證實的掉落：預期＝已配對證據總和，實際＝plus；無證據即不符
+		add("restock_gold_evidenced", it.Gold, run.ledger.lootFor("restock", it.Gold), run.ledger.plusFor("restock", it.Gold), "補給期間的金幣增加須全部有掉落訊息證據")
 	}
 	// 4. 藥水消耗
 	add("potion_consumed", it.HealPotion, run.potions.Load(), run.ledger.minusFor("potion", it.HealPotion), "每次成功喝水 -1；喝水期間同時入包的掉落藥水不計入消耗")
 	// 5. 自丟自撿淨 0
 	add("drop_pickup_roundtrip", it.HealPotion, 0, run.ledger.netFor("drop", it.HealPotion)+run.ledger.netFor("pickup", it.HealPotion), "")
+	// 5b. 任何無掉落證據的正向變動都是失敗：預期 0
+	var unmatchedGains, unmatchedLoot int64
+	for _, c := range run.clients {
+		g, l := c.flushLootMatching()
+		unmatchedGains += g
+		unmatchedLoot += l
+	}
+	count, _ := run.ledger.unexplainedGains()
+	add("unexplained_asset_gains", 0, 0, count, "正向變動必須對應已解析的 msg 143／813（同 actor、同物品、同數量、3 秒內）")
+	run.unmatchedLootMessages = unmatchedLoot
+	_ = unmatchedGains
 	// 6. 每位 actor：結束背包 − 起始背包 = 事件淨額（追蹤一致性）
 	mismatch := 0
 	for _, c := range run.clients {

@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1043,5 +1045,327 @@ func TestWorldProgressLineListsTimeoutsPerOpAndRecent(t *testing.T) {
 	}
 	if !strings.Contains(line, "last_timeouts[") || !strings.Contains(line, "#3") || strings.Contains(line, "#0") {
 		t.Fatalf("最近逾時應只保留 3 筆: %s", line)
+	}
+}
+
+func lootMsg(itemView string) *ReceivedPacket {
+	return buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(143); w.WriteC(2); w.WriteS("奇岩 蜥蜴人"); w.WriteS(itemView) })
+}
+
+func goldCount(objID int32, count int32) *ReceivedPacket {
+	return buildRaw(opItemCount, func(w *packet.Writer) { w.WriteD(objID); w.WriteS(fmt.Sprintf("金幣 (%d)", count)); w.WriteD(count) })
+}
+
+func newLootTestClient(t *testing.T) (*worldClient, *assetLedgerWorld) {
+	ledger, _ := newAssetLedgerWorld("", func(time.Time) bool { return true })
+	c := newTestWorldClient(t, ledger)
+	c.acquisitions = map[acqKey]bool{}
+	c.charName = "t"
+	// 起始金幣 1000（objID 90）
+	c.packets <- buildRaw(opAddItem, func(w *packet.Writer) {
+		w.WriteD(90)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteH(1)
+		w.WriteC(1)
+		w.WriteD(1000)
+		w.WriteC(0)
+		w.WriteS("金幣 (1000)")
+	})
+	time.Sleep(20 * time.Millisecond)
+	c.stateMu.Lock()
+	c.pendingGains, c.lootCredits, c.unmatchedGains = nil, nil, 0
+	c.stateMu.Unlock()
+	return c, ledger
+}
+
+func TestWorldLootEvidenceMatchesRestockGain(t *testing.T) {
+	c, ledger := newLootTestClient(t)
+	defer close(c.packets)
+	c.setOp("restock")
+	c.packets <- goldCount(90, 150) // 扣款 -850
+	c.packets <- goldCount(90, 195) // 掉落 +45 先到
+	c.packets <- lootMsg("金幣 (45)") // msg 143 後到
+	time.Sleep(30 * time.Millisecond)
+	gains, loot := c.flushLootMatching()
+	if gains != 0 || loot != 0 {
+		t.Fatalf("有證據的 +45 應配對成功: unmatchedGains=%d unmatchedLoot=%d", gains, loot)
+	}
+	if ledger.minusFor("restock", 40308) != 850 || ledger.plusFor("restock", 40308) != 45 || ledger.lootFor("restock", 40308) != 45 {
+		t.Fatalf("帳本 minus/plus/loot 錯誤: %d %d %d", ledger.minusFor("restock", 40308), ledger.plusFor("restock", 40308), ledger.lootFor("restock", 40308))
+	}
+	if c.explainedGainsSince(40308, time.Now().Add(-time.Minute)) != 45 {
+		t.Fatal("已證實增額應為 45")
+	}
+}
+
+func TestWorldLootEvidenceRejectsUnexplainedOrMismatchedGains(t *testing.T) {
+	cases := []struct {
+		name string
+		feed func(c *worldClient)
+	}{
+		{"沒有掉落訊息", func(c *worldClient) { c.packets <- goldCount(90, 1045) }},
+		{"數量不符 46", func(c *worldClient) { c.packets <- goldCount(90, 1045); c.packets <- lootMsg("金幣 (46)") }},
+		{"分配給別人", func(c *worldClient) {
+			c.packets <- goldCount(90, 1045)
+			c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) {
+				w.WriteH(813)
+				w.WriteC(3)
+				w.WriteS("npc")
+				w.WriteS("金幣 (45)")
+				w.WriteS("someone-else")
+			})
+		}},
+	}
+	for _, tc := range cases {
+		c, ledger := newLootTestClient(t)
+		c.setOp("restock")
+		tc.feed(c)
+		time.Sleep(30 * time.Millisecond)
+		gains, _ := c.flushLootMatching()
+		count, list := ledger.unexplainedGains()
+		if gains != 1 || count != 1 || len(list) != 1 || list[0].Delta != 45 {
+			t.Fatalf("%s: 應記為 1 筆無證據增額，得 gains=%d count=%d list=%+v", tc.name, gains, count, list)
+		}
+		if ledger.lootFor("restock", 40308) != 0 {
+			t.Fatalf("%s: 不得有已證實掉落", tc.name)
+		}
+		close(c.packets)
+	}
+	// 隊伍分配給自己：通過
+	c, _ := newLootTestClient(t)
+	defer close(c.packets)
+	c.packets <- goldCount(90, 1045)
+	c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) {
+		w.WriteH(813)
+		w.WriteC(3)
+		w.WriteS("npc")
+		w.WriteS("金幣 (45)")
+		w.WriteS("t")
+	})
+	time.Sleep(30 * time.Millisecond)
+	if gains, _ := c.flushLootMatching(); gains != 0 {
+		t.Fatalf("分配給自己的 813 應通過，得 unmatched=%d", gains)
+	}
+}
+
+func TestWorldAcquisitionOpsNeedNoLootEvidence(t *testing.T) {
+	c, _ := newLootTestClient(t)
+	defer close(c.packets)
+	c.acquisitions = map[acqKey]bool{{"shop_sell", 40308}: true}
+	c.setOp("shop_sell")
+	c.packets <- goldCount(90, 1018) // 賣出得金幣，不需掉落訊息
+	time.Sleep(30 * time.Millisecond)
+	if gains, _ := c.flushLootMatching(); gains != 0 {
+		t.Fatalf("已知取得操作不需證據，得 unmatched=%d", gains)
+	}
+}
+
+func TestWorldMapChangeClearsStaleObjects(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	pack := func(id int32, gfx uint16) *ReceivedPacket {
+		return buildRaw(opPutObject, func(w *packet.Writer) {
+			w.WriteH(100)
+			w.WriteH(100)
+			w.WriteD(id)
+			w.WriteH(gfx)
+			w.WriteC(0)
+			w.WriteC(0)
+			w.WriteC(0)
+			w.WriteC(0)
+			w.WriteD(5)
+			w.WriteH(0)
+			w.WriteS("x")
+		})
+	}
+	c.packets <- pack(555, 1173) // 怪
+	c.packets <- pack(777, 1513) // 商人
+	c.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(556); w.WriteC(actionCodeDie) })
+	time.Sleep(20 * time.Millisecond)
+	c.setPosition(100, 100, 0)
+	if _, _, _, ok := c.nearestMob(map[uint16]bool{1173: true}, nil); !ok || c.nearestNpcByGfx(1513) != 777 {
+		t.Fatal("傳送前應能看到怪與商人")
+	}
+	// 同圖 S_WORLD（重生／傳送）：舊影像全部作廢，等新 PutObject 重建
+	c.packets <- buildRaw(opWorldMapID, func(w *packet.Writer) { w.WriteH(4); w.WriteC(0); w.WriteD(0); w.WriteD(0); w.WriteD(0) })
+	time.Sleep(20 * time.Millisecond)
+	if _, _, _, ok := c.nearestMob(map[uint16]bool{1173: true}, nil); ok {
+		t.Fatal("同圖傳送後不得選到舊怪")
+	}
+	if c.nearestNpcByGfx(1513) != 0 {
+		t.Fatal("同圖傳送後不得沿用舊商人 objectID")
+	}
+	if _, _, ok := c.objectPos(555); ok {
+		t.Fatal("舊目標座標不得視為有效")
+	}
+	if c.npcDead(556) {
+		t.Fatal("死亡表應隨地圖重設清空")
+	}
+	c.packets <- pack(555, 1173)
+	time.Sleep(20 * time.Millisecond)
+	if _, _, _, ok := c.nearestMob(map[uint16]bool{1173: true}, nil); !ok {
+		t.Fatal("重建後應可選到新影像")
+	}
+}
+
+// newPipedWorldRun 建立以 net.Pipe 連線的 worldClient（送出不會失敗，內容由測試端讀掉），供需要真的送封包的流程測試。
+func newPipedWorldClient(t *testing.T, run *worldRun, actor *worldActor) *worldClient {
+	t.Helper()
+	c := newTestWorldClient(t, nil)
+	c.actor = actor
+	c.charName = "t"
+	server, client := net.Pipe()
+	c.conn = client
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, err := server.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { server.Close(); client.Close() })
+	c.stateMu.Lock()
+	c.mapID = actor.MapID
+	c.stateMu.Unlock()
+	c.setPosition(actor.X, actor.Y, actor.Heading)
+	return c
+}
+
+func TestWorldDeathAttackersSnapshotBeforeRestart(t *testing.T) {
+	m := exampleWorldManifest()
+	run := &worldRun{cfg: &loadConfig{OpTimeout: time.Second}, m: m, events: newEventLog(20), sched: map[string]*schedStats{}, actorAchieved: map[int]int64{},
+		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, detail: newDetailStats(), neutralByOp: map[string]*neutralCounts{}}
+	c := newPipedWorldClient(t, run, &m.Actors[0])
+	defer close(c.packets)
+	run.clients = []*worldClient{c, c}
+	// 兩隻怪攻擊自己後死亡
+	for _, id := range []int32{555, 556} {
+		c.packets <- buildRaw(opWorldAttack, func(w *packet.Writer) {
+			w.WriteC(1)
+			w.WriteD(id)
+			w.WriteD(1001)
+			w.WriteH(3)
+			w.WriteC(0)
+			w.WriteD(0)
+			w.WriteC(0)
+		})
+	}
+	c.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(actionCodeDie) })
+	time.Sleep(20 * time.Millisecond)
+	// 伺服器重生順序：S_WORLD（清空攻擊者）→ 自身 PutObject（重生點 ≠ 出生點）
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMapID, func(w *packet.Writer) { w.WriteH(4); w.WriteC(0); w.WriteD(0); w.WriteD(0); w.WriteD(0) })
+		c.packets <- buildRaw(opPutObject, func(w *packet.Writer) {
+			w.WriteH(33084)
+			w.WriteH(33391)
+			w.WriteD(1001)
+			w.WriteH(734)
+			w.WriteC(0)
+			w.WriteC(2)
+			w.WriteC(0)
+			w.WriteC(0)
+			w.WriteD(1)
+			w.WriteH(0)
+			w.WriteS("t")
+		})
+	}()
+	st := run.newActorState(c)
+	op, handled, err := run.lifecycleStep(context.Background(), c, st)
+	if op != "death_restart" || !handled || err != nil {
+		t.Fatalf("應完成重生: op=%s handled=%v err=%v", op, handled, err)
+	}
+	if run.deathAttackers[2] != 1 {
+		t.Fatalf("死亡攻擊者數應在 Restart 前快照為 2，得 %v", run.deathAttackers)
+	}
+	if c.attackerCount(time.Minute) != 0 {
+		t.Fatal("S_WORLD 後攻擊者表應已清空")
+	}
+	if !st.needsHomeRecovery || !st.needsHealRecovery {
+		t.Fatal("重生點不是出生點時應排程補血與回家")
+	}
+}
+
+func TestWorldRestockRequiresNpcRangeAndReturnsHome(t *testing.T) {
+	m := exampleWorldManifest()
+	m.Items.TeleportScroll = 40100
+	m.Items.RestockBelow, m.Items.RestockTo, m.Items.RestockBatch = 20, 60, 20
+	a := &m.Actors[0]
+	a.ShopNpc = 0 // npcs[0] merchant 70008 at (32030,32040)
+	a.BookmarkOut, a.BookmarkHome = 1, 2
+	run := &worldRun{cfg: &loadConfig{OpTimeout: time.Second}, m: m, events: newEventLog(20), sched: map[string]*schedStats{}, actorAchieved: map[int]int64{},
+		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, detail: newDetailStats(), neutralByOp: map[string]*neutralCounts{}}
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	c.actor = a
+	c.names.add(40100, "傳送卷軸")
+	// 藥水 5 瓶（低於 20）、卷軸 10 張
+	c.packets <- buildRaw(opAddItem, func(w *packet.Writer) {
+		w.WriteD(70)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteH(1)
+		w.WriteC(1)
+		w.WriteD(5)
+		w.WriteC(0)
+		w.WriteS("治癒藥水 (5)")
+	})
+	c.packets <- buildRaw(opAddItem, func(w *packet.Writer) {
+		w.WriteD(71)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteH(1)
+		w.WriteC(1)
+		w.WriteD(10)
+		w.WriteC(0)
+		w.WriteS("傳送卷軸 (10)")
+	})
+	time.Sleep(20 * time.Millisecond)
+	c.stateMu.Lock()
+	c.mapID = 4
+	c.stateMu.Unlock()
+	st := run.newActorState(c)
+	st.restock = &shopState{npcObjID: 999, opened: true} // 過期的對話狀態
+	// 離商人 (32030,32040) 超過 5 格：不得送 buy，改排程回家並作廢對話狀態
+	c.setPosition(32040, 32040, 0)
+	op, done, err := run.restockPotions(c, st)
+	if op != "restock" || !done || !errors.Is(err, errNoAction) {
+		t.Fatalf("超過 5 格應為無動作: op=%s done=%v err=%v", op, done, err)
+	}
+	if !st.needsHomeRecovery || st.restock != nil {
+		t.Fatalf("應排程回家且作廢 NPC 狀態: home=%v restock=%v", st.needsHomeRecovery, st.restock)
+	}
+	if run.lowResource.Load() != 0 {
+		t.Fatal("可回家時不應記為資源耗盡")
+	}
+	// 回家後（5 格內）但商人影像尚未重建：下一槽再試，不送 buy
+	st.needsHomeRecovery = false
+	c.setPosition(32030, 32038, 0)
+	op, done, err = run.restockPotions(c, st)
+	if !done || !errors.Is(err, errNoAction) || st.restock != nil {
+		t.Fatalf("商人未重建時應等待: done=%v err=%v restock=%v", done, err, st.restock)
+	}
+	// 商人 PutObject 重建後才解析新的 objectID（不沿用 999）
+	c.packets <- buildRaw(opPutObject, func(w *packet.Writer) {
+		w.WriteH(32030)
+		w.WriteH(32040)
+		w.WriteD(4242)
+		w.WriteH(118)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteD(0)
+		w.WriteH(0)
+		w.WriteS("$1732")
+	})
+	time.Sleep(20 * time.Millisecond)
+	if id := c.nearestNpcByGfx(118); id != 4242 {
+		t.Fatalf("重建後應解析到新 objectID 4242，得 %d", id)
 	}
 }

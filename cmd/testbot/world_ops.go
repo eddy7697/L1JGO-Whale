@@ -939,15 +939,19 @@ func (run *worldRun) opShopBuyQty(c *worldClient, st *shopState, castleTaxRate i
 	if row.Price != it.ShopBuyPrice {
 		return fmt.Errorf("商店列表價 %d 與 manifest shop_buy_price %d 不符", row.Price, it.ShopBuyPrice)
 	}
+	sentAt := time.Now()
 	if err := c.sendBuySell(st.npcObjID, 0, row.Index, qty); err != nil {
 		return err
 	}
+	// 精確差值：扣款 ＋ 僅限「已由 msg 143／813 證實」的並行掉落增額；無證據的增額不會讓條件成立，會逾時失敗。
 	err = run.waitUntil(run.cfg.OpTimeout, func() bool {
-		return c.committedCount(it.Gold) == goldBefore-price && c.committedCount(it.ShopBuy) == itemBefore+int64(qty)
+		loot := c.explainedGainsSince(it.Gold, sentAt)
+		lootItem := c.explainedGainsSince(it.ShopBuy, sentAt)
+		return c.committedCount(it.Gold) == goldBefore-price+loot && c.committedCount(it.ShopBuy) == itemBefore+int64(qty)+lootItem
 	})
 	if err != nil {
-		return fmt.Errorf("購買後資產不符: 金幣 %d→%d（預期 %d）物品 %d→%d（預期 %d）: %w%s",
-			goldBefore, c.countOf(it.Gold), goldBefore-price, itemBefore, c.countOf(it.ShopBuy), itemBefore+int64(qty), err, c.recentMessages())
+		return fmt.Errorf("購買後資產不符: 金幣 %d→%d（預期 %d＋已證實掉落 %d）物品 %d→%d（預期 %d）: %w%s",
+			goldBefore, c.countOf(it.Gold), goldBefore-price, c.explainedGainsSince(it.Gold, sentAt), itemBefore, c.countOf(it.ShopBuy), itemBefore+int64(qty), err, c.recentMessages())
 	}
 	return nil
 }

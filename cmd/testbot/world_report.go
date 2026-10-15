@@ -43,11 +43,13 @@ type worldReport struct {
 	Totals          worldTotals                    `json:"totals"`
 	Uncovered       []string                       `json:"uncovered"`
 
-	AssetEventsFile string          `json:"asset_events_file"`
-	AssetEventCount int64           `json:"asset_event_count"`
-	AssetAggregates []assetAgg      `json:"asset_aggregates"`
-	AssetChecks     []assetCheck    `json:"asset_checks"`
-	Holdings        []actorHoldings `json:"holdings"`
+	AssetEventsFile string       `json:"asset_events_file"`
+	AssetEventCount int64        `json:"asset_event_count"`
+	AssetAggregates []assetAgg   `json:"asset_aggregates"`
+	AssetChecks     []assetCheck `json:"asset_checks"`
+	// UnexplainedGains：沒有掉落訊息證據的正向背包變動（前 200 筆；任何一筆都使 unexplained_asset_gains 失敗）。
+	UnexplainedGains []unexplainedGain `json:"unexplained_gains"`
+	Holdings         []actorHoldings   `json:"holdings"`
 
 	// DeathAttackers：死亡時死前 15 秒內攻擊者數 → 次數（集火分析，key 為攻擊者數）。
 	DeathAttackers map[string]int64 `json:"death_attackers"`
@@ -102,14 +104,15 @@ type worldTotals struct {
 	// AlternateObservers：固定 observer 不可用，改由其他同圖視野內 bot 收到廣播確認的次數；證據等同固定 observer，不影響容量門檻。
 	AlternateObservers int64 `json:"alternate_observers"`
 	// SelfConfirmedHeals：無旁觀者時以 MP 扣除＋自身 S_EFFECT＋HP 上升／已滿 HP 三項權威證據確認的自我治療；不影響容量門檻。
-	SelfConfirmedHeals int64 `json:"self_confirmed_heals"`
-	HomeReturns        int64 `json:"home_returns"` // 死亡重生後以卷軸回出生點次數
-	TargetLost         int64 `json:"target_lost"`  // 受理後目標已被他人擊殺（不計成功／失敗）
-	Overweight         int64 `json:"overweight"`   // 超重被 msg 110／316 拒絕（不計成功／失敗，需清理）
-	Restocks           int64 `json:"restocks"`     // 補給購買次數
-	RestockQty         int64 `json:"restock_qty"`  // 補給瓶數
-	RestockPaid        int64 `json:"restock_paid_gold"`
-	Rejected           int64 `json:"rejected"` // 受理後被系統訊息明確拒絕（msg 280 LOS 等；不計成功／失敗，計入容量門檻）
+	SelfConfirmedHeals    int64 `json:"self_confirmed_heals"`
+	HomeReturns           int64 `json:"home_returns"`            // 死亡重生後以卷軸回出生點次數
+	TargetLost            int64 `json:"target_lost"`             // 受理後目標已被他人擊殺（不計成功／失敗）
+	UnmatchedLootMessages int64 `json:"unmatched_loot_messages"` // 有 msg 143／813 但無對應背包變動（資訊）
+	Overweight            int64 `json:"overweight"`              // 超重被 msg 110／316 拒絕（不計成功／失敗，需清理）
+	Restocks              int64 `json:"restocks"`                // 補給購買次數
+	RestockQty            int64 `json:"restock_qty"`             // 補給瓶數
+	RestockPaid           int64 `json:"restock_paid_gold"`
+	Rejected              int64 `json:"rejected"` // 受理後被系統訊息明確拒絕（msg 280 LOS 等；不計成功／失敗，計入容量門檻）
 }
 
 func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {

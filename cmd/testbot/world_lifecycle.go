@@ -33,6 +33,8 @@ var errNoAction = errors.New("本槽未送出任何動作")
 // 回家後依角色恢復（trade 朝向、move 步數重置）。
 func (run *worldRun) lifecycleStep(ctx context.Context, c *worldClient, st *actorState) (op string, handled bool, err error) {
 	if c.isDead() {
+		// 重生的 S_WORLD 會清空攻擊者表，必須在送出 Restart 前先快照
+		attackers := c.attackerCount(15 * time.Second)
 		c.setOp("death_restart")
 		started := time.Now()
 		err = run.opRestart(c)
@@ -41,7 +43,6 @@ func (run *worldRun) lifecycleStep(ctx context.Context, c *worldClient, st *acto
 		if err == nil {
 			run.restarts.Add(1)
 			rx, ry := mustPos(c)
-			attackers := c.attackerCount(15 * time.Second)
 			run.recordDeathAttackers(attackers)
 			run.note(c, "death_restart", "death", fmt.Sprintf("重生於 (%d,%d)；死前 15 秒內有 %d 隻怪攻擊", rx, ry, attackers))
 			st.targetID = 0

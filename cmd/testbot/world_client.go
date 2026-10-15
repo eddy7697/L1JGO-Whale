@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,14 +70,24 @@ type worldClient struct {
 	weight242            byte                // 伺服器負重條（0..242），來自 S_OwnCharStatus 與 S_PacketBox(10)
 	attackers            map[int32]time.Time // 最近攻擊自己的 NPC → 最後一次 S_ATTACK 時間
 	hpIncreaseSeq        int64               // S_HIT_POINT 數值高於前一值的次數
-	lastOverweightAt     time.Time           // 最近收到 msg 110／316／82（超重拒絕）的時間
-	recent               []*ReceivedPacket
+
+	// 掉落證據：正向背包變動若不是已知取得操作（購買／撿取／領出／交易／賣出），必須與
+	// msg 143（本人撿獲）或 msg 813（隊伍分配且 playerName 為自己）解析出的物品／數量配對。
+	pendingGains     []gainRecord // 尚未配對的正向變動
+	lootCredits      []lootRecord // 尚未配對的掉落訊息
+	lootMatched      []gainRecord // 已配對（含時間，供購買期間的 credit 判定）
+	unmatchedGains   int64        // 到期仍無證據的正向變動（最終核對必 fail）
+	unmatchedLoot    int64        // 無對應背包變動的掉落訊息
+	lastOverweightAt time.Time    // 最近收到 msg 110／316／82（超重拒絕）的時間
+	recent           []*ReceivedPacket
 	// objCount 以 objectID 追蹤背包數量，用於計算資產事件 delta。
 	objCount map[int32]invShadow
 
 	currentOp atomic.Value // string
 	ledger    *assetLedgerWorld
-	autoParty bool
+	// acquisitions：不需掉落證據的 (op, item) 正向變動（由 runner 依 manifest 設定）。
+	acquisitions map[acqKey]bool
+	autoParty    bool
 
 	dispatchDone chan struct{}
 	dispatched   atomic.Int64
@@ -241,8 +252,18 @@ func (c *worldClient) handle(rp *ReceivedPacket, recordAssets bool) {
 			c.weight242 = r.ReadC()
 		}
 	case opMessageCode:
-		if id, _ := parseMessageCode(rp); id == 110 || id == 316 || id == 82 {
+		id, args := parseMessageCode(rp)
+		switch {
+		case id == 110 || id == 316 || id == 82:
 			c.lastOverweightAt = time.Now()
+		case id == 143 && len(args) >= 2:
+			// 本人撿獲：[npcName][itemView]
+			item, qty := c.parseLootName(args[1])
+			c.addLootCredit(item, qty, time.Now())
+		case id == 813 && len(args) >= 3 && args[2] == c.charName:
+			// 隊伍分配：[npcName][itemView][playerName]，只有分給自己的才算
+			item, qty := c.parseLootName(args[1])
+			c.addLootCredit(item, qty, time.Now())
 		}
 	case opWorldAttack:
 		// 記錄正在攻擊自己的 NPC（S_ATTACK [C action][D attacker][D target]）
@@ -343,10 +364,14 @@ func (c *worldClient) emitAsset(itemID, objID int32, delta, count int64) {
 		// 非操作期間的變動（例如擊殺後下一 tick 才入包的掉落）：以角色標示，不混入操作淨額
 		op = "passive_" + c.actor.Role
 	}
+	now := time.Now()
 	c.ledger.record(assetEvent{
-		At: time.Now(), Actor: c.actor.Index, Role: c.actor.Role, Op: op,
+		At: now, Actor: c.actor.Index, Role: c.actor.Role, Op: op,
 		ItemID: itemID, ObjectID: objID, Delta: delta, Count: count,
 	})
+	if delta > 0 && c.needsLootEvidence(op, itemID) {
+		c.addPendingGain(gainRecord{ItemID: itemID, Delta: delta, At: now, Op: op})
+	}
 }
 
 // committedCount 回傳「已登記資產事件後」的背包數量（shadow）。
@@ -362,6 +387,140 @@ func (c *worldClient) committedCount(itemID int32) int64 {
 		}
 	}
 	return total
+}
+
+type gainRecord struct {
+	ItemID int32
+	Delta  int64
+	At     time.Time
+	Op     string
+}
+
+type lootRecord struct {
+	ItemID int32
+	Qty    int64
+	At     time.Time
+}
+
+// lootMatchWindow：掉落訊息與背包變動配對的時間容忍（同一 tick 送出，允許排隊延遲）。
+const lootMatchWindow = 3 * time.Second
+
+var lootQtyRe = regexp.MustCompile(` \((\d+)\)$`)
+
+// parseLootName 由 msg 143／813 的物品顯示名解析物品 ID 與數量（"金幣 (45)" → 40308, 45；"肉" → 40056, 1）。
+func (c *worldClient) parseLootName(view string) (itemID int32, qty int64) {
+	qty = 1
+	if m := lootQtyRe.FindStringSubmatch(view); m != nil {
+		fmt.Sscanf(m[1], "%d", &qty)
+	}
+	return c.names.lookup(baseItemName(view)), qty
+}
+
+// needsLootEvidence 回傳該 (op, item) 的正向變動是否必須有掉落訊息證據。
+// 已知取得操作：購買／補給取得商品、撿取藥水、倉庫領出、賣出得金幣、交易（對稱）。
+func (c *worldClient) needsLootEvidence(op string, itemID int32) bool {
+	if c.acquisitions == nil {
+		return true
+	}
+	return !c.acquisitions[acqKey{op, itemID}]
+}
+
+type acqKey struct {
+	Op     string
+	ItemID int32
+}
+
+// addLootCredit 記錄一筆掉落訊息並嘗試配對（呼叫端持有 stateMu）。
+func (c *worldClient) addLootCredit(itemID int32, qty int64, at time.Time) {
+	if itemID == 0 || qty <= 0 {
+		return
+	}
+	c.lootCredits = append(c.lootCredits, lootRecord{ItemID: itemID, Qty: qty, At: at})
+	c.matchLoot()
+}
+
+// addPendingGain 記錄需證據的正向變動並嘗試配對（呼叫端持有 stateMu）。
+func (c *worldClient) addPendingGain(g gainRecord) {
+	c.pendingGains = append(c.pendingGains, g)
+	c.matchLoot()
+}
+
+// matchLoot 以 (item, qty) 相等且時間差 <= lootMatchWindow 配對；過期者計入 unmatched。
+func (c *worldClient) matchLoot() {
+	now := time.Now()
+	for gi := 0; gi < len(c.pendingGains); {
+		g := c.pendingGains[gi]
+		matched := false
+		for li, l := range c.lootCredits {
+			if l.ItemID == g.ItemID && l.Qty == g.Delta && absDuration(l.At.Sub(g.At)) <= lootMatchWindow {
+				c.lootCredits = append(c.lootCredits[:li], c.lootCredits[li+1:]...)
+				c.lootMatched = append(c.lootMatched, g)
+				if c.ledger != nil {
+					c.ledger.recordLootMatch(g.Op, g.ItemID, g.Delta)
+				}
+				matched = true
+				break
+			}
+		}
+		if matched {
+			c.pendingGains = append(c.pendingGains[:gi], c.pendingGains[gi+1:]...)
+			continue
+		}
+		if now.Sub(g.At) > lootMatchWindow {
+			c.unmatchedGains++
+			c.pendingGains = append(c.pendingGains[:gi], c.pendingGains[gi+1:]...)
+			if c.ledger != nil {
+				c.ledger.recordUnexplainedGain(c.actor.Index, g)
+			}
+			continue
+		}
+		gi++
+	}
+	for li := 0; li < len(c.lootCredits); {
+		if now.Sub(c.lootCredits[li].At) > lootMatchWindow {
+			c.unmatchedLoot++
+			c.lootCredits = append(c.lootCredits[:li], c.lootCredits[li+1:]...)
+			continue
+		}
+		li++
+	}
+}
+
+// flushLootMatching 結束時把仍未配對的正向變動結算為 unmatched（不再等待）。
+func (c *worldClient) flushLootMatching() (unmatchedGains, unmatchedLoot int64) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	c.matchLoot()
+	for _, g := range c.pendingGains {
+		c.unmatchedGains++
+		if c.ledger != nil {
+			c.ledger.recordUnexplainedGain(c.actor.Index, g)
+		}
+	}
+	c.pendingGains = nil
+	c.unmatchedLoot += int64(len(c.lootCredits))
+	c.lootCredits = nil
+	return c.unmatchedGains, c.unmatchedLoot
+}
+
+// explainedGainsSince 回傳 since 之後已配對掉落證據的某物品增額總和（供購買精確核對）。
+func (c *worldClient) explainedGainsSince(itemID int32, since time.Time) int64 {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	var total int64
+	for _, g := range c.lootMatched {
+		if g.ItemID == itemID && !g.At.Before(since) {
+			total += g.Delta
+		}
+	}
+	return total
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
 }
 
 // hpIncreases 回傳累計的 HP 上升事件序號。

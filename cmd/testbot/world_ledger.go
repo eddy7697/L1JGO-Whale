@@ -53,6 +53,10 @@ type assetLedgerWorld struct {
 	agg      map[assetAggKey]*assetAgg
 	perActor map[int]map[int32]int64 // actor → item → net delta
 	measure  func(time.Time) bool
+
+	lootByOp         map[assetAggKey]int64
+	unexplained      []unexplainedGain
+	unexplainedCount int64
 }
 
 func newAssetLedgerWorld(path string, measured func(time.Time) bool) (*assetLedgerWorld, error) {
@@ -137,6 +141,46 @@ func (l *assetLedgerWorld) netFor(op string, itemID int32) int64 {
 		return a.Net
 	}
 	return 0
+}
+
+// recordLootMatch 累計「有掉落證據」的正向變動（依操作與物品），供購買期間的並行掉落核對。
+func (l *assetLedgerWorld) recordLootMatch(op string, itemID int32, qty int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lootByOp == nil {
+		l.lootByOp = map[assetAggKey]int64{}
+	}
+	l.lootByOp[assetAggKey{Op: op, ItemID: itemID}] += qty
+}
+
+func (l *assetLedgerWorld) lootFor(op string, itemID int32) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lootByOp[assetAggKey{Op: op, ItemID: itemID}]
+}
+
+// unexplainedGain 無掉落證據的正向變動（最終核對必 fail）。
+type unexplainedGain struct {
+	Actor  int    `json:"actor"`
+	Op     string `json:"op"`
+	ItemID int32  `json:"item_id"`
+	Delta  int64  `json:"delta"`
+	At     string `json:"at"`
+}
+
+func (l *assetLedgerWorld) recordUnexplainedGain(actor int, g gainRecord) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.unexplained) < 200 {
+		l.unexplained = append(l.unexplained, unexplainedGain{Actor: actor, Op: g.Op, ItemID: g.ItemID, Delta: g.Delta, At: g.At.Format(time.RFC3339Nano)})
+	}
+	l.unexplainedCount++
+}
+
+func (l *assetLedgerWorld) unexplainedGains() (int64, []unexplainedGain) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.unexplainedCount, append([]unexplainedGain(nil), l.unexplained...)
 }
 
 // minusFor / plusFor 分別回傳該操作期間的減少／增加總量。付款類檢查用 minus、取得類用 plus，
