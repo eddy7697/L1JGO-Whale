@@ -78,7 +78,10 @@ func snapshotAdd(inv *world.Inventory, item *world.InvItem, count int32) bool {
 	}
 	copy := *item
 	copy.Count, copy.Equipped = count, false
-	if copy.ObjectID == 0 {
+	// Stack transfers create a new stack at the destination. In a partial
+	// sale the source keeps its ID, so the durable destination must get its
+	// own ID even before the next autosave of the live transfer.
+	if copy.Stackable || copy.ObjectID == 0 {
 		copy.ObjectID = world.NextItemObjID()
 	}
 	inv.Items = append(inv.Items, &copy)

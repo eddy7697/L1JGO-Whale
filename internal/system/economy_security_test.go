@@ -89,9 +89,19 @@ func TestEconomyChangingFullGoldOfferPreservesMoney(t *testing.T) {
 	sys := newTradeStateSystem(t, a, b)
 	openTradeForTest(a, b)
 	sys.AddItem(a.Session, a, 0, 100)
+	drainPoisonTestPackets(a)
 	sys.AddItem(a.Session, a, 0, 50)
 	if a.TradeGold != 50 || a.Inv.GetAdena() != 50 {
 		t.Fatal("changing an all-gold offer lost its previous reservation")
+	}
+	visible := false
+	for _, msg := range drainPoisonTestPackets(a) {
+		if len(msg) >= 5 && msg[0] == packet.S_OPCODE_ADD_ITEM && packet.NewReader(msg).ReadD() == a.Inv.FindByItemID(world.AdenaItemID).ObjectID {
+			visible = true
+		}
+	}
+	if !visible {
+		t.Fatal("returned gold has no add-item packet for the client")
 	}
 	sys.Cancel(a)
 	if a.Inv.GetAdena() != 100 {
@@ -99,11 +109,33 @@ func TestEconomyChangingFullGoldOfferPreservesMoney(t *testing.T) {
 	}
 }
 
+func TestEconomyPrivateShopSplitHasDistinctPersistedObjectIDs(t *testing.T) {
+	a := newTradeTestPlayer(t, 1, 100, "seller")
+	b := newTradeTestPlayer(t, 2, 200, "buyer")
+	b.Inv.AddItem(world.AdenaItemID, 100, "gold", 0, 0, true, 1)
+	item := a.Inv.AddItem(1001, 10, "potion", 101, 10, true, 1)
+	from, to, ok := privateShopResult(a, b, item, 4, 4)
+	if !ok {
+		t.Fatal("valid partial sale rejected")
+	}
+	source, target := from.FindByItemID(1001), to.FindByItemID(1001)
+	if source.Count != 6 || target.Count != 4 || source.ObjectID == target.ObjectID {
+		t.Fatalf("split persisted duplicate IDs or wrong quantities: %+v / %+v", source, target)
+	}
+	if item.Count != 10 || b.Inv.FindByItemID(1001) != nil {
+		t.Fatal("preflight mutated live inventories")
+	}
+}
+
 func TestEconomyPrivateShopRejectsOverflowAndEquippedItems(t *testing.T) {
 	for _, equipped := range []bool{false, true} {
 		a := newTradeTestPlayer(t, 1, 100, "seller")
 		b := newTradeTestPlayer(t, 2, 200, "buyer")
-		a.Inv.AddItem(world.AdenaItemID, math.MaxInt32, "gold", 0, 0, true, 1)
+		balance := int32(math.MaxInt32)
+		if equipped {
+			balance = 100 // exercise the equipment guard independently of overflow
+		}
+		a.Inv.AddItem(world.AdenaItemID, balance, "gold", 0, 0, true, 1)
 		b.Inv.AddItem(world.AdenaItemID, 100, "gold", 0, 0, true, 1)
 		item := a.Inv.AddItem(1002, 1, "sword", 0, 0, false, 1)
 		item.Equipped = equipped
@@ -111,7 +143,7 @@ func TestEconomyPrivateShopRejectsOverflowAndEquippedItems(t *testing.T) {
 		b.ShopPartnerCount = 1
 		sys := NewPrivateShopSystem(&handler.Deps{Items: testItemTable(t), Log: zap.NewNop()})
 		sys.ExecuteBuy(b, a, []handler.ShopBuyOrder{{Order: 0, Count: 1}})
-		if a.Inv.FindByObjectID(item.ObjectID) == nil || a.Inv.GetAdena() != math.MaxInt32 || b.Inv.GetAdena() != 100 {
+		if a.Inv.FindByObjectID(item.ObjectID) == nil || a.Inv.GetAdena() != balance || b.Inv.GetAdena() != 100 {
 			t.Fatal("invalid private sale changed ownership or balances")
 		}
 	}

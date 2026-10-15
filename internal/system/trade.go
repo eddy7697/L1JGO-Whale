@@ -187,12 +187,7 @@ func (s *TradeSystem) addGoldToTrade(sess *net.Session, player, partner *world.P
 
 	// 先歸還之前的金幣（若修改金額）
 	if player.TradeGold > 0 {
-		adena := player.Inv.FindByItemID(world.AdenaItemID)
-		if adena != nil {
-			adena.Count += player.TradeGold
-		} else {
-			player.Inv.AddItem(world.AdenaItemID, player.TradeGold, "金幣", 0, 0, true, 1)
-		}
+		s.addGoldToPlayer(player, player.TradeGold)
 		player.TradeGold = 0
 	}
 

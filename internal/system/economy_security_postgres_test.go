@@ -139,4 +139,20 @@ func TestEconomyTransfersPostgresRoundTrip(t *testing.T) {
 	}
 	assertSaved(a)
 	assertSaved(b)
+	// A split stack must not persist the seller's object ID on the buyer too,
+	// even if the process stops before the next inventory autosave.
+	stack := a.Inv.AddItem(1001, 10, "potion", 101, 10, true, 1)
+	a.ShopSellList = []*world.PrivateShopSell{{ItemObjectID: stack.ObjectID, SellTotal: 10, SellPrice: 1}}
+	b.ShopPartnerCount = 1
+	NewPrivateShopSystem(deps).ExecuteBuy(b, a, []handler.ShopBuyOrder{{Order: 0, Count: 4}})
+	assertSaved(a)
+	assertSaved(b)
+	var stackCount, uniqueIDs int
+	var quantity int64
+	if err := pool.QueryRow(ctx, `SELECT count(*), count(DISTINCT obj_id), sum(count) FROM character_items WHERE item_id=1001`).Scan(&stackCount, &uniqueIDs, &quantity); err != nil {
+		t.Fatal(err)
+	}
+	if stackCount != 2 || uniqueIDs != 2 || quantity != 10 {
+		t.Fatalf("split stack persisted rows=%d unique IDs=%d quantity=%d", stackCount, uniqueIDs, quantity)
+	}
 }
