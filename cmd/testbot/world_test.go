@@ -975,3 +975,21 @@ func TestWorldCapacityPerActorSLO(t *testing.T) {
 		t.Fatalf("應報出 actor 7 的 p99 違規且不含樣本不足者: %v", reasons)
 	}
 }
+
+func TestWorldProgressLineReadsCountsOnly(t *testing.T) {
+	run := &worldRun{cfg: &loadConfig{}, m: exampleWorldManifest(), metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}}
+	run.measure = time.Now().Add(-90 * time.Second)
+	run.metric(run.metrics, "move").record(outcomeSuccess, time.Millisecond, true, time.Now())
+	run.metric(run.metrics, "attack").record(outcomeTimeout, time.Second, true, time.Now())
+	run.restarts.Add(2)
+	line := run.progressLine()
+	for _, want := range []string{"[progress measured]", "ok=1", "timeout=1", "deaths=2"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("進度列缺少 %q: %s", want, line)
+		}
+	}
+	run.measure = time.Now().Add(time.Hour)
+	if !strings.Contains(run.progressLine(), "[progress warmup] measured=0s") {
+		t.Fatalf("warmup 期間應標示 warmup: %s", run.progressLine())
+	}
+}

@@ -453,11 +453,13 @@ func (run *worldRun) waitActionOrReject(c *worldClient, action, fail *pktWaiter,
 // errTargetLost：受理後目標已被他人擊殺，無攻擊動作可收；不計成功也不計失敗，另計 target_lost。
 var errTargetLost = errors.New("目標已失效")
 
-// opCastHeal 對自己施放治癒：MP 減少 ＋ 自身 S_EFFECT（施法特效）；
-// observer 在視野內時另需收到施法動作 S_ACTION，不在視野（死亡／遠離）時記 observer_fallback。
+// opCastHeal 對自己施放治癒。
+// 有 observer 在視野：MP 減少 ＋ 自身 S_EFFECT ＋ observer 收到施法動作 S_ACTION。
+// 無 observer（回城補血等）：對自己的治療是權威可見的完成，須同時有 MP 扣除、自身 S_EFFECT，
+// 以及 HP 上升或原本已滿 HP 三項證據才計成功（self_confirmed_heal），缺一即失敗；不以送出成功當通過。
 func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	x, y, _ := c.position()
-	_, _, mpBefore, _ := c.vitals()
+	hpBefore, maxHPBefore, mpBefore, _ := c.vitals()
 	if mpBefore <= 0 {
 		return errLowMana
 	}
@@ -468,8 +470,6 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	var seen *pktWaiter
 	if observerNear {
 		seen = obs.expect(predActionOf(c.charID))
-	} else {
-		run.observerFallbacks.Add(1)
 	}
 	cancelAll := func() {
 		c.cancel(mana)
@@ -507,7 +507,21 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 		if _, err := obs.wait(seen, run.cfg.OpTimeout); err != nil {
 			return fmt.Errorf("observer 未收到施法動作: %w", err)
 		}
+		return nil
 	}
+	// 無旁觀者：第三項證據 — HP 上升（S_HIT_POINT）或施法前已滿 HP（伺服器滿血不送 HP 更新）
+	if hpBefore >= maxHPBefore && maxHPBefore > 0 {
+		run.selfConfirmedHeals.Add(1)
+		return nil
+	}
+	if err := run.waitUntil(run.cfg.OpTimeout, func() bool {
+		hp, maxHP, _, _ := c.vitals()
+		return hp > hpBefore || (maxHP > 0 && hp >= maxHP)
+	}); err != nil {
+		hp, maxHP, _, _ := c.vitals()
+		return fmt.Errorf("無旁觀者且 MP 已扣、特效已到，但 HP 未上升（%d→%d/%d）: %w", hpBefore, hp, maxHP, err)
+	}
+	run.selfConfirmedHeals.Add(1)
 	return nil
 }
 

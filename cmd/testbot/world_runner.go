@@ -58,6 +58,7 @@ type worldRun struct {
 	targetLost                atomic.Int64              // 施法／攻擊受理後目標被他人擊殺
 	observerFallbacks         atomic.Int64              // observer 不在視野而改用自身證據的次數（施法／朝向）
 	alternateObservers        atomic.Int64              // 固定 observer 不可用、改由其他同圖 bot 收到廣播確認的次數
+	selfConfirmedHeals        atomic.Int64              // 無旁觀者、以 MP 扣除＋自身特效＋HP 上升／滿血三項權威證據確認的治療
 	homeReturns               atomic.Int64              // 死亡重生後以卷軸回家次數
 	shopPaid                  atomic.Int64              // 購買累計實際扣款
 	shopEarned                atomic.Int64
@@ -181,6 +182,61 @@ func (run *worldRun) neutralSnapshot() map[string]neutralCounts {
 	return out
 }
 
+// startProgress 每 period 在 stdout 印一行簡短進度（只讀計數，不序列化報告），供長測監看。
+func (run *worldRun) startProgress(period time.Duration) (stop func()) {
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		t := time.NewTicker(period)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				fmt.Println(run.progressLine())
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-finished
+	}
+}
+
+// progressLine 彙總目前計數：已量測秒數、量測期成功／錯誤／逾時、死亡、資源與拒絕事件。
+func (run *worldRun) progressLine() string {
+	var success, errs, timeouts int64
+	run.metricsMu.Lock()
+	for _, m := range run.metrics {
+		m.mu.Lock()
+		success += m.success
+		errs += m.errors
+		timeouts += m.timeouts
+		m.mu.Unlock()
+	}
+	run.metricsMu.Unlock()
+	measured := time.Since(run.measure).Seconds()
+	phase := "measured"
+	if measured < 0 {
+		phase = "warmup"
+		measured = 0
+	}
+	return fmt.Sprintf("[progress %s] measured=%.0fs ok=%d err=%d timeout=%d deaths=%d resource=%d rejected=%d lowMana=%d restocks=%d sent=%d",
+		phase, measured, success, errs, timeouts, run.restarts.Load(), run.lowResource.Load(), run.rejected.Load(), run.lowMana.Load(), run.restocks.Load(), run.sentPackets())
+}
+
+func (run *worldRun) sentPackets() int64 {
+	var n int64
+	for _, c := range run.clients {
+		if c != nil {
+			n += c.sentTotal.Load()
+		}
+	}
+	return n
+}
+
 // mirrorOp 把配對操作的結果也記到另一位參與者的每 actor 統計（整體 ops 只記一次，避免重複計數）。
 func (run *worldRun) mirrorOp(c *worldClient, op string, startedAt time.Time, err error) {
 	if !run.measured(startedAt) {
@@ -297,7 +353,9 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 	run.start = time.Now()
 	run.measure = run.start.Add(cfg.Warmup)
 	run.stopAt = run.measure.Add(cfg.Duration)
+	stopProgress := run.startProgress(60 * time.Second)
 	run.runActors()
+	stopProgress()
 	finishedAt := time.Now()
 	measuredWindow := finishedAt.Sub(run.measure)
 	if measuredWindow < 0 {
@@ -1442,7 +1500,8 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		LootDestroyed: run.destroyed.Load(), ResourceExhaustedEvents: run.lowResource.Load(),
 		Interrupted: run.interrupted.Load(), ObserverFallbacks: run.observerFallbacks.Load(), HomeReturns: run.homeReturns.Load(),
 		TargetLost: run.targetLost.Load(), Overweight: run.overweight.Load(), AlternateObservers: run.alternateObservers.Load(),
-		Restocks: run.restocks.Load(), RestockQty: run.restockQty.Load(), RestockPaid: run.restockPaid.Load(),
+		SelfConfirmedHeals: run.selfConfirmedHeals.Load(),
+		Restocks:           run.restocks.Load(), RestockQty: run.restockQty.Load(), RestockPaid: run.restockPaid.Load(),
 		Rejected: run.rejected.Load(),
 	}
 	run.metricsMu.Lock()
@@ -1594,6 +1653,7 @@ func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons
 		reasons = append(reasons, fmt.Sprintf("超重拒絕 %d 次（msg 110／316），戰利品清理不足", r.Totals.Overweight))
 	}
 	if r.Totals.ObserverFallbacks > 0 {
+		// 僅剩朝向變更等需要旁觀者而無旁觀者的情況；自我治療已改為三項權威證據（self_confirmed_heals），不在此列
 		reasons = append(reasons, fmt.Sprintf("observer 不在視野改用自身證據 %d 次（死亡／遠離）", r.Totals.ObserverFallbacks))
 	}
 	for _, role := range sortedScheduleKeys(r.Schedule) {

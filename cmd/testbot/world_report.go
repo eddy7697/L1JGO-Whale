@@ -101,6 +101,8 @@ type worldTotals struct {
 	ObserverFallbacks int64 `json:"observer_fallbacks"`
 	// AlternateObservers：固定 observer 不可用，改由其他同圖視野內 bot 收到廣播確認的次數；證據等同固定 observer，不影響容量門檻。
 	AlternateObservers int64 `json:"alternate_observers"`
+	// SelfConfirmedHeals：無旁觀者時以 MP 扣除＋自身 S_EFFECT＋HP 上升／已滿 HP 三項權威證據確認的自我治療；不影響容量門檻。
+	SelfConfirmedHeals int64 `json:"self_confirmed_heals"`
 	HomeReturns        int64 `json:"home_returns"` // 死亡重生後以卷軸回出生點次數
 	TargetLost         int64 `json:"target_lost"`  // 受理後目標已被他人擊殺（不計成功／失敗）
 	Overweight         int64 `json:"overweight"`   // 超重被 msg 110／316 拒絕（不計成功／失敗，需清理）
