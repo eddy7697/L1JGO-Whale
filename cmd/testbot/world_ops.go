@@ -252,14 +252,14 @@ func predRemoveObject(objID int32) func(*ReceivedPacket) bool {
 	}
 }
 
-// predGroundItemNamed：S_PUT_OBJECT 地面物（非自身、名稱符合）。
-func predGroundItemNamed(selfID int32, name string) func(*ReceivedPacket) bool {
+// predGroundItemNamedAt：S_PUT_OBJECT 地面物（非自身、名稱符合、位於指定座標）。
+func predGroundItemNamedAt(selfID int32, name string, x, y int32) func(*ReceivedPacket) bool {
 	return func(rp *ReceivedPacket) bool {
 		if rp.Opcode() != opPutObject {
 			return false
 		}
-		_, _, id, _, n := parsePutObjectHead(rp)
-		return id != selfID && baseItemName(n) == name
+		gx, gy, id, _, n := parsePutObjectHead(rp)
+		return id != selfID && gx == x && gy == y && baseItemName(n) == name
 	}
 }
 
@@ -297,6 +297,9 @@ func (run *worldRun) opAttack(c *worldClient, targetID, tx, ty int32) (int32, er
 	}
 	rp, err := c.wait(w, run.cfg.OpTimeout)
 	if err != nil {
+		if c.isDead() {
+			return 0, fmt.Errorf("%w: 攻擊期間死亡", errInterrupted)
+		}
 		return 0, fmt.Errorf("等待攻擊受理: %w%s", err, c.recentMessages())
 	}
 	r := rp.NewReader()
@@ -306,39 +309,115 @@ func (run *worldRun) opAttack(c *worldClient, targetID, tx, ty int32) (int32, er
 	return int32(r.ReadH()), nil
 }
 
-// opCastAttack 攻擊技能：自身 S_MANA_POINT 為受理證據（MP 已扣），並記錄是否出現 S_ATTACK(18)。
+// predManaBelow：S_MANA_POINT 且 MP 低於施法前數值（自然回魔只會增加，不會誤判）。
+func predManaBelow(before int32) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		return rp.Opcode() == opWorldMana && rp.NewReader().ReadD() < before
+	}
+}
+
+func predAny(preds ...func(*ReceivedPacket) bool) func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		for _, p := range preds {
+			if p(rp) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// opCastAttack 攻擊技能：MP 比施法前減少 ＋ 自身收到對該目標的 S_ATTACK(18) 或目標特效 S_EFFECT。
 // MP 不足（msg 278）回傳 errLowMana 供 runner 切回近戰。
 func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int32) error {
-	mana := c.expect(predOpcode(opWorldMana))
+	_, _, mpBefore, _ := c.vitals()
+	if mpBefore <= 0 {
+		return errLowMana
+	}
+	mana := c.expect(predManaBelow(mpBefore))
 	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld))
+	action := c.expect(predAny(predAttackBy(c.charID, targetID, 18), predEffectOn(targetID)))
 	if err := c.sendUseSpell(skillID, targetID, tx, ty); err != nil {
 		c.cancel(mana)
 		c.cancel(fail)
-		return err
-	}
-	return run.waitCastOutcome(c, mana, fail)
-}
-
-// opCastHeal 對自己施放治癒：自身 S_MANA_POINT ＋ observer 收到施法動作 S_ACTION。
-func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
-	x, y, _ := c.position()
-	mana := c.expect(predOpcode(opWorldMana))
-	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld))
-	seen := obs.expect(predActionOf(c.charID))
-	if err := c.sendUseSpell(skillID, c.charID, x, y); err != nil {
-		c.cancel(mana)
-		c.cancel(fail)
-		obs.cancel(seen)
+		c.cancel(action)
 		return err
 	}
 	if err := run.waitCastOutcome(c, mana, fail); err != nil {
-		obs.cancel(seen)
+		c.cancel(action)
 		return err
 	}
-	if _, err := obs.wait(seen, run.cfg.OpTimeout); err != nil {
-		return fmt.Errorf("observer 未收到施法動作: %w", err)
+	if _, err := c.wait(action, run.cfg.OpTimeout); err != nil {
+		return fmt.Errorf("MP 已扣但未收到對目標 %d 的攻擊動作: %w%s", targetID, err, c.recentMessages())
 	}
 	return nil
+}
+
+// opCastHeal 對自己施放治癒：MP 減少 ＋ 自身 S_EFFECT（施法特效）；
+// observer 在視野內時另需收到施法動作 S_ACTION，不在視野（死亡／遠離）時記 observer_fallback。
+func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
+	x, y, _ := c.position()
+	_, _, mpBefore, _ := c.vitals()
+	if mpBefore <= 0 {
+		return errLowMana
+	}
+	observerNear := run.observerInRange(c, obs)
+	mana := c.expect(predManaBelow(mpBefore))
+	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld))
+	self := c.expect(predEffectOn(c.charID))
+	var seen *pktWaiter
+	if observerNear {
+		seen = obs.expect(predActionOf(c.charID))
+	} else {
+		run.observerFallbacks.Add(1)
+	}
+	cancelAll := func() {
+		c.cancel(mana)
+		c.cancel(fail)
+		c.cancel(self)
+		if seen != nil {
+			obs.cancel(seen)
+		}
+	}
+	if err := c.sendUseSpell(skillID, c.charID, x, y); err != nil {
+		cancelAll()
+		return err
+	}
+	if err := run.waitCastOutcome(c, mana, fail); err != nil {
+		c.cancel(self)
+		if seen != nil {
+			obs.cancel(seen)
+		}
+		return err
+	}
+	if _, err := c.wait(self, run.cfg.OpTimeout); err != nil {
+		if seen != nil {
+			obs.cancel(seen)
+		}
+		return fmt.Errorf("MP 已扣但未收到自身施法特效: %w", err)
+	}
+	if seen != nil {
+		if _, err := obs.wait(seen, run.cfg.OpTimeout); err != nil {
+			return fmt.Errorf("observer 未收到施法動作: %w", err)
+		}
+	}
+	return nil
+}
+
+// observerInRange：observer 存活、同圖且在 15 格內（視野 20 格留餘裕）。
+func (run *worldRun) observerInRange(c, obs *worldClient) bool {
+	if obs.isDead() {
+		return false
+	}
+	cx, cy, _ := c.position()
+	ox, oy, _ := obs.position()
+	c.stateMu.Lock()
+	cm := c.mapID
+	c.stateMu.Unlock()
+	obs.stateMu.Lock()
+	om := obs.mapID
+	obs.stateMu.Unlock()
+	return cm == om && chebyshev(cx, cy, ox, oy) <= worldObserverMaxDist
 }
 
 var errLowMana = errors.New("MP 不足")
@@ -387,15 +466,26 @@ func (run *worldRun) opPotion(c *worldClient) error {
 		return err
 	}
 	if _, err := c.wait(w, run.cfg.OpTimeout); err != nil {
-		return fmt.Errorf("等待藥水消耗: %w%s", err, c.recentMessages())
+		if c.isDead() {
+			return fmt.Errorf("%w: 喝水期間死亡", errInterrupted)
+		}
+		hp, maxHP, _, _ := c.vitals()
+		return fmt.Errorf("等待藥水消耗: %w (hp=%d/%d stack=%d×%d)%s", err, hp, maxHP, st.ObjectID, st.Count, c.recentMessages())
 	}
 	return nil
 }
 
-// opEquip 裝備指定武器：S_CHARSYNACK 0x42 該物件 equipped=1。
+// errInterrupted：操作期間角色死亡，伺服器依規則忽略請求；不計成功也不計失敗，另計 interrupted。
+var errInterrupted = errors.New("操作被死亡中斷")
+
+// opEquip 裝備指定武器：挑一件尚未裝備的該物品（同 ID 多把時避免點到已裝備者而變成脫下），
+// 成功證據為 S_CHARSYNACK 0x42 該物件 equipped=1。
 func (run *worldRun) opEquip(c *worldClient, itemID int32) error {
-	st := c.findStack(itemID)
+	st := c.findUnequippedStack(itemID)
 	if st == nil {
+		if c.anyEquipped(itemID) {
+			return fmt.Errorf("%w: 武器 %d 只有已裝備的那一件", errSkipped, itemID)
+		}
 		return fmt.Errorf("%w: 背包沒有武器 %d", errSkipped, itemID)
 	}
 	w := c.expect(predEquipSlot(st.ObjectID, true))
@@ -404,7 +494,10 @@ func (run *worldRun) opEquip(c *worldClient, itemID int32) error {
 		return err
 	}
 	if _, err := c.wait(w, run.cfg.OpTimeout); err != nil {
-		return fmt.Errorf("等待裝備確認: %w%s", err, c.recentMessages())
+		if c.isDead() {
+			return fmt.Errorf("%w: 換裝期間死亡", errInterrupted)
+		}
+		return fmt.Errorf("等待裝備確認 obj=%d: %w%s", st.ObjectID, err, c.recentMessages())
 	}
 	return nil
 }
@@ -417,11 +510,14 @@ func (run *worldRun) opDropPickup(c *worldClient) error {
 	if st == nil || st.Count < 2 {
 		return fmt.Errorf("%w: 藥水不足 2 瓶", errSkipped)
 	}
-	before := c.countOf(itemID)
+	before := c.committedCount(itemID)
 	name := run.names.nameOf(itemID)
+	px, py, _ := c.position()
 
+	c.setOp("drop")
 	dropStart := time.Now()
-	ground := c.expect(predGroundItemNamed(c.charID, name))
+	// 只接受出現在自己腳下的同名地面物，避免撿到鄰人丟的那瓶
+	ground := c.expect(predGroundItemNamedAt(c.charID, name, px, py))
 	if err := c.sendDrop(st.ObjectID, 1); err != nil {
 		c.cancel(ground)
 		run.finishOp(c, "drop", dropStart, err)
@@ -434,8 +530,10 @@ func (run *worldRun) opDropPickup(c *worldClient) error {
 		return err
 	}
 	_, _, groundID, _, _ := parsePutObjectHead(rp)
+	// 丟棄的 -1 已登記後才會收到地面物封包；此時切換標籤
 	run.finishOp(c, "drop", dropStart, nil)
 
+	c.setOp("pickup")
 	pickStart := time.Now()
 	removed := c.expect(predRemoveObject(groundID))
 	if err := c.sendPickup(groundID, 1); err != nil {
@@ -448,7 +546,7 @@ func (run *worldRun) opDropPickup(c *worldClient) error {
 		run.finishOp(c, "pickup", pickStart, err)
 		return err
 	}
-	err = run.waitUntil(run.cfg.OpTimeout, func() bool { return c.countOf(itemID) == before })
+	err = run.waitUntil(run.cfg.OpTimeout, func() bool { return c.committedCount(itemID) == before })
 	if err != nil {
 		err = fmt.Errorf("撿取後藥水數量未回復 %d→%d: %w", before, c.countOf(itemID), err)
 	}
@@ -709,7 +807,7 @@ func (run *worldRun) opShopBuy(c *worldClient, st *shopState, castleTaxRate int3
 		return err
 	}
 	err = run.waitUntil(run.cfg.OpTimeout, func() bool {
-		return c.countOf(it.Gold) == goldBefore-price && c.countOf(it.ShopBuy) == itemBefore+int64(it.ShopBuyQty)
+		return c.committedCount(it.Gold) == goldBefore-price && c.committedCount(it.ShopBuy) == itemBefore+int64(it.ShopBuyQty)
 	})
 	if err != nil {
 		return fmt.Errorf("購買後資產不符: 金幣 %d→%d（預期 %d）物品 %d→%d（預期 %d）: %w%s",
@@ -760,7 +858,7 @@ func (run *worldRun) opShopSell(c *worldClient, st *shopState) error {
 	}
 	earn := int64(price) * int64(it.ShopSellQty)
 	err = run.waitUntil(run.cfg.OpTimeout, func() bool {
-		return c.countOf(it.Gold) == goldBefore+earn && c.countOf(it.ShopSell) == itemBefore-int64(it.ShopSellQty)
+		return c.committedCount(it.Gold) == goldBefore+earn && c.committedCount(it.ShopSell) == itemBefore-int64(it.ShopSellQty)
 	})
 	if err != nil {
 		return fmt.Errorf("賣出後資產不符: 金幣 %d→%d（預期 %d）: %w%s", goldBefore, c.countOf(it.Gold), goldBefore+earn, err, c.recentMessages())
@@ -846,7 +944,7 @@ func (run *worldRun) opWarehouseCycle(c *worldClient, st *shopState) (withdrew b
 	}
 	if err == nil {
 		err = run.waitUntil(run.cfg.OpTimeout, func() bool {
-			return c.countOf(it.WhItem) == itemBefore && c.countOf(it.Gold) == goldBefore-int64(it.WhFee)
+			return c.committedCount(it.WhItem) == itemBefore && c.committedCount(it.Gold) == goldBefore-int64(it.WhFee)
 		})
 		if err != nil {
 			err = fmt.Errorf("領出後資產不符: 物品 %d→%d 金幣 %d→%d（預期 %d）: %w%s",
@@ -961,7 +1059,7 @@ func (run *worldRun) opTrade(init, resp *worldClient) error {
 		// 5. 對稱交換後資產應回到原值
 		confirmErr = run.waitUntil(timeout, func() bool {
 			for i, c := range pair {
-				if c.countOf(it.Gold) != goldBefore[i] || c.countOf(it.TradeItem) != itemBefore[i] {
+				if c.committedCount(it.Gold) != goldBefore[i] || c.committedCount(it.TradeItem) != itemBefore[i] {
 					return false
 				}
 			}

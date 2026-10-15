@@ -411,3 +411,119 @@ func TestWorldDestroyLootKeepsStartCount(t *testing.T) {
 		t.Fatalf("無超出時不應銷毀 found=%v err=%v", found, err)
 	}
 }
+
+func TestWorldItemIndexDisambiguatesByBlessOnly(t *testing.T) {
+	idx := &worldItemIndex{byKey: map[itemKey][]itemCandidate{
+		{Name: "歐西斯頭盔", Gfx: 54, Desc: 0}: {{ID: 20034, Bless: 1}, {ID: 220034, Bless: 2}},
+		{Name: "金幣", Gfx: 1, Desc: 0}:     {{ID: 40308, Bless: 1}},
+	}}
+	// 未鑑定（bless 3）：無法唯一辨識 → 以最小 ID 分組並列候選
+	res := idx.resolve(invStack{Name: "歐西斯頭盔", InvGfx: 54, Bless: 3, ItemID: 20034})
+	if !res.Ambiguous || res.ItemID != 20034 || len(res.Candidates) != 2 {
+		t.Fatalf("未鑑定同名物品應標 ambiguous: %+v", res)
+	}
+	// 已鑑定詛咒版本：唯一
+	res = idx.resolve(invStack{Name: "歐西斯頭盔", InvGfx: 54, Bless: 2, ItemID: 20034})
+	if res.Ambiguous || res.ItemID != 220034 {
+		t.Fatalf("bless=2 應解為 220034: %+v", res)
+	}
+	res = idx.resolve(invStack{Name: "金幣", InvGfx: 1, Bless: 1, ItemID: 40308})
+	if res.Ambiguous || res.ItemID != 40308 {
+		t.Fatalf("金幣應唯一: %+v", res)
+	}
+}
+
+func TestWorldPredManaBelowAndStatusParse(t *testing.T) {
+	if !predManaBelow(100)(buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(90); w.WriteD(500) })) {
+		t.Fatal("MP 減少應命中")
+	}
+	if predManaBelow(100)(buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(110); w.WriteD(500) })) {
+		t.Fatal("自然回魔不應命中")
+	}
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	c.packets <- buildRaw(opWorldStatus, func(w *packet.Writer) {
+		w.WriteD(1001)
+		w.WriteC(50)
+		w.WriteD(123456)
+		for i := 0; i < 6; i++ {
+			w.WriteC(12)
+		}
+		w.WriteD(800)
+		w.WriteD(800)
+		w.WriteD(500)
+		w.WriteD(500)
+		w.WriteD(10)
+	})
+	c.packets <- buildRaw(opWorldCharSync, func(w *packet.Writer) { w.WriteC(0x42); w.WriteD(77); w.WriteC(1); w.WriteC(1) })
+	time.Sleep(20 * time.Millisecond)
+	hp, _, mp, maxMP := c.vitals()
+	if hp != 800 || mp != 500 || maxMP != 500 {
+		t.Fatalf("S_OwnCharStatus 未解析 hp=%d mp=%d/%d", hp, mp, maxMP)
+	}
+	if !c.isEquipped(77) {
+		t.Fatal("S_EquipmentSlot 未追蹤已裝備物件")
+	}
+}
+
+func TestWorldCommittedCountAfterEvent(t *testing.T) {
+	ledger, _ := newAssetLedgerWorld("", func(time.Time) bool { return true })
+	c := newTestWorldClient(t, ledger)
+	defer close(c.packets)
+	c.setOp("pickup")
+	c.packets <- buildRaw(opAddItem, func(w *packet.Writer) {
+		w.WriteD(60)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteH(0)
+		w.WriteC(1)
+		w.WriteD(3)
+		w.WriteC(0)
+		w.WriteS("治癒藥水 (3)")
+	})
+	deadline := time.Now().Add(time.Second)
+	for c.committedCount(40010) != 3 {
+		if time.Now().After(deadline) {
+			t.Fatal("committedCount 未反映新增")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// committedCount 到位時事件必已登記（op 仍為 pickup）
+	if ledger.netFor("pickup", 40010) != 3 {
+		t.Fatalf("事件應已登記在 pickup: %d", ledger.netFor("pickup", 40010))
+	}
+}
+
+func TestWorldDispatcherTracksMobMovement(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	// 怪物 555（gfx 56）出現在 (100,100)
+	c.packets <- buildRaw(opPutObject, func(w *packet.Writer) {
+		w.WriteH(100)
+		w.WriteH(100)
+		w.WriteD(555)
+		w.WriteH(56)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteD(5)
+		w.WriteH(0)
+		w.WriteS("$59")
+	})
+	// 從 (100,100) 往南（4）走一步 → (100,101)
+	c.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(555); w.WriteH(100); w.WriteH(100); w.WriteC(4); w.WriteH(0) })
+	time.Sleep(20 * time.Millisecond)
+	c.setPosition(100, 103, 0)
+	id, x, y, ok := c.nearestMob(map[uint16]bool{56: true})
+	if !ok || id != 555 || x != 100 || y != 101 {
+		t.Fatalf("移動後座標未更新 id=%d (%d,%d) ok=%v", id, x, y, ok)
+	}
+	// 死亡後不再是目標
+	c.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(555); w.WriteC(actionCodeDie) })
+	time.Sleep(20 * time.Millisecond)
+	if _, _, _, ok := c.nearestMob(map[uint16]bool{56: true}); ok {
+		t.Fatal("死亡怪物不應被選為目標")
+	}
+}

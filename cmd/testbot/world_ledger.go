@@ -183,4 +183,8 @@ type actorHoldings struct {
 	StartInv  map[string]int64 `json:"start_inventory"`
 	StartWh   map[string]int64 `json:"start_warehouse,omitempty"`
 	NetEvents map[string]int64 `json:"net_events"` // item_id → Σ delta（應等於 inventory - start_inventory）
+	// Objects：結束時每個背包物件的封包欄位與候選 item_id。Inventory 的鍵為最小候選 ID 分組；
+	// AmbiguousGroups 列出哪些分組無法由協定唯一辨識（未鑑定的同名祝福／詛咒版本），DB 核對需合併候選 ID。
+	Objects         []objectHolding    `json:"objects"`
+	AmbiguousGroups map[string][]int32 `json:"ambiguous_groups,omitempty"`
 }

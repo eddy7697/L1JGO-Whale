@@ -84,6 +84,11 @@ type worldTotals struct {
 	LootDestroyed        int64 `json:"loot_destroyed"`
 	// ResourceExhaustedEvents：藥水／卷軸耗盡或背包滿且無可清理物的 actor 數（報告必須明記）。
 	ResourceExhaustedEvents int64 `json:"resource_exhausted_events"`
+	// Interrupted：操作期間死亡、伺服器依規則忽略的請求（不計成功也不計失敗）。
+	Interrupted int64 `json:"interrupted"`
+	// ObserverFallbacks：observer 死亡／遠離時改以自身封包為證據的施法次數。
+	ObserverFallbacks int64 `json:"observer_fallbacks"`
+	HomeReturns       int64 `json:"home_returns"` // 死亡重生後以卷軸回出生點次數
 }
 
 func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {

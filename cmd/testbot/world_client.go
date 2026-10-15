@@ -26,6 +26,7 @@ const (
 	opWorldBuyList   = packet.S_OPCODE_SHOP_SELL_LIST   // 65
 	opWorldRemoveObj = packet.S_OPCODE_REMOVE_OBJECT    // 120
 	opWorldExp       = packet.S_OPCODE_EXP              // 113
+	opWorldStatus    = packet.S_OPCODE_STATUS           // 8 S_OwnCharStatus
 )
 
 const (
@@ -64,6 +65,7 @@ type worldClient struct {
 	heading              byte
 	dead                 bool
 	deadNpcs             map[int32]bool
+	equipped             map[int32]bool // 已裝備物件 ID（S_EquipmentSlot）
 	recent               []*ReceivedPacket
 	// objCount 以 objectID 追蹤背包數量，用於計算資產事件 delta。
 	objCount map[int32]invShadow
@@ -90,6 +92,7 @@ func newWorldClient(b *botClient, actor *worldActor, ppsMax int, ledger *assetLe
 		ppsMax:       ppsMax,
 		waiters:      map[uint64]*pktWaiter{},
 		deadNpcs:     map[int32]bool{},
+		equipped:     map[int32]bool{},
 		objCount:     map[int32]invShadow{},
 		ledger:       ledger,
 		autoParty:    true,
@@ -181,6 +184,40 @@ func (c *worldClient) handle(rp *ReceivedPacket, recordAssets bool) {
 		}
 	case opWorldMapID:
 		c.mapID = int16(rp.NewReader().ReadH())
+	case opMoveObject:
+		// 怪物／玩家移動後更新可見物件座標，否則 nearestMob 會拿到舊位置而對空揮。
+		id, x, y, heading := parseMoveObject(rp)
+		c.mu.Lock()
+		if obj, ok := c.objects[id]; ok {
+			obj.X, obj.Y = x+headingDeltaX[heading&7], y+headingDeltaY[heading&7]
+			c.objects[id] = obj
+		}
+		c.mu.Unlock()
+	case opWorldStatus:
+		// S_OwnCharStatus：[D id][C lv][D exp][C str][C int][C wis][C dex][C con][C cha][D hp][D maxhp][D mp][D maxmp]
+		// 登入與重生時的完整生命值只在此封包；滿 MP 不會另送 S_MANA_POINT。
+		r := rp.NewReader()
+		if r.ReadD() == c.charID || c.charID == 0 {
+			_ = r.ReadC()
+			_ = r.ReadD()
+			for i := 0; i < 6; i++ {
+				_ = r.ReadC()
+			}
+			c.hp, c.maxHP = r.ReadD(), r.ReadD()
+			c.mp, c.maxMP = r.ReadD(), r.ReadD()
+		}
+	case opWorldCharSync:
+		// S_EquipmentSlot 0x42：[D obj][C slot][C equipped] — 追蹤已裝備物件
+		r := rp.NewReader()
+		if r.ReadC() == 0x42 {
+			obj := r.ReadD()
+			_ = r.ReadC()
+			if r.ReadC() == 1 {
+				c.equipped[obj] = true
+			} else {
+				delete(c.equipped, obj)
+			}
+		}
 	case opAddItem, opItemCount, opRemoveItem, opInvList:
 		c.applyInventoryDelta(rp, recordAssets)
 	}
@@ -255,10 +292,58 @@ func (c *worldClient) emitAsset(itemID, objID int32, delta, count int64) {
 	if c.ledger == nil || delta == 0 {
 		return
 	}
+	op := c.op()
+	if op == "idle" {
+		// 非操作期間的變動（例如擊殺後下一 tick 才入包的掉落）：以角色標示，不混入操作淨額
+		op = "passive_" + c.actor.Role
+	}
 	c.ledger.record(assetEvent{
-		At: time.Now(), Actor: c.actor.Index, Role: c.actor.Role, Op: c.op(),
+		At: time.Now(), Actor: c.actor.Index, Role: c.actor.Role, Op: op,
 		ItemID: itemID, ObjectID: objID, Delta: delta, Count: count,
 	})
+}
+
+// committedCount 回傳「已登記資產事件後」的背包數量（shadow）。
+// 操作完成判定必須用它而不是 countOf：track 先更新背包、事件稍後才登記，
+// 用 countOf 輪詢會在事件登記前就切回 idle，造成歸因錯誤。
+func (c *worldClient) committedCount(itemID int32) int64 {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	var total int64
+	for _, sh := range c.objCount {
+		if sh.itemID == itemID {
+			total += sh.count
+		}
+	}
+	return total
+}
+
+// isEquipped 回傳物件是否已裝備（依 S_EquipmentSlot 追蹤）。
+func (c *worldClient) isEquipped(objID int32) bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.equipped[objID]
+}
+
+// findUnequippedStack 找指定物品中尚未裝備的一件。
+func (c *worldClient) findUnequippedStack(itemID int32) *invStack {
+	for _, st := range c.inventorySnapshot() {
+		if st.ItemID == itemID && !c.isEquipped(st.ObjectID) {
+			copy := st
+			return &copy
+		}
+	}
+	return nil
+}
+
+// anyEquipped 回傳指定物品是否有任一件已裝備。
+func (c *worldClient) anyEquipped(itemID int32) bool {
+	for _, st := range c.inventorySnapshot() {
+		if st.ItemID == itemID && c.isEquipped(st.ObjectID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *worldClient) failAllWaiters() {

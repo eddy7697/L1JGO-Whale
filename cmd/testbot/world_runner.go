@@ -20,6 +20,7 @@ type worldRun struct {
 	cfg   *loadConfig
 	m     *worldManifest
 	names *itemNameIndex
+	items *worldItemIndex
 
 	clients []*worldClient
 	ledger  *assetLedgerWorld
@@ -44,6 +45,9 @@ type worldRun struct {
 	teleports, kills          atomic.Int64
 	hits, zeroDamage          atomic.Int64 // 近戰有效命中 / 無傷（MISS 或空揮）
 	destroyed, lowResource    atomic.Int64
+	interrupted               atomic.Int64 // 操作期間死亡被忽略的請求
+	observerFallbacks         atomic.Int64 // observer 不在視野而改用自身證據的次數
+	homeReturns               atomic.Int64 // 死亡重生後以卷軸回家次數
 	shopPaid                  atomic.Int64 // 購買累計實際扣款
 	shopEarned                atomic.Int64
 	disconnects               atomic.Int64
@@ -87,6 +91,11 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 	kind := ""
 	switch {
 	case err == nil:
+	case errors.Is(err, errInterrupted):
+		// 角色在操作期間死亡，伺服器依規則忽略請求：不計成功／失敗，另計 interrupted 並留事件
+		run.interrupted.Add(1)
+		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "interrupted", Detail: err.Error()})
+		return
 	case errors.Is(err, errTimeout):
 		outcome, kind = outcomeTimeout, "timeout"
 	case errors.Is(err, errSkipped):
@@ -156,7 +165,7 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 			return nil, err
 		}
 	}
-	names, err := loadWorldItemNames(cfg.DataDir)
+	names, itemIdx, err := loadWorldItemNames(cfg.DataDir)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +175,7 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 	}
 
 	run := &worldRun{
-		cfg: cfg, m: m, names: names,
+		cfg: cfg, m: m, names: names, items: itemIdx,
 		events:  newEventLog(cfg.MaxEvents),
 		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{},
 		sched: map[string]*schedStats{}, actorAchieved: map[int]int64{},
@@ -238,11 +247,11 @@ func validateLoopback(addr string) error {
 	return nil
 }
 
-// loadWorldItemNames 載入完整物品表（商店清單與掉落物都以名稱對應 itemID）。
-func loadWorldItemNames(dataDir string) (*itemNameIndex, error) {
+// loadWorldItemNames 載入完整物品表：名稱索引（同名取最小 ID 分組）與完整辨識索引（名稱／gfx／desc／bless）。
+func loadWorldItemNames(dataDir string) (*itemNameIndex, *worldItemIndex, error) {
 	table, err := data.LoadItemTable(dataDir+"/weapon_list.yaml", dataDir+"/armor_list.yaml", dataDir+"/etcitem_list.yaml")
 	if err != nil {
-		return nil, fmt.Errorf("載入物品表失敗（-data-dir=%s）: %w", dataDir, err)
+		return nil, nil, fmt.Errorf("載入物品表失敗（-data-dir=%s）: %w", dataDir, err)
 	}
 	idx := newItemNameIndex()
 	// ItemTable 沒有公開列舉；物品 ID 範圍有限（<= 300000），逐一查表成本可忽略。
@@ -252,9 +261,9 @@ func loadWorldItemNames(dataDir string) (*itemNameIndex, error) {
 		}
 	}
 	if idx.lookup("金幣") == 0 {
-		return nil, fmt.Errorf("物品表缺少金幣（-data-dir=%s）", dataDir)
+		return nil, nil, fmt.Errorf("物品表缺少金幣（-data-dir=%s）", dataDir)
 	}
-	return idx, nil
+	return idx, buildWorldItemIndex(table), nil
 }
 
 // ---------------------------------------------------------------
@@ -602,6 +611,7 @@ type actorState struct {
 	startSlots                                 int
 	reserved                                   map[int32]bool // 起始庫存物品 ID（不可銷毀）
 	fullWarned, potionWarned, scrollWarned     bool
+	homeFailed                                 bool
 	zeroDamage                                 int64
 	cycle                                      int
 	steps                                      int
@@ -623,8 +633,10 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 	obs := run.clients[c.actor.ObserverIndex]
 
 	if c.isDead() {
+		c.setOp("death_restart")
 		started := time.Now()
 		err := run.opRestart(c)
+		c.setOp("idle")
 		run.finishOp(c, "death_restart", started, err)
 		if err == nil {
 			run.restarts.Add(1)
@@ -632,6 +644,27 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 			run.note(c, "death_restart", "death", fmt.Sprintf("重生於 (%d,%d)", rx, ry))
 		}
 		return "death_restart", true, err
+	}
+	// 重生點不是出生點：以真實卷軸傳回 home 書籤，恢復 observer／怪點假設後再活動。
+	if px, py, _ := c.position(); (px != c.actor.X || py != c.actor.Y) && c.actor.BookmarkHome != 0 && run.m.Items.TeleportScroll != 0 && !st.homeFailed {
+		if c.countOf(run.m.Items.TeleportScroll) == 0 {
+			run.warnResource(c, &st.scrollWarned, "teleport", "傳送卷軸耗盡，死亡後無法回出生點")
+			st.homeFailed = true
+			return "teleport", false, nil
+		}
+		c.setOp("teleport")
+		started := time.Now()
+		err := run.opTeleport(c, c.actor.BookmarkHome, &worldLoc{MapID: c.actor.MapID, X: c.actor.X, Y: c.actor.Y})
+		c.setOp("idle")
+		run.finishOp(c, "teleport", started, err)
+		if err == nil {
+			run.teleports.Add(1)
+			run.homeReturns.Add(1)
+		} else if !errors.Is(err, errClientClosed) {
+			// 落點不符或逾時：不無限重試，留事件並繼續在原地活動
+			st.homeFailed = true
+		}
+		return "teleport", true, err
 	}
 
 	hp, maxHP, mp, _ := c.vitals()
@@ -1150,6 +1183,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		Deaths: run.restarts.Load(), LowManaEvents: run.lowMana.Load(),
 		AttackHits: run.hits.Load(), AttackZeroDamage: run.zeroDamage.Load(),
 		LootDestroyed: run.destroyed.Load(), ResourceExhaustedEvents: run.lowResource.Load(),
+		Interrupted: run.interrupted.Load(), ObserverFallbacks: run.observerFallbacks.Load(), HomeReturns: run.homeReturns.Load(),
 	}
 	if t := r.Totals; t.AttackHits+t.AttackZeroDamage > 0 && t.AttackZeroDamage*2 > t.AttackHits+t.AttackZeroDamage {
 		r.Uncovered = append(r.Uncovered, fmt.Sprintf("attack：無傷攻擊 %d 次佔多數（有效 %d），PvE 可能處於資源耗盡或目標無效，不得視為正常", t.AttackZeroDamage, t.AttackHits))
@@ -1237,6 +1271,16 @@ func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons
 	if r.Totals.ResourceExhaustedEvents > 0 || r.Totals.LowManaEvents > 0 {
 		reasons = append(reasons, fmt.Sprintf("資源狀態: 耗盡 %d 次、MP 不足 %d 次", r.Totals.ResourceExhaustedEvents, r.Totals.LowManaEvents))
 	}
+	var totalOps int64
+	for _, op := range r.Ops {
+		totalOps += op.Attempts
+	}
+	if totalOps > 0 && r.Totals.Interrupted*100 > totalOps {
+		reasons = append(reasons, fmt.Sprintf("死亡中斷 %d 次超過操作數 %d 的 1%%", r.Totals.Interrupted, totalOps))
+	}
+	if r.Totals.ObserverFallbacks > 0 {
+		reasons = append(reasons, fmt.Sprintf("observer 不在視野改用自身證據 %d 次（死亡／遠離）", r.Totals.ObserverFallbacks))
+	}
 	for _, role := range sortedScheduleKeys(r.Schedule) {
 		s := r.Schedule[role]
 		if s.Offered == 0 {
@@ -1311,6 +1355,7 @@ func (run *worldRun) holdings() []actorHoldings {
 			h.NetEvents[fmt.Sprint(item)] = net
 		}
 		run.ledger.mu.Unlock()
+		h.Objects, h.AmbiguousGroups = run.items.describe(c)
 		out = append(out, h)
 	}
 	return out

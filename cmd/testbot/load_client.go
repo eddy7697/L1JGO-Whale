@@ -50,10 +50,12 @@ type seenObject struct {
 // invStack 是 bot 追蹤的背包物品（以伺服器封包為準）。
 type invStack struct {
 	ObjectID int32
-	ItemID   int32 // 由名稱對應；對不到為 0
+	ItemID   int32 // 由名稱對應；對不到為 0（同名物品以最小 ID 代表，world 模式另以 DescID/Bless 區分）
 	Name     string
 	Count    int32
 	InvGfx   uint16
+	DescID   uint16 // itemdesc_id（S_AddItem / S_InvList 第二欄）
+	Bless    byte   // 封包 bless：3 = 未鑑定，無法分辨祝福／詛咒版本
 }
 
 // botClient 是負載模式的無頭客戶端：每連線一個收包 goroutine 獨立解密，
@@ -297,15 +299,15 @@ func (b *botClient) track(rp *ReceivedPacket) {
 	case opAddItem:
 		r := rp.NewReader()
 		objID := r.ReadD()
-		_ = r.ReadH()
+		desc := r.ReadH()
 		_ = r.ReadC()
 		_ = r.ReadC()
 		gfx := r.ReadH()
-		_ = r.ReadC()
+		bless := r.ReadC()
 		count := r.ReadD()
 		_ = r.ReadC()
 		name := r.ReadS()
-		b.setStack(objID, name, count, gfx)
+		b.setStack(objID, name, count, gfx, desc, bless)
 	case opItemCount:
 		r := rp.NewReader()
 		objID := r.ReadD()
@@ -377,11 +379,11 @@ func (b *botClient) trackInvList(rp *ReceivedPacket) {
 	defer b.mu.Unlock()
 	for i := 0; i < n && r.Remaining() > 0; i++ {
 		objID := r.ReadD()
-		_ = r.ReadH()
+		desc := r.ReadH()
 		_ = r.ReadC()
 		_ = r.ReadC()
 		gfx := r.ReadH()
-		_ = r.ReadC()
+		bless := r.ReadC()
 		count := r.ReadD()
 		_ = r.ReadC()
 		name := r.ReadS()
@@ -394,14 +396,14 @@ func (b *botClient) trackInvList(rp *ReceivedPacket) {
 		_ = r.ReadD()
 		_ = r.ReadD()
 		base := baseItemName(name)
-		b.inv[objID] = &invStack{ObjectID: objID, Name: base, Count: count, InvGfx: gfx, ItemID: b.names.lookup(base)}
+		b.inv[objID] = &invStack{ObjectID: objID, Name: base, Count: count, InvGfx: gfx, DescID: desc, Bless: bless, ItemID: b.names.lookup(base)}
 	}
 }
 
-func (b *botClient) setStack(objID int32, viewName string, count int32, gfx uint16) {
+func (b *botClient) setStack(objID int32, viewName string, count int32, gfx uint16, desc uint16, bless byte) {
 	base := baseItemName(viewName)
 	b.mu.Lock()
-	b.inv[objID] = &invStack{ObjectID: objID, Name: base, Count: count, InvGfx: gfx, ItemID: b.names.lookup(base)}
+	b.inv[objID] = &invStack{ObjectID: objID, Name: base, Count: count, InvGfx: gfx, DescID: desc, Bless: bless, ItemID: b.names.lookup(base)}
 	b.mu.Unlock()
 }
 
@@ -411,7 +413,8 @@ func (b *botClient) findStack(itemID int32) *invStack {
 	defer b.mu.Unlock()
 	for _, st := range b.inv {
 		if st.ItemID == itemID {
-			return &invStack{ObjectID: st.ObjectID, ItemID: st.ItemID, Name: st.Name, Count: st.Count, InvGfx: st.InvGfx}
+			c := *st
+			return &c
 		}
 	}
 	return nil
