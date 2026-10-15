@@ -1102,9 +1102,9 @@ func gmPolyGfx(sess *net.Session, player *world.PlayerInfo, args []string, deps 
 		}
 	}
 
-	// If already polymorphed, revert first
+	// If already polymorphed, revert first（GM 路徑不受覺醒守衛限制）
 	if target.TempCharGfx > 0 && deps.Polymorph != nil {
-		deps.Polymorph.UndoPoly(target)
+		deps.Polymorph.GMUndoPoly(target)
 	}
 
 	target.TempCharGfx = int32(gfxID)
@@ -1137,8 +1137,10 @@ func gmUndoPoly(sess *net.Session, player *world.PlayerInfo, args []string, deps
 		return
 	}
 
+	// Java 沒有 .undopoly；對應的 L1PolyMorph.undoPoly 直接呼叫沒有覺醒檢查，
+	// 只還原外觀、不停止覺醒（覺醒仍持續扣 MP）。
 	if deps.Polymorph != nil {
-		deps.Polymorph.UndoPoly(target)
+		deps.Polymorph.GMUndoPoly(target)
 	}
 	if target == player {
 		gmMsg(sess, "已解除變身")
