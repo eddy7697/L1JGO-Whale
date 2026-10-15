@@ -993,3 +993,55 @@ func TestWorldProgressLineReadsCountsOnly(t *testing.T) {
 		t.Fatalf("warmup 期間應標示 warmup: %s", run.progressLine())
 	}
 }
+
+func TestWorldHPIncreaseSequenceSurvivesLaterDamage(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	hp := func(v int32) *ReceivedPacket {
+		return buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(v); w.WriteD(800) })
+	}
+	c.packets <- hp(300)
+	time.Sleep(10 * time.Millisecond)
+	before := c.hpIncreases()
+	// 治療 +6 後立刻被打回 280：瞬時值低於施法前，但上升事件已發生
+	c.packets <- hp(306)
+	c.packets <- hp(280)
+	time.Sleep(20 * time.Millisecond)
+	if c.hpIncreases() != before+1 {
+		t.Fatalf("應記錄一次 HP 上升事件，得 %d→%d", before, c.hpIncreases())
+	}
+	cur, _, _, _ := c.vitals()
+	if cur != 280 {
+		t.Fatalf("瞬時 HP 應為 280，得 %d", cur)
+	}
+}
+
+func TestWorldLedgerMinusPlusSeparateIncidentalLoot(t *testing.T) {
+	ledger, _ := newAssetLedgerWorld("", func(time.Time) bool { return true })
+	now := time.Now()
+	ledger.record(assetEvent{At: now, Actor: 1, Role: "pve", Op: "restock", ItemID: 40308, Delta: -840})
+	ledger.record(assetEvent{At: now, Actor: 1, Role: "pve", Op: "restock", ItemID: 40308, Delta: 45}) // 擊殺金幣並行入帳
+	if ledger.minusFor("restock", 40308) != 840 || ledger.plusFor("restock", 40308) != 45 || ledger.netFor("restock", 40308) != -795 {
+		t.Fatalf("minus/plus/net 錯誤: %d %d %d", ledger.minusFor("restock", 40308), ledger.plusFor("restock", 40308), ledger.netFor("restock", 40308))
+	}
+}
+
+func TestWorldProgressLineListsTimeoutsPerOpAndRecent(t *testing.T) {
+	run := &worldRun{cfg: &loadConfig{}, m: exampleWorldManifest(), metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{},
+		events: newEventLog(10), detail: newDetailStats()}
+	run.measure = time.Now().Add(-time.Minute)
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	c.actor = &run.m.Actors[0]
+	for i := 0; i < 4; i++ {
+		run.finishOp(c, "restock", time.Now(), fmt.Errorf("等待商店清單 #%d: %w", i, errTimeout))
+	}
+	run.finishOp(c, "attack", time.Now(), fmt.Errorf("等待攻擊受理: %w", errTimeout))
+	line := run.progressLine()
+	if !strings.Contains(line, "timeouts{attack=1,restock=4}") {
+		t.Fatalf("進度列應列出各操作逾時: %s", line)
+	}
+	if !strings.Contains(line, "last_timeouts[") || !strings.Contains(line, "#3") || strings.Contains(line, "#0") {
+		t.Fatalf("最近逾時應只保留 3 筆: %s", line)
+	}
+}

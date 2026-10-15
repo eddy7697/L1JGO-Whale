@@ -49,6 +49,8 @@ type worldRun struct {
 	interrupted               atomic.Int64 // 操作期間死亡被忽略的請求
 	overweight                atomic.Int64 // 超重被 msg 110／316 拒絕
 	rejected                  atomic.Int64 // 受理後被系統訊息明確拒絕（msg 280 LOS 等）
+	recentMu                  sync.Mutex
+	recentTimeoutRing         []string // 最近 3 筆逾時（進度列用）
 	neutralMu                 sync.Mutex
 	neutralByOp               map[string]*neutralCounts // op → 不計成敗的結果分類
 	rejectedLag               map[string]*opMetrics     // op → 拒絕耗時
@@ -131,6 +133,7 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 		return
 	case errors.Is(err, errTimeout):
 		outcome, kind = outcomeTimeout, "timeout"
+		run.noteTimeout(c, op, startedAt, err.Error())
 	case errors.Is(err, errSkipped):
 		outcome, kind = outcomeError, "skipped"
 	default:
@@ -223,8 +226,63 @@ func (run *worldRun) progressLine() string {
 		phase = "warmup"
 		measured = 0
 	}
-	return fmt.Sprintf("[progress %s] measured=%.0fs ok=%d err=%d timeout=%d deaths=%d resource=%d rejected=%d lowMana=%d restocks=%d sent=%d",
+	line := fmt.Sprintf("[progress %s] measured=%.0fs ok=%d err=%d timeout=%d deaths=%d resource=%d rejected=%d lowMana=%d restocks=%d sent=%d",
 		phase, measured, success, errs, timeouts, run.restarts.Load(), run.lowResource.Load(), run.rejected.Load(), run.lowMana.Load(), run.restocks.Load(), run.sentPackets())
+	if perOp := run.timeoutsByOp(); perOp != "" {
+		line += " timeouts{" + perOp + "}"
+	}
+	if recent := run.recentTimeouts(); recent != "" {
+		line += " last_timeouts[" + recent + "]"
+	}
+	return line
+}
+
+// timeoutsByOp 列出有逾時的操作與次數（含 warmup），依名稱排序。
+func (run *worldRun) timeoutsByOp() string {
+	run.metricsMu.Lock()
+	defer run.metricsMu.Unlock()
+	names := make([]string, 0, len(run.metrics))
+	for name := range run.metrics {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var parts []string
+	for _, name := range names {
+		m := run.metrics[name]
+		m.mu.Lock()
+		n := m.timeouts + m.warmup.Timeouts
+		m.mu.Unlock()
+		if n > 0 {
+			parts = append(parts, fmt.Sprintf("%s=%d", name, n))
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// noteTimeout 把逾時寫入 3 格環形緩衝（與事件表上限無關），供進度列顯示最近幾筆。
+func (run *worldRun) noteTimeout(c *worldClient, op string, at time.Time, detail string) {
+	run.recentMu.Lock()
+	defer run.recentMu.Unlock()
+	entry := fmt.Sprintf("%s %s %s: %s", at.Format("15:04:05"), c.label, op, truncate(detail, 60))
+	if len(run.recentTimeoutRing) < 3 {
+		run.recentTimeoutRing = append(run.recentTimeoutRing, entry)
+		return
+	}
+	run.recentTimeoutRing = append(run.recentTimeoutRing[1:], entry)
+}
+
+func (run *worldRun) recentTimeouts() string {
+	run.recentMu.Lock()
+	defer run.recentMu.Unlock()
+	return strings.Join(run.recentTimeoutRing, " | ")
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }
 
 func (run *worldRun) sentPackets() int64 {
@@ -852,6 +910,29 @@ func (run *worldRun) noObserver(c *worldClient, st *actorState) (string, bool, e
 // rejectAvoidDuration：被伺服器 LOS／距離拒絕後避開同一目標的時間。
 const rejectAvoidDuration = 20 * time.Second
 
+// pveChaseRadius：PvE 追怪離出生點的最大距離；超過即回家，確保 observer（15 格）與補給商人（5 格）都在規則內。
+const pveChaseRadius = 4
+
+func (run *worldRun) avoidTarget(st *actorState, id int32) {
+	if st.avoidTargets == nil {
+		st.avoidTargets = map[int32]time.Time{}
+	}
+	st.avoidTargets[id] = time.Now().Add(rejectAvoidDuration)
+}
+
+// afterTargetTimeout：攻擊／施法對同一目標逾時（伺服器對已失效目標靜默忽略）→ 放棄鎖定並避開，
+// 逾時本身仍如實計為 timeout，不降級。
+func (run *worldRun) afterTargetTimeout(c *worldClient, st *actorState, id int32, err error) {
+	if !errors.Is(err, errTimeout) {
+		st.attackTimeouts = 0
+		return
+	}
+	st.attackTimeouts++
+	run.avoidTarget(st, id)
+	st.targetID = 0
+	run.note(c, "attack", "stale_target", fmt.Sprintf("目標 %d 攻擊逾時，放棄鎖定並避開 %s", id, rejectAvoidDuration))
+}
+
 // actorState 跨槽位的角色狀態。
 type actorState struct {
 	lastMove, lastAttack, lastCast, lastPotion time.Time
@@ -862,6 +943,8 @@ type actorState struct {
 	homeFailed                                 bool
 	restock                                    *shopState
 	restockFailed, restockWarned               bool
+	restockTimeouts                            int
+	attackTimeouts                             int                 // 同一目標連續攻擊逾時
 	avoidTargets                               map[int32]time.Time // 被明確拒絕的目標 → 避開到期時間
 	targetID                                   int32               // 鎖定中的目標（直到死亡／消失／被拒絕）
 	posUnverified                              bool                // 移動未確認後座標不可信，回家同步前禁止丟物／施法
@@ -971,6 +1054,17 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 	}
 	px, py, _ := c.position()
 	dist := chebyshev(px, py, tx, ty)
+	// 目標超過伺服器攻擊接受範圍（已知目標 > 20 格會被靜默忽略）或已離出生點太遠：放棄該目標回家，不原地重送
+	if dist > 20 || chebyshev(px, py, c.actor.X, c.actor.Y) > pveChaseRadius {
+		run.avoidTarget(st, id)
+		st.targetID = 0
+		if chebyshev(px, py, c.actor.X, c.actor.Y) > pveChaseRadius && !st.needsHomeRecovery {
+			st.needsHomeRecovery = true
+			st.homeFailed = false
+			run.note(c, "move", "resync", fmt.Sprintf("追怪離出生點 %d 格超過 %d，回家重整", chebyshev(px, py, c.actor.X, c.actor.Y), pveChaseRadius))
+		}
+		return "pve_idle", false, nil
+	}
 	useSpell := run.m.Skills.Attack != 0 && manaOK && mp >= 10
 	// 施法可在 2 格內；近戰需靠到 1 格（2 格的近戰會被判 MISS）。
 	reach := int32(1)
@@ -1016,6 +1110,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 			// 當槽改近戰，不重複失敗施法
 		} else {
 			run.finishOp(c, "cast_attack", started, err)
+			run.afterTargetTimeout(c, st, id, err)
 			st.attacks++
 			if err == nil {
 				run.hits.Add(1)
@@ -1032,6 +1127,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 	dmg, err := run.opAttack(c, id, tx, ty)
 	c.setOp("idle")
 	run.finishOp(c, "attack", started, err)
+	run.afterTargetTimeout(c, st, id, err)
 	st.attacks++
 	if err == nil {
 		if dmg == 0 {
@@ -1776,19 +1872,22 @@ func (run *worldRun) assetChecks() []assetCheck {
 	whGold := run.ledger.netFor("warehouse_deposit", it.Gold) + run.ledger.netFor("warehouse_withdraw", it.Gold) + run.ledger.netFor("warehouse_cycle", it.Gold)
 	add("warehouse_fee", it.Gold, -int64(it.WhFee)*run.withdrawals.Load(), whGold, "每次成功領出扣手續費")
 	// 3. 商店
-	add("shop_buy_gold", it.Gold, -run.shopPaid.Load(), run.ledger.netFor("shop_buy", it.Gold), "列表價＋戰爭稅 15%＋城堡稅")
-	add("shop_buy_item", it.ShopBuy, int64(it.ShopBuyQty)*run.buys.Load(), run.ledger.netFor("shop_buy", it.ShopBuy), "")
+	add("shop_buy_gold", it.Gold, run.shopPaid.Load(), run.ledger.minusFor("shop_buy", it.Gold), "列表價＋戰爭稅 15%＋城堡稅；操作期間同時入帳的掉落另見 incidental")
+	add("shop_buy_item", it.ShopBuy, int64(it.ShopBuyQty)*run.buys.Load(), run.ledger.plusFor("shop_buy", it.ShopBuy), "")
 	if it.ShopSell != 0 {
 		add("shop_sell_gold", it.Gold, run.shopEarned.Load(), run.ledger.netFor("shop_sell", it.Gold), "收購價無稅")
 		add("shop_sell_item", it.ShopSell, -int64(it.ShopSellQty)*run.sells.Load(), run.ledger.netFor("shop_sell", it.ShopSell), "")
 	}
 	// 3b. 補給購買（PvE 長測）：列表價＋稅，數量入帳
 	if it.RestockBelow > 0 {
-		add("restock_gold", it.Gold, -run.restockPaid.Load(), run.ledger.netFor("restock", it.Gold), "補給購買扣款（含稅）")
-		add("restock_item", it.HealPotion, run.restockQty.Load(), run.ledger.netFor("restock", it.HealPotion), "")
+		add("restock_gold", it.Gold, run.restockPaid.Load(), run.ledger.minusFor("restock", it.Gold), "補給購買扣款（含稅）；與補給並行入帳的擊殺金幣記在 incidental_restock_gold")
+		add("restock_item", it.HealPotion, run.restockQty.Load(), run.ledger.plusFor("restock", it.HealPotion), "")
+		// 並行入帳的掉落（例如 msg 143 擊殺金幣）如實列出，不調帳：預期即實際，只供 DB 核對對照
+		incidental := run.ledger.plusFor("restock", it.Gold)
+		add("incidental_restock_gold", it.Gold, incidental, incidental, "補給操作期間同時到達的擊殺金幣（非購買）")
 	}
 	// 4. 藥水消耗
-	add("potion_consumed", it.HealPotion, -run.potions.Load(), run.ledger.netFor("potion", it.HealPotion), "每次成功喝水 -1")
+	add("potion_consumed", it.HealPotion, run.potions.Load(), run.ledger.minusFor("potion", it.HealPotion), "每次成功喝水 -1；喝水期間同時入包的掉落藥水不計入消耗")
 	// 5. 自丟自撿淨 0
 	add("drop_pickup_roundtrip", it.HealPotion, 0, run.ledger.netFor("drop", it.HealPotion)+run.ledger.netFor("pickup", it.HealPotion), "")
 	// 6. 每位 actor：結束背包 − 起始背包 = 事件淨額（追蹤一致性）

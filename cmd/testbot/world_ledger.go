@@ -139,6 +139,26 @@ func (l *assetLedgerWorld) netFor(op string, itemID int32) int64 {
 	return 0
 }
 
+// minusFor / plusFor 分別回傳該操作期間的減少／增加總量。付款類檢查用 minus、取得類用 plus，
+// 操作期間同時入帳的擊殺掉落（例如補給時的金幣 45）不會混進付款核對，但仍完整保留在事件與彙總中。
+func (l *assetLedgerWorld) minusFor(op string, itemID int32) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if a := l.agg[assetAggKey{Op: op, ItemID: itemID}]; a != nil {
+		return a.Minus
+	}
+	return 0
+}
+
+func (l *assetLedgerWorld) plusFor(op string, itemID int32) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if a := l.agg[assetAggKey{Op: op, ItemID: itemID}]; a != nil {
+		return a.Plus
+	}
+	return 0
+}
+
 func (l *assetLedgerWorld) aggregates() []assetAgg {
 	l.mu.Lock()
 	defer l.mu.Unlock()

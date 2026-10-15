@@ -88,6 +88,7 @@ func (run *worldRun) lifecycleStep(ctx context.Context, c *worldClient, st *acto
 			st.needsPostHome = true
 			st.posUnverified = false // 權威 PutObject 已同步座標
 			st.targetID = 0
+			st.restock, st.shop, st.sell, st.wh = nil, nil, nil, nil // 傳送後 NPC 對話狀態作廢，重新對話
 		} else if !errors.Is(err, errClientClosed) {
 			st.homeFailed = true
 		}
@@ -220,6 +221,25 @@ func (run *worldRun) restockPotions(c *worldClient, st *actorState) (op string, 
 		return "restock", true, errNoAction
 	}
 	npc := run.m.Npcs[c.actor.ShopNpc]
+	// 伺服器 HandleNpcAction 要求與 NPC 同圖且 X/Y 各 <= 5 格（HandleNpcTalk 沒有此檢查，
+	// 所以對話開得起來卻永遠等不到商店清單）。不在範圍內就不送 buy：以合法回家傳送回到補給點。
+	px, py, _ := c.position()
+	c.stateMu.Lock()
+	cm := c.mapID
+	c.stateMu.Unlock()
+	if cm != npc.MapID || abs32(px-npc.X) > npcActionRange || abs32(py-npc.Y) > npcActionRange {
+		st.restock = nil // 過期的 NPC 對話狀態作廢
+		if st.needsHomeRecovery || st.homeFailed {
+			return "restock", true, errNoAction
+		}
+		if c.actor.BookmarkHome != 0 && run.m.Items.TeleportScroll != 0 && c.countOf(run.m.Items.TeleportScroll) > 0 {
+			st.needsHomeRecovery = true
+			run.note(c, "restock", "resync", fmt.Sprintf("藥水低於門檻但距補給商人 (%d,%d) 超過 %d 格，先回家再補給", abs32(px-npc.X), abs32(py-npc.Y), npcActionRange))
+			return "restock", true, errNoAction
+		}
+		run.warnResource(c, &st.restockWarned, "restock", "藥水低於門檻、離補給商人太遠且無法回家")
+		return "restock", true, errNoAction
+	}
 	if st.restock == nil {
 		id, rerr := run.resolveNpc(c, npc)
 		if rerr != nil {
@@ -251,6 +271,17 @@ func (run *worldRun) restockPotions(c *worldClient, st *actorState) (op string, 
 	err = run.opShopBuyQty(c, st.restock, npc.CastleTaxRate, qty)
 	c.setOp("idle")
 	run.finishOp(c, "restock", started, err)
+	if errors.Is(err, errTimeout) {
+		// 清單沒回來：作廢對話狀態，下一槽重新對話；連續三次逾時後改回家重試而不是原地重送
+		st.restock = nil
+		st.restockTimeouts++
+		if st.restockTimeouts >= 3 && c.actor.BookmarkHome != 0 && run.m.Items.TeleportScroll != 0 {
+			st.needsHomeRecovery = true
+			st.restockTimeouts = 0
+		}
+	} else {
+		st.restockTimeouts = 0
+	}
 	if err == nil {
 		run.restocks.Add(1)
 		run.restockQty.Add(int64(qty))
@@ -260,6 +291,16 @@ func (run *worldRun) restockPotions(c *worldClient, st *actorState) (op string, 
 		st.restockFailed = true
 	}
 	return "restock", true, err
+}
+
+// npcActionRange：伺服器 HandleNpcAction 接受的 X／Y 各自最大距離。
+const npcActionRange = 5
+
+func abs32(v int32) int32 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // weightCleanup 負重達門檻時銷毀一筆非保留戰利品；回傳是否執行了銷毀。

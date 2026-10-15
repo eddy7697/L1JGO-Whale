@@ -463,6 +463,7 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	if mpBefore <= 0 {
 		return errLowMana
 	}
+	hpSeqBefore := c.hpIncreases()
 	observerNear := run.observerInRange(c, obs)
 	mana := c.expect(predManaBelow(mpBefore))
 	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
@@ -509,17 +510,18 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 		}
 		return nil
 	}
-	// 無旁觀者：第三項證據 — HP 上升（S_HIT_POINT）或施法前已滿 HP（伺服器滿血不送 HP 更新）
+	// 無旁觀者：第三項證據 — 送出後出現一次權威 HP 上升事件（S_HIT_POINT 高於前一值），
+	// 或施法前已滿 HP（伺服器滿血不送 HP 更新）。以事件序號判定，不受之後傷害把 HP 壓回所影響。
 	if hpBefore >= maxHPBefore && maxHPBefore > 0 {
 		run.selfConfirmedHeals.Add(1)
 		return nil
 	}
 	if err := run.waitUntil(run.cfg.OpTimeout, func() bool {
 		hp, maxHP, _, _ := c.vitals()
-		return hp > hpBefore || (maxHP > 0 && hp >= maxHP)
+		return c.hpIncreases() > hpSeqBefore || (maxHP > 0 && hp >= maxHP)
 	}); err != nil {
 		hp, maxHP, _, _ := c.vitals()
-		return fmt.Errorf("無旁觀者且 MP 已扣、特效已到，但 HP 未上升（%d→%d/%d）: %w", hpBefore, hp, maxHP, err)
+		return fmt.Errorf("無旁觀者且 MP 已扣、特效已到，但沒有 HP 上升事件（%d→%d/%d）: %w", hpBefore, hp, maxHP, err)
 	}
 	run.selfConfirmedHeals.Add(1)
 	return nil

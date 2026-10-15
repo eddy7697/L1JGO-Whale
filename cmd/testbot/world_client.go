@@ -68,6 +68,7 @@ type worldClient struct {
 	equipped             map[int32]bool      // 已裝備物件 ID（S_EquipmentSlot）
 	weight242            byte                // 伺服器負重條（0..242），來自 S_OwnCharStatus 與 S_PacketBox(10)
 	attackers            map[int32]time.Time // 最近攻擊自己的 NPC → 最後一次 S_ATTACK 時間
+	hpIncreaseSeq        int64               // S_HIT_POINT 數值高於前一值的次數
 	lastOverweightAt     time.Time           // 最近收到 msg 110／316／82（超重拒絕）的時間
 	recent               []*ReceivedPacket
 	// objCount 以 objectID 追蹤背包數量，用於計算資產事件 delta。
@@ -162,7 +163,11 @@ func (c *worldClient) handle(rp *ReceivedPacket, recordAssets bool) {
 	switch rp.Opcode() {
 	case opWorldHP:
 		r := rp.NewReader()
-		c.hp, c.maxHP = r.ReadD(), r.ReadD()
+		hp, maxHP := r.ReadD(), r.ReadD()
+		if hp > c.hp {
+			c.hpIncreaseSeq++ // 權威 HP 上升事件（治療／回復），不受之後的傷害封包覆蓋
+		}
+		c.hp, c.maxHP = hp, maxHP
 	case opWorldMana:
 		r := rp.NewReader()
 		c.mp, c.maxMP = r.ReadD(), r.ReadD()
@@ -190,7 +195,19 @@ func (c *worldClient) handle(rp *ReceivedPacket, recordAssets bool) {
 			delete(c.deadNpcs, id)
 		}
 	case opWorldMapID:
+		// 伺服器在重生／傳送（含同圖）送 S_WORLD 後 Known.Reset()，不會逐一移除舊實體；
+		// 客戶端也必須丟掉舊區域的怪物／商人快照與相關暫態，等新的 PutObject 重建，
+		// 否則會鎖定早已在遠處或另一圖的舊影像而被伺服器靜默忽略。
 		c.mapID = int16(rp.NewReader().ReadH())
+		c.mu.Lock()
+		for id := range c.objects {
+			if id != c.charID {
+				delete(c.objects, id)
+			}
+		}
+		c.mu.Unlock()
+		clear(c.deadNpcs)
+		clear(c.attackers)
 	case opMoveObject:
 		// 怪物／玩家移動後更新可見物件座標，否則 nearestMob 會拿到舊位置而對空揮。
 		id, x, y, heading := parseMoveObject(rp)
@@ -345,6 +362,13 @@ func (c *worldClient) committedCount(itemID int32) int64 {
 		}
 	}
 	return total
+}
+
+// hpIncreases 回傳累計的 HP 上升事件序號。
+func (c *worldClient) hpIncreases() int64 {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.hpIncreaseSeq
 }
 
 // attackerCount 回傳最近 window 內攻擊過自己的 NPC 數（供死亡事件與集火分析）。
