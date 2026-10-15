@@ -8,6 +8,10 @@ import (
 )
 
 func spawnNpcsSafe(ws *world.State, npcTable *data.NpcTable, spawns []data.SpawnEntry, maps *data.MapDataTable, sprTable *data.SprTable, mobGroups *data.MobGroupTable, log *zap.Logger) int {
+	return spawnNpcsSafeAt(ws, npcTable, spawns, maps, sprTable, mobGroups, log, world.GameTimeNow().Seconds())
+}
+
+func spawnNpcsSafeAt(ws *world.State, npcTable *data.NpcTable, spawns []data.SpawnEntry, maps *data.MapDataTable, sprTable *data.SprTable, mobGroups *data.MobGroupTable, log *zap.Logger, gameSeconds int) int {
 	total := 0
 	for _, spawn := range spawns {
 		tmpl := npcTable.Get(spawn.NpcID)
@@ -18,20 +22,36 @@ func spawnNpcsSafe(ws *world.State, npcTable *data.NpcTable, spawns []data.Spawn
 
 		rule := npcSpawnRuleFromEntry(spawn)
 		for i := 0; i < spawn.Count; i++ {
-			x, y, ok := system.FindNpcSpawnPoint(rule, ws, maps, 0, nil)
+			x, y, ok := spawn.X, spawn.Y, false
+			inTime := spawn.Time.Includes(gameSeconds)
+			if inTime {
+				x, y, ok = system.FindNpcSpawnPoint(rule, ws, maps, 0, nil)
+			}
 			if !ok {
-				log.Warn("NPC生成失敗：找不到可通行座標",
-					zap.Int32("npc_id", spawn.NpcID),
-					zap.Int16("map_id", spawn.MapID),
-					zap.Int32("x", spawn.X),
-					zap.Int32("y", spawn.Y))
-				continue
+				if inTime {
+					log.Warn("NPC生成延後：找不到可通行座標",
+						zap.Int32("npc_id", spawn.NpcID),
+						zap.Int16("map_id", spawn.MapID),
+						zap.Int32("x", spawn.X),
+						zap.Int32("y", spawn.Y))
+				}
 			}
 
 			leader := createNpcFromTemplate(tmpl, x, y, spawn.MapID, spawn.Heading, spawn.RespawnDelay, sprTable)
+			leader.ApplyRespawnEntry(spawn)
 			system.ApplyNpcInitialHideLikeJava(leader)
 			leader.MobGroupID = spawn.MobGroupID
 			system.ApplyNpcSpawnRule(leader, rule)
+			if !ok {
+				leader.Dead, leader.HP = true, 0
+				leader.SpawnInitialPending = true
+				leader.SpawnWaitingForTime = !inTime
+				if inTime {
+					leader.RespawnTimer = 25
+				}
+				ws.AddPendingNpc(leader)
+				continue
+			}
 			ws.AddNpc(leader)
 			if maps != nil {
 				maps.SetImpassable(leader.MapID, leader.X, leader.Y, true)
@@ -63,6 +83,7 @@ func npcSpawnRuleFromEntry(spawn data.SpawnEntry) system.NpcSpawnRule {
 		LocY2:         spawn.LocY2,
 		AvoidPC:       spawn.AvoidPC,
 		RespawnScreen: spawn.RespawnScreen,
+		NearSpawn:     spawn.NearSpawn == 1,
 	}
 	if spawn.Spread == "point" {
 		rule.Count = 1
@@ -120,6 +141,7 @@ func spawnMobGroupSafe(ws *world.State, leader *world.NpcInfo, group *data.MobGr
 			mob.SpawnX = mx
 			mob.SpawnY = my
 			mob.SpawnMapID = leader.SpawnMapID
+			mob.ShowID = leader.ShowID
 
 			ws.AddNpc(mob)
 			if maps != nil {

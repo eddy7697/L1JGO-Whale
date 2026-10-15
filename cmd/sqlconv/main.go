@@ -2354,6 +2354,7 @@ func printUsage() {
 	fmt.Println("  npc       Convert npc.sql -> npc_list.yaml")
 	fmt.Println("  spawn     Convert spawnlist.sql + spawnlist_npc.sql -> spawn_list.yaml")
 	fmt.Println("  spawnjava Import authoritative L1JTW spawn tables (split SQL or l1jtw_InnoDB.sql)")
+	fmt.Println("  spawntime Import Java daily spawn time windows (split SQL or l1jtw_InnoDB.sql)")
 	fmt.Println("  drop      Convert droplist.sql -> drop_list.yaml")
 	fmt.Println("  dropitem  Convert drop_item.sql -> drop_item.yaml")
 	fmt.Println("  shop      Convert shop.sql -> shop_list.yaml")
@@ -2391,6 +2392,7 @@ func main() {
 		"npc":        convertNpc,
 		"spawn":      convertSpawn,
 		"spawnjava":  convertJavaSpawn,
+		"spawntime":  convertSpawnTimes,
 		"drop":       convertDrop,
 		"dropitem":   convertDropItem,
 		"shop":       convertShop,

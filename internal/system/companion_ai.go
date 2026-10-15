@@ -285,9 +285,7 @@ func (s *CompanionAISystem) summonAttackTarget(sum *world.SummonInfo) {
 			targetNpc.Dead = true
 			ws.NpcDied(targetNpc)
 			targetNpc.DeleteTimer = 50
-			if targetNpc.RespawnDelay > 0 {
-				targetNpc.RespawnTimer = targetNpc.RespawnDelay * 5
-			}
+			targetNpc.QueueRespawn()
 			ClearHateList(targetNpc)
 			for _, viewer := range nearby {
 				handler.SendActionGfx(viewer.Session, targetNpc.ID, 8)
@@ -831,9 +829,7 @@ func (s *CompanionAISystem) petAttackTarget(pet *world.PetInfo) {
 			targetNpc.Dead = true
 			ws.NpcDied(targetNpc)
 			targetNpc.DeleteTimer = 50
-			if targetNpc.RespawnDelay > 0 {
-				targetNpc.RespawnTimer = targetNpc.RespawnDelay * 5
-			}
+			targetNpc.QueueRespawn()
 			ClearHateList(targetNpc)
 			for _, viewer := range nearby {
 				handler.SendActionGfx(viewer.Session, targetNpc.ID, 8)

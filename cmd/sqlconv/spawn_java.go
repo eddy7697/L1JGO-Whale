@@ -81,7 +81,7 @@ func writeJavaSpawnYAML(outDir string, spawns []spawnEntryYAML) error {
 	if err != nil {
 		return err
 	}
-	header := "# L1JTW spawnlist + spawnlist_npc; regenerate with sqlconv spawnjava.\n# count=0 excluded; min/max/near_spawn retained for audit 2-5 (runtime uses respawn_delay).\n\n"
+	header := "# L1JTW spawnlist + spawnlist_npc; regenerate with sqlconv spawnjava.\n# count=0 excluded; min/max control randomized respawn; near_spawn applies to delayed spawns.\n\n"
 	f, err := os.CreateTemp(outDir, ".spawn-list-*.yaml")
 	if err != nil {
 		return err

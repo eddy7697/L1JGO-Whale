@@ -88,10 +88,12 @@ type SpawnEntry struct {
 	AvoidPC       bool   `yaml:"avoid_pc"`
 	Spread        string `yaml:"spread"` // "point"=固定座標 "area"=散佈（預設 area）
 
-	// Original Java values retained for audit 2-5; runtime still uses RespawnDelay.
+	// Java respawn delay is min + random(max-min), with an exclusive upper bound.
 	MinRespawnDelay int `yaml:"min_respawn_delay,omitempty"`
 	MaxRespawnDelay int `yaml:"max_respawn_delay,omitempty"`
 	NearSpawn       int `yaml:"near_spawn,omitempty"`
+
+	Time *SpawnTime `yaml:"-"` // joined from spawnlist_time; not persisted in spawn rows
 }
 
 type npcListFile struct {

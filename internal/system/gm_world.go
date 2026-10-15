@@ -44,17 +44,18 @@ func (s *GMCommandSystem) InsertGMSpawn(player *world.PlayerInfo, source string,
 	if source == "mob" && tmpl.Impl != "L1Monster" {
 		return 0, fmt.Errorf("指定的 NPC 不是 L1Monster 類型")
 	}
-	// Java storeSpawn 的怪物範圍為12、重生60-120秒；現有 Go spawn格式取上限。
+	// Java storeSpawn 的怪物範圍為12、重生 [60,120) 秒。
 	delay := 0
 	randomXY := int32(0)
 	if source == "mob" {
 		delay, randomXY = 120, 12
 	}
-	entry, err := s.deps.GMSpawns.Insert(data.SpawnEntry{Source: source, NpcID: npcID, MapID: player.MapID, X: player.X, Y: player.Y, Heading: player.Heading, Count: 1, RespawnDelay: delay, RandomX: randomXY, RandomY: randomXY})
+	entry, err := s.deps.GMSpawns.Insert(data.SpawnEntry{Source: source, NpcID: npcID, MapID: player.MapID, X: player.X, Y: player.Y, Heading: player.Heading, Count: 1, RespawnDelay: delay, MinRespawnDelay: delay / 2, MaxRespawnDelay: delay, RandomX: randomXY, RandomY: randomXY})
 	if err != nil {
 		return 0, err
 	}
 	npc := newRuntimeNpcFromTemplate(tmpl, entry.X, entry.Y, entry.MapID, entry.Heading, 0, entry.RespawnDelay, s.deps.SprTable)
+	npc.ApplyRespawnEntry(entry)
 	npc.SpawnBaseX, npc.SpawnBaseY, npc.SpawnCount = entry.X, entry.Y, 1
 	npc.SpawnRandomX, npc.SpawnRandomY = entry.RandomX, entry.RandomY
 	s.deps.World.AddNpc(npc)
