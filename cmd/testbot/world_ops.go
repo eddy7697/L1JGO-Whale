@@ -804,13 +804,18 @@ func parseSellList(rp *ReceivedPacket) (npcObjID int32, rows []sellListRow) {
 // opShopBuy：對話 → "buy" 取清單 → C_Result type 0 → 金幣與物品更新。
 // 實際扣款 = 列表價 + 戰爭稅 15% + 城堡稅（manifest npcs[].castle_tax_rate），不以列表價為總成本。
 func (run *worldRun) opShopBuy(c *worldClient, st *shopState, castleTaxRate int32) error {
+	return run.opShopBuyQty(c, st, castleTaxRate, run.m.Items.ShopBuyQty)
+}
+
+// opShopBuyQty 以指定數量購買（補給用）。
+func (run *worldRun) opShopBuyQty(c *worldClient, st *shopState, castleTaxRate int32, qty int32) error {
 	it := run.m.Items
 	if err := run.openNpc(c, st); err != nil {
 		return err
 	}
 	goldBefore := c.countOf(it.Gold)
 	itemBefore := c.countOf(it.ShopBuy)
-	price := shopPaymentForListPrice(it.ShopBuyPrice, it.ShopBuyQty, castleTaxRate)
+	price := shopPaymentForListPrice(it.ShopBuyPrice, qty, castleTaxRate)
 	if goldBefore < price {
 		return fmt.Errorf("%w: 金幣 %d 不足購買 %d", errSkipped, goldBefore, price)
 	}
@@ -838,15 +843,15 @@ func (run *worldRun) opShopBuy(c *worldClient, st *shopState, castleTaxRate int3
 	if row.Price != it.ShopBuyPrice {
 		return fmt.Errorf("商店列表價 %d 與 manifest shop_buy_price %d 不符", row.Price, it.ShopBuyPrice)
 	}
-	if err := c.sendBuySell(st.npcObjID, 0, row.Index, it.ShopBuyQty); err != nil {
+	if err := c.sendBuySell(st.npcObjID, 0, row.Index, qty); err != nil {
 		return err
 	}
 	err = run.waitUntil(run.cfg.OpTimeout, func() bool {
-		return c.committedCount(it.Gold) == goldBefore-price && c.committedCount(it.ShopBuy) == itemBefore+int64(it.ShopBuyQty)
+		return c.committedCount(it.Gold) == goldBefore-price && c.committedCount(it.ShopBuy) == itemBefore+int64(qty)
 	})
 	if err != nil {
 		return fmt.Errorf("購買後資產不符: 金幣 %d→%d（預期 %d）物品 %d→%d（預期 %d）: %w%s",
-			goldBefore, c.countOf(it.Gold), goldBefore-price, itemBefore, c.countOf(it.ShopBuy), itemBefore+int64(it.ShopBuyQty), err, c.recentMessages())
+			goldBefore, c.countOf(it.Gold), goldBefore-price, itemBefore, c.countOf(it.ShopBuy), itemBefore+int64(qty), err, c.recentMessages())
 	}
 	return nil
 }

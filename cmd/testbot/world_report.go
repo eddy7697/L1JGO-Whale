@@ -96,6 +96,9 @@ type worldTotals struct {
 	HomeReturns       int64 `json:"home_returns"` // 死亡重生後以卷軸回出生點次數
 	TargetLost        int64 `json:"target_lost"`  // 受理後目標已被他人擊殺（不計成功／失敗）
 	Overweight        int64 `json:"overweight"`   // 超重被 msg 110／316 拒絕（不計成功／失敗，需清理）
+	Restocks          int64 `json:"restocks"`     // 補給購買次數
+	RestockQty        int64 `json:"restock_qty"`  // 補給瓶數
+	RestockPaid       int64 `json:"restock_paid_gold"`
 }
 
 func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {

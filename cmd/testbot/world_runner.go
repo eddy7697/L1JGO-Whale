@@ -47,6 +47,8 @@ type worldRun struct {
 	destroyed, lowResource    atomic.Int64
 	interrupted               atomic.Int64 // 操作期間死亡被忽略的請求
 	overweight                atomic.Int64 // 超重被 msg 110／316 拒絕
+	restocks, restockQty      atomic.Int64 // 補給購買次數／瓶數
+	restockPaid               atomic.Int64 // 補給實際扣款（含稅）
 	detail                    *detailStats // 每 actor／每分鐘統計
 	targetLost                atomic.Int64 // 施法／攻擊受理後目標被他人擊殺
 	observerFallbacks         atomic.Int64 // observer 不在視野而改用自身證據的次數
@@ -132,6 +134,24 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 	if kind != "" {
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: kind, Detail: err.Error()})
 	}
+}
+
+// mirrorOp 把配對操作的結果也記到另一位參與者的每 actor 統計（整體 ops 只記一次，避免重複計數）。
+func (run *worldRun) mirrorOp(c *worldClient, op string, startedAt time.Time, err error) {
+	if !run.measured(startedAt) {
+		return
+	}
+	outcome := outcomeSuccess
+	switch {
+	case err == nil:
+	case errors.Is(err, errInterrupted), errors.Is(err, errTargetLost), errors.Is(err, errOverweight):
+		return
+	case errors.Is(err, errTimeout):
+		outcome = outcomeTimeout
+	default:
+		outcome = outcomeError
+	}
+	run.detail.recordOp(c, op, outcome, time.Since(startedAt), startedAt, run.measure)
 }
 
 func (run *worldRun) phase(at time.Time) string {
@@ -524,7 +544,7 @@ func (run *worldRun) recordSlot(c *worldClient, op string, scheduled, started ti
 	}
 	run.schedMu.Unlock()
 	if run.measured(scheduled) {
-		run.detail.recordSlot(c, executed, err)
+		run.detail.recordSlot(c, executed, err, started, run.measure)
 	}
 	lag := started.Sub(scheduled)
 	if lag < 0 {
@@ -645,6 +665,8 @@ type actorState struct {
 	reserved                                   map[int32]bool // 起始庫存物品 ID（不可銷毀）
 	fullWarned, potionWarned, scrollWarned     bool
 	homeFailed                                 bool
+	restock                                    *shopState
+	restockFailed, restockWarned               bool
 	needsHomeRecovery                          bool // 重生成功後且重生點≠出生點時設定，成功回家才清除
 	needsHealRecovery                          bool // 重生後先補到 recoverHPPercent
 	needsPostHome                              bool // 回家後恢復朝向／步數
@@ -671,6 +693,10 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 
 	// 負重達 45% 或格數超過起始＋slack：先以真實 C_DESTROY_ITEM 清理非保留戰利品（在補血／攻擊之前）
 	if op, done, err := run.weightCleanup(c, st); done {
+		return op, true, err
+	}
+	// 長測補給：藥水低於門檻時向商人真實購買（金額與物品變動都入帳本，op=restock）
+	if op, done, err := run.restockPotions(c, st); done {
 		return op, true, err
 	}
 
@@ -1148,6 +1174,7 @@ func (run *worldRun) tradePairLoop(ctx context.Context, a, b *worldClient) {
 		init.setOp("idle")
 		resp.setOp("idle")
 		run.finishOp(init, "trade", started, err)
+		run.mirrorOp(resp, "trade", started, err)
 		if errors.Is(err, errClientClosed) {
 			return
 		}
@@ -1218,6 +1245,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		LootDestroyed: run.destroyed.Load(), ResourceExhaustedEvents: run.lowResource.Load(),
 		Interrupted: run.interrupted.Load(), ObserverFallbacks: run.observerFallbacks.Load(), HomeReturns: run.homeReturns.Load(),
 		TargetLost: run.targetLost.Load(), Overweight: run.overweight.Load(),
+		Restocks: run.restocks.Load(), RestockQty: run.restockQty.Load(), RestockPaid: run.restockPaid.Load(),
 	}
 	r.PerActor = run.detail.actorReports()
 	r.PerMinute = run.detail.minuteReports()
@@ -1333,16 +1361,14 @@ func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons
 			reasons = append(reasons, fmt.Sprintf("%s 閒置 %d/%d 超過 %.0f%%", role, s.Idle, s.Offered, capacityMaxIdle*100))
 		}
 	}
-	run.schedMu.Lock()
 	inactive := 0
 	for _, c := range run.clients {
-		if run.actorAchieved[c.actor.Index] == 0 {
+		if run.detail.completedOf(c.actor.Index) == 0 {
 			inactive++
 		}
 	}
-	run.schedMu.Unlock()
 	if inactive > 0 {
-		reasons = append(reasons, fmt.Sprintf("%d 位 actor 整場沒有完成任何操作", inactive))
+		reasons = append(reasons, fmt.Sprintf("%d 位 actor 在正式期沒有任何真實成功操作", inactive))
 	}
 	incomplete := run.cfg.Warmup < capacityMinWarmup || time.Duration(r.MeasuredS*float64(time.Second)) < capacityMinMeasured
 	switch {
@@ -1429,6 +1455,11 @@ func (run *worldRun) assetChecks() []assetCheck {
 	if it.ShopSell != 0 {
 		add("shop_sell_gold", it.Gold, run.shopEarned.Load(), run.ledger.netFor("shop_sell", it.Gold), "收購價無稅")
 		add("shop_sell_item", it.ShopSell, -int64(it.ShopSellQty)*run.sells.Load(), run.ledger.netFor("shop_sell", it.ShopSell), "")
+	}
+	// 3b. 補給購買（PvE 長測）：列表價＋稅，數量入帳
+	if it.RestockBelow > 0 {
+		add("restock_gold", it.Gold, -run.restockPaid.Load(), run.ledger.netFor("restock", it.Gold), "補給購買扣款（含稅）")
+		add("restock_item", it.HealPotion, run.restockQty.Load(), run.ledger.netFor("restock", it.HealPotion), "")
 	}
 	// 4. 藥水消耗
 	add("potion_consumed", it.HealPotion, -run.potions.Load(), run.ledger.netFor("potion", it.HealPotion), "每次成功喝水 -1")

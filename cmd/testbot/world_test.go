@@ -328,7 +328,7 @@ func TestWorldCapacityIncompleteForShortRun(t *testing.T) {
 	m := exampleWorldManifest()
 	m.Skills.Attack = 10
 	run := &worldRun{cfg: &loadConfig{Warmup: 5 * time.Second}, m: m,
-		sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}}
+		sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats()}
 	r := &worldReport{OK: true, MeasuredS: 30, WarmupS: 5, Ops: map[string]opReport{}, SLO: map[string]sloResult{}, Schedule: map[string]schedStats{}}
 	status, pass, reasons := run.capacity(r)
 	if status != "incomplete" || pass {
@@ -348,9 +348,10 @@ func TestWorldCapacityIncompleteForShortRun(t *testing.T) {
 func TestWorldCapacityFailsOnSLOAndIdle(t *testing.T) {
 	m := exampleWorldManifest()
 	m.Skills.Attack = 0
-	run := &worldRun{cfg: &loadConfig{Warmup: capacityMinWarmup}, m: m, sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}}
+	run := &worldRun{cfg: &loadConfig{Warmup: capacityMinWarmup}, m: m, sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats()}
 	for i := range m.Actors {
-		run.actorAchieved[i] = 1
+		a := &m.Actors[i]
+		run.detail.actors[i] = &actorStat{Actor: a.Index, Role: a.Role, Completed: 1, ops: map[string]*opMetrics{}, minutes: map[int]*actorMinute{}}
 	}
 	ops := map[string]opReport{}
 	for _, name := range []string{"move", "attack", "potion", "drop", "pickup", "shop_buy", "trade", "trade_confirm",
@@ -670,12 +671,12 @@ func TestWorldDetailStatsSplitAttemptedCompleted(t *testing.T) {
 	d := newDetailStats()
 	c := newTestWorldClient(t, nil)
 	defer close(c.packets)
-	d.recordSlot(c, true, nil)
-	d.recordSlot(c, true, errTimeout)
-	d.recordSlot(c, true, fmt.Errorf("%w: x", errTargetLost))
-	d.recordSlot(c, true, fmt.Errorf("%w: y", errOverweight))
-	d.recordSlot(c, false, nil)
 	start := time.Now()
+	d.recordSlot(c, true, nil, start.Add(5*time.Second), start)
+	d.recordSlot(c, true, errTimeout, start.Add(65*time.Second), start)
+	d.recordSlot(c, true, fmt.Errorf("%w: x", errTargetLost), start.Add(66*time.Second), start)
+	d.recordSlot(c, true, fmt.Errorf("%w: y", errOverweight), start.Add(67*time.Second), start)
+	d.recordSlot(c, false, nil, start.Add(68*time.Second), start)
 	d.recordOp(c, "attack", outcomeSuccess, 30*time.Millisecond, start.Add(10*time.Second), start)
 	d.recordOp(c, "attack", outcomeSuccess, 50*time.Millisecond, start.Add(70*time.Second), start)
 	d.recordOp(c, "attack", outcomeTimeout, 5*time.Second, start.Add(71*time.Second), start)
@@ -690,8 +691,37 @@ func TestWorldDetailStatsSplitAttemptedCompleted(t *testing.T) {
 	if a.Ops["attack"].Success != 2 || a.Ops["attack"].Timeouts != 1 {
 		t.Fatalf("actor 操作摘要錯誤: %+v", a.Ops["attack"])
 	}
+	if len(a.Minutes) != 2 || a.Minutes[0].Completed != 1 || a.Minutes[1].Attempted != 3 || a.Minutes[1].Completed != 0 || a.Minutes[1].Failed != 1 {
+		t.Fatalf("每 actor 每分鐘摘要錯誤: %+v", a.Minutes)
+	}
+	if d.completedOf(0) != 1 {
+		t.Fatalf("completedOf 應為 1，得 %d", d.completedOf(0))
+	}
 	mins := d.minuteReports()["attack"]
 	if len(mins) != 2 || mins[0].Minute != 0 || mins[0].Success != 1 || mins[1].Minute != 1 || mins[1].Success != 1 || mins[1].Timeouts != 1 {
 		t.Fatalf("每分鐘摘要錯誤: %+v", mins)
+	}
+}
+
+func TestWorldManifestPveShopNpcZeroIsValidIndex(t *testing.T) {
+	m := exampleWorldManifest()
+	// pve actor 0 以 npcs[0]（merchant 70008，距離 <= 15）作補給商人：0 是合法索引，不得被當成省略
+	m.Actors[0].ShopNpc = 0
+	m.Actors[0].X, m.Actors[0].Y = 32028, 32038
+	m.Actors[1].X, m.Actors[1].Y = 32029, 32038
+	loaded, err := loadWorldManifest(writeManifest(t, m))
+	if err != nil {
+		t.Fatalf("pve shop_npc=0 應通過: %v", err)
+	}
+	if loaded.Actors[0].ShopNpc != 0 {
+		t.Fatalf("pve shop_npc 0 被改寫為 %d", loaded.Actors[0].ShopNpc)
+	}
+	if loaded.Items.RestockBelow != 20 || loaded.Items.RestockTo != 60 || loaded.Items.RestockBatch != 20 {
+		t.Fatalf("補給預設值未套用: %+v", loaded.Items)
+	}
+	// 指向倉庫 NPC 應被拒絕
+	m.Actors[0].ShopNpc = 1
+	if _, err := loadWorldManifest(writeManifest(t, m)); err == nil || !strings.Contains(err.Error(), "補給商人") {
+		t.Fatalf("pve shop_npc 指向非商人應被拒絕: %v", err)
 	}
 }

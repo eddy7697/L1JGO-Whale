@@ -84,6 +84,13 @@ type worldItems struct {
 	// LootCleanupSlack：PvE 背包格數超過「起始格數 + 此值」時，以 C_DESTROY_ITEM 真實封包
 	// 銷毀起始庫存沒有的掉落物（非保留物品），記為 destroy_loot 資產事件。預設 20。
 	LootCleanupSlack int `json:"loot_cleanup_slack,omitempty"`
+
+	// 長測補給：PvE 治癒藥水低於 RestockBelow 時，向 actor.shop_npc 的商人以真實購買補到 RestockTo
+	// （每次最多 RestockBatch 瓶，負重達 45% 即停）。金幣不足、商人不在視野、商店無貨都記 resource 事件。
+	// 預設 20 / 60 / 20；RestockBelow 為 0 時停用。
+	RestockBelow int32 `json:"restock_below"`
+	RestockTo    int32 `json:"restock_to"`
+	RestockBatch int32 `json:"restock_batch"`
 }
 
 // worldSkills 施法技能 ID（需 fixture 寫入 known_spells）。
@@ -254,6 +261,9 @@ func (m *worldManifest) applyDefaults() error {
 	}
 	setDefaultInt(&it.TeleportEvery, 400)
 	setDefaultInt(&it.LootCleanupSlack, 20)
+	setDefaultInt32(&it.RestockBelow, 20)
+	setDefaultInt32(&it.RestockTo, 60)
+	setDefaultInt32(&it.RestockBatch, 20)
 	if m.SLO == nil {
 		m.SLO = worldSLO{}
 	}
@@ -265,7 +275,9 @@ func (m *worldManifest) applyDefaults() error {
 	setDefaultInt32(&m.Skills.Heal, 1)
 	for i := range m.Actors {
 		a := &m.Actors[i]
-		if a.ShopNpc == 0 && a.Role != roleWorldNpc {
+		// shop_npc 對 npc 與 pve（補給）角色都有意義；0 是合法索引，所以只替其他角色把省略值轉為 -1。
+		// pve 不需補給商人時請明確寫 -1。
+		if a.ShopNpc == 0 && a.Role != roleWorldNpc && a.Role != roleWorldPvE {
 			a.ShopNpc = -1
 		}
 		if a.SellNpc == 0 && (a.Role != roleWorldNpc || it.ShopSell == 0) {
@@ -319,6 +331,9 @@ func (m *worldManifest) validate() error {
 	}
 	if it.ShopSell != 0 && (it.ShopSellQty <= 0 || it.ShopSellPrice <= 0) {
 		add("items.shop_sell 設定時需 shop_sell_qty / shop_sell_price > 0")
+	}
+	if it.RestockBelow > 0 && (it.RestockTo <= it.RestockBelow || it.RestockBatch <= 0 || it.ShopBuy != it.HealPotion) {
+		add("items.restock_to 須大於 restock_below、restock_batch > 0，且 shop_buy 須為治癒藥水")
 	}
 	if len(m.Actors) == 0 {
 		add("actors 不可為空")
@@ -409,6 +424,13 @@ func (m *worldManifest) validate() error {
 		case roleWorldPvE:
 			if len(m.MobTemplates) == 0 {
 				add("actors[%d] pve 角色需 mob_templates", i)
+			}
+			if a.ShopNpc >= 0 {
+				if a.ShopNpc >= len(m.Npcs) || m.Npcs[a.ShopNpc].Role != "merchant" {
+					add("actors[%d] pve 的 shop_npc（補給商人）需指向 merchant", i)
+				} else if n := m.Npcs[a.ShopNpc]; n.MapID != a.MapID || chebyshev(n.X, n.Y, a.X, a.Y) > worldObserverMaxDist {
+					add("actors[%d] 與補給商人須同圖且距離 <= %d", i, worldObserverMaxDist)
+				}
 			}
 		}
 	}

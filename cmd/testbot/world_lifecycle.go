@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -189,6 +190,61 @@ func (run *worldRun) opChangeHeading(c, obs *worldClient, heading byte) error {
 	return nil
 }
 
+// restockPotions 長測補給：藥水低於 restock_below 時向 shop_npc 商人真實購買，補到 restock_to，
+// 每槽一批（restock_batch），負重 >= 45% 即停。回傳 done=true 表示本槽已用於補給或記錄資源問題。
+func (run *worldRun) restockPotions(c *worldClient, st *actorState) (op string, done bool, err error) {
+	it := run.m.Items
+	if it.RestockBelow <= 0 || c.countOf(it.HealPotion) >= int64(it.RestockBelow) || st.restockFailed {
+		return "", false, nil
+	}
+	if c.actor.ShopNpc < 0 || c.actor.ShopNpc >= len(run.m.Npcs) {
+		run.warnResource(c, &st.restockWarned, "restock", "藥水低於門檻但 manifest 未提供 shop_npc，無法補給")
+		st.restockFailed = true
+		return "restock", true, nil
+	}
+	npc := run.m.Npcs[c.actor.ShopNpc]
+	if st.restock == nil {
+		id, rerr := run.resolveNpc(c, npc)
+		if rerr != nil {
+			run.warnResource(c, &st.restockWarned, "restock", "藥水低於門檻但補給商人不在視野: "+rerr.Error())
+			return "restock", true, nil // 下一槽再試（商人可能稍後進入視野）
+		}
+		st.restock = &shopState{npcObjID: id}
+	}
+	if c.weightPercent() >= weightCleanupPercent {
+		run.warnResource(c, &st.restockWarned, "restock", fmt.Sprintf("負重 %d%% 無法補給藥水", c.weightPercent()))
+		return "restock", true, nil
+	}
+	need := int64(it.RestockTo) - c.countOf(it.HealPotion)
+	qty := int32(need)
+	if qty > it.RestockBatch {
+		qty = it.RestockBatch
+	}
+	if qty <= 0 {
+		return "", false, nil
+	}
+	price := shopPaymentForListPrice(it.ShopBuyPrice, qty, npc.CastleTaxRate)
+	if c.countOf(it.Gold) < price {
+		run.warnResource(c, &st.restockWarned, "restock", fmt.Sprintf("金幣 %d 不足補給 %d 瓶（需 %d）", c.countOf(it.Gold), qty, price))
+		st.restockFailed = true
+		return "restock", true, nil
+	}
+	c.setOp("restock")
+	started := time.Now()
+	err = run.opShopBuyQty(c, st.restock, npc.CastleTaxRate, qty)
+	c.setOp("idle")
+	run.finishOp(c, "restock", started, err)
+	if err == nil {
+		run.restocks.Add(1)
+		run.restockQty.Add(int64(qty))
+		run.restockPaid.Add(price)
+	} else if errors.Is(err, errSkipped) || strings.Contains(err.Error(), "商店清單沒有") {
+		run.warnResource(c, &st.restockWarned, "restock", "補給失敗: "+err.Error())
+		st.restockFailed = true
+	}
+	return "restock", true, err
+}
+
 // weightCleanup 負重達門檻時銷毀一筆非保留戰利品；回傳是否執行了銷毀。
 func (run *worldRun) weightCleanup(c *worldClient, st *actorState) (string, bool, error) {
 	if c.weightPercent() < weightCleanupPercent && c.slotCount() <= st.startSlots+run.m.Items.LootCleanupSlack {
@@ -225,6 +281,15 @@ type actorStat struct {
 	Neutral   int64  `json:"neutral"`   // 死亡中斷／目標失效／超重等不計成敗
 	Idle      int64  `json:"idle"`      // 無事可做
 	ops       map[string]*opMetrics
+	minutes   map[int]*actorMinute
+}
+
+// actorMinute 每位 actor 每分鐘的槽位結果，證明整場持續活躍而非只有整體平均。
+type actorMinute struct {
+	Minute    int   `json:"minute"`
+	Attempted int64 `json:"attempted"`
+	Completed int64 `json:"completed"`
+	Failed    int64 `json:"failed"`
 }
 
 type actorOpSummary struct {
@@ -238,7 +303,8 @@ type actorOpSummary struct {
 
 type actorReport struct {
 	actorStat
-	Ops map[string]actorOpSummary `json:"ops"`
+	Ops     map[string]actorOpSummary `json:"ops"`
+	Minutes []actorMinute             `json:"minutes"`
 }
 
 type minuteSummary struct {
@@ -269,7 +335,7 @@ func newDetailStats() *detailStats {
 func (d *detailStats) actor(c *worldClient) *actorStat {
 	a := d.actors[c.actor.Index]
 	if a == nil {
-		a = &actorStat{Actor: c.actor.Index, Role: c.actor.Role, Hotspot: c.actor.Hotspot, ops: map[string]*opMetrics{}}
+		a = &actorStat{Actor: c.actor.Index, Role: c.actor.Role, Hotspot: c.actor.Hotspot, ops: map[string]*opMetrics{}, minutes: map[int]*actorMinute{}}
 		d.actors[c.actor.Index] = a
 	}
 	return a
@@ -303,23 +369,47 @@ func (d *detailStats) recordOp(c *worldClient, op string, outcome opOutcome, lat
 	mm.record(outcome, latency, true, at)
 }
 
-func (d *detailStats) recordSlot(c *worldClient, executed bool, err error) {
+func (d *detailStats) recordSlot(c *worldClient, executed bool, err error, at time.Time, measureStart time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	a := d.actor(c)
+	minute := int(at.Sub(measureStart) / time.Minute)
+	if minute < 0 {
+		minute = 0
+	}
+	am := a.minutes[minute]
+	if am == nil {
+		am = &actorMinute{Minute: minute}
+		a.minutes[minute] = am
+	}
 	switch {
 	case !executed:
 		a.Idle++
 	case err == nil:
 		a.Attempted++
 		a.Completed++
+		am.Attempted++
+		am.Completed++
 	case errors.Is(err, errInterrupted), errors.Is(err, errTargetLost), errors.Is(err, errOverweight):
 		a.Attempted++
 		a.Neutral++
+		am.Attempted++
 	default:
 		a.Attempted++
 		a.Failed++
+		am.Attempted++
+		am.Failed++
 	}
+}
+
+// completedOf 回傳 actor 在量測期的真實成功次數（供每人活躍判定）。
+func (d *detailStats) completedOf(index int) int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if a := d.actors[index]; a != nil {
+		return a.Completed
+	}
+	return 0
 }
 
 func (d *detailStats) actorReports() []actorReport {
@@ -332,6 +422,10 @@ func (d *detailStats) actorReports() []actorReport {
 			rep := m.report(0)
 			r.Ops[op] = actorOpSummary{Success: rep.Success, Errors: rep.Errors, Timeouts: rep.Timeouts, P50: rep.Latency.P50, P95: rep.Latency.P95, Max: rep.Latency.Max}
 		}
+		for _, am := range a.minutes {
+			r.Minutes = append(r.Minutes, *am)
+		}
+		sort.Slice(r.Minutes, func(i, j int) bool { return r.Minutes[i].Minute < r.Minutes[j].Minute })
 		out = append(out, r)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Actor < out[j].Actor })
