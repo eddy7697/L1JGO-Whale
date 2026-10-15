@@ -535,8 +535,9 @@ func (c *worldClient) npcDead(id int32) bool {
 }
 
 // nearestMob 在可見物件中找 gfx 屬於 mobGfx 且未死亡、最近者。
-func (c *worldClient) nearestMob(mobGfx map[uint16]bool) (id int32, x, y int32, ok bool) {
+func (c *worldClient) nearestMob(mobGfx map[uint16]bool, avoid map[int32]time.Time) (id int32, x, y int32, ok bool) {
 	px, py, _ := c.position()
+	now := time.Now()
 	c.stateMu.Lock()
 	dead := make(map[int32]bool, len(c.deadNpcs))
 	for k := range c.deadNpcs {
@@ -549,6 +550,9 @@ func (c *worldClient) nearestMob(mobGfx map[uint16]bool) (id int32, x, y int32, 
 	for oid, obj := range c.objects {
 		if !mobGfx[obj.Gfx] || dead[oid] || oid == c.charID {
 			continue
+		}
+		if until, skip := avoid[oid]; skip && now.Before(until) {
+			continue // 最近被伺服器以 LOS／距離拒絕的目標，短暫避開
 		}
 		d := int64(chebyshev(obj.X, obj.Y, px, py))
 		if d < best {

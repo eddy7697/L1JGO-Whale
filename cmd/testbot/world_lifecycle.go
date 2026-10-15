@@ -390,7 +390,7 @@ func (d *detailStats) recordSlot(c *worldClient, executed bool, err error, at ti
 		a.Completed++
 		am.Attempted++
 		am.Completed++
-	case errors.Is(err, errInterrupted), errors.Is(err, errTargetLost), errors.Is(err, errOverweight):
+	case errors.Is(err, errInterrupted), errors.Is(err, errTargetLost), errors.Is(err, errOverweight), errors.Is(err, errRejected):
 		a.Attempted++
 		a.Neutral++
 		am.Attempted++

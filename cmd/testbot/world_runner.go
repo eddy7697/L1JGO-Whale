@@ -45,15 +45,17 @@ type worldRun struct {
 	teleports, kills          atomic.Int64
 	hits, zeroDamage          atomic.Int64 // 近戰有效命中 / 無傷（MISS 或空揮）
 	destroyed, lowResource    atomic.Int64
-	interrupted               atomic.Int64 // 操作期間死亡被忽略的請求
-	overweight                atomic.Int64 // 超重被 msg 110／316 拒絕
-	restocks, restockQty      atomic.Int64 // 補給購買次數／瓶數
-	restockPaid               atomic.Int64 // 補給實際扣款（含稅）
-	detail                    *detailStats // 每 actor／每分鐘統計
-	targetLost                atomic.Int64 // 施法／攻擊受理後目標被他人擊殺
-	observerFallbacks         atomic.Int64 // observer 不在視野而改用自身證據的次數
-	homeReturns               atomic.Int64 // 死亡重生後以卷軸回家次數
-	shopPaid                  atomic.Int64 // 購買累計實際扣款
+	interrupted               atomic.Int64          // 操作期間死亡被忽略的請求
+	overweight                atomic.Int64          // 超重被 msg 110／316 拒絕
+	rejected                  atomic.Int64          // 受理後被系統訊息明確拒絕（msg 280 LOS 等）
+	rejectedLag               map[string]*opMetrics // op → 拒絕耗時
+	restocks, restockQty      atomic.Int64          // 補給購買次數／瓶數
+	restockPaid               atomic.Int64          // 補給實際扣款（含稅）
+	detail                    *detailStats          // 每 actor／每分鐘統計
+	targetLost                atomic.Int64          // 施法／攻擊受理後目標被他人擊殺
+	observerFallbacks         atomic.Int64          // observer 不在視野而改用自身證據的次數
+	homeReturns               atomic.Int64          // 死亡重生後以卷軸回家次數
+	shopPaid                  atomic.Int64          // 購買累計實際扣款
 	shopEarned                atomic.Int64
 	disconnects               atomic.Int64
 
@@ -107,6 +109,12 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 		run.targetLost.Add(1)
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "target_lost", Detail: err.Error()})
 		return
+	case errors.Is(err, errRejected):
+		// 伺服器明確拒絕（msg 280 等）：不是成功也不是逾時，另計 rejected 並留事件（含訊息號與耗時）
+		run.rejected.Add(1)
+		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "rejected", Detail: err.Error()})
+		run.metric(run.rejectedLag, op).record(outcomeSuccess, latency, measured, startedAt)
+		return
 	case errors.Is(err, errOverweight):
 		// 伺服器以 msg 110／316 拒絕：角色超重，立刻分類並在下一槽清理戰利品，不等 5 秒逾時
 		run.overweight.Add(1)
@@ -144,7 +152,7 @@ func (run *worldRun) mirrorOp(c *worldClient, op string, startedAt time.Time, er
 	outcome := outcomeSuccess
 	switch {
 	case err == nil:
-	case errors.Is(err, errInterrupted), errors.Is(err, errTargetLost), errors.Is(err, errOverweight):
+	case errors.Is(err, errInterrupted), errors.Is(err, errTargetLost), errors.Is(err, errOverweight), errors.Is(err, errRejected):
 		return
 	case errors.Is(err, errTimeout):
 		outcome = outcomeTimeout
@@ -214,7 +222,7 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 	run := &worldRun{
 		cfg: cfg, m: m, names: names, items: itemIdx,
 		events:  newEventLog(cfg.MaxEvents),
-		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{},
+		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, rejectedLag: map[string]*opMetrics{},
 		sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats(),
 		startInv: map[int]map[int32]int64{}, startWh: map[int]map[int32]int64{}, endWh: map[int]map[int32]int64{},
 	}
@@ -657,6 +665,9 @@ func (run *worldRun) newActorState(c *worldClient) *actorState {
 	return st
 }
 
+// rejectAvoidDuration：被伺服器 LOS／距離拒絕後避開同一目標的時間。
+const rejectAvoidDuration = 20 * time.Second
+
 // actorState 跨槽位的角色狀態。
 type actorState struct {
 	lastMove, lastAttack, lastCast, lastPotion time.Time
@@ -667,9 +678,10 @@ type actorState struct {
 	homeFailed                                 bool
 	restock                                    *shopState
 	restockFailed, restockWarned               bool
-	needsHomeRecovery                          bool // 重生成功後且重生點≠出生點時設定，成功回家才清除
-	needsHealRecovery                          bool // 重生後先補到 recoverHPPercent
-	needsPostHome                              bool // 回家後恢復朝向／步數
+	avoidTargets                               map[int32]time.Time // 被明確拒絕的目標 → 避開到期時間
+	needsHomeRecovery                          bool                // 重生成功後且重生點≠出生點時設定，成功回家才清除
+	needsHealRecovery                          bool                // 重生後先補到 recoverHPPercent
+	needsPostHome                              bool                // 回家後恢復朝向／步數
 	recoverHeals                               int
 	zeroDamage                                 int64
 	cycle                                      int
@@ -750,7 +762,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 		return "pickup", true, err
 	}
 
-	id, tx, ty, found := c.nearestMob(run.m.mobGfx())
+	id, tx, ty, found := c.nearestMob(run.m.mobGfx(), st.avoidTargets)
 	if !found {
 		return "pve_idle", false, nil
 	}
@@ -784,6 +796,13 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 		started := time.Now()
 		err := run.opCastAttack(c, run.m.Skills.Attack, id, tx, ty)
 		c.setOp("idle")
+		if errors.Is(err, errRejected) {
+			// 多半是隔牆／距離的 LOS 拒絕：短暫避開該目標，改打其他可達目標或靠近再試
+			if st.avoidTargets == nil {
+				st.avoidTargets = map[int32]time.Time{}
+			}
+			st.avoidTargets[id] = time.Now().Add(rejectAvoidDuration)
+		}
 		if errors.Is(err, errLowMana) {
 			run.markLowMana(c, st, "cast_attack", mp)
 			// 當槽改近戰，不重複失敗施法
@@ -1246,7 +1265,13 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		Interrupted: run.interrupted.Load(), ObserverFallbacks: run.observerFallbacks.Load(), HomeReturns: run.homeReturns.Load(),
 		TargetLost: run.targetLost.Load(), Overweight: run.overweight.Load(),
 		Restocks: run.restocks.Load(), RestockQty: run.restockQty.Load(), RestockPaid: run.restockPaid.Load(),
+		Rejected: run.rejected.Load(),
 	}
+	run.metricsMu.Lock()
+	for name, m := range run.rejectedLag {
+		r.RejectedLatency[name] = m.report(window).Latency
+	}
+	run.metricsMu.Unlock()
 	r.PerActor = run.detail.actorReports()
 	r.PerMinute = run.detail.minuteReports()
 	if t := r.Totals; t.AttackHits+t.AttackZeroDamage > 0 && t.AttackZeroDamage*2 > t.AttackHits+t.AttackZeroDamage {
@@ -1341,6 +1366,9 @@ func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons
 	}
 	if totalOps > 0 && r.Totals.Interrupted*100 > totalOps {
 		reasons = append(reasons, fmt.Sprintf("死亡中斷 %d 次超過操作數 %d 的 1%%", r.Totals.Interrupted, totalOps))
+	}
+	if totalOps > 0 && r.Totals.Rejected*100 > totalOps {
+		reasons = append(reasons, fmt.Sprintf("明確拒絕 %d 次超過操作數 %d 的 1%%（見 events kind=rejected 與 rejected_latency）", r.Totals.Rejected, totalOps))
 	}
 	if r.Totals.Overweight > 0 {
 		reasons = append(reasons, fmt.Sprintf("超重拒絕 %d 次（msg 110／316），戰利品清理不足", r.Totals.Overweight))

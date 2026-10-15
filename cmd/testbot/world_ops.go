@@ -367,18 +367,63 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 		c.cancel(action)
 		return err
 	}
+	sentAt := time.Now()
 	if err := run.waitCastOutcome(c, mana, fail); err != nil {
 		c.cancel(action)
 		return err
 	}
-	// 目標被同伴先殺死（S_ACTION 8 / 屍體 pack）時立刻換目標，不空等逾時
-	if _, err := c.waitOrStop(action, run.cfg.OpTimeout, func() bool { return c.npcDead(targetID) }); err != nil {
-		if errors.Is(err, errStopped) {
-			return fmt.Errorf("%w: 目標 %d 已死亡", errTargetLost, targetID)
-		}
+	// MP 已扣後仍全程監看明確拒絕（例如 msg 280：伺服器 LOS／距離判定失敗），不可把拒絕當成功；
+	// 目標被同伴先殺死（S_ACTION 8 / 屍體 pack）時立刻換目標，不空等逾時。
+	_, err := run.waitActionOrReject(c, action, fail, sentAt, func() bool { return c.npcDead(targetID) })
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errStopped):
+		return fmt.Errorf("%w: 目標 %d 已死亡", errTargetLost, targetID)
+	case errors.Is(err, errRejected):
+		return fmt.Errorf("%w: 對目標 %d", err, targetID)
+	default:
 		return fmt.Errorf("MP 已扣但未收到對目標 %d 的攻擊動作: %w%s", targetID, err, c.recentMessages())
 	}
-	return nil
+}
+
+// errRejected：伺服器在受理後以系統訊息明確拒絕（msg 280 施法失敗＝LOS／距離等），不是逾時也不是成功。
+var errRejected = errors.New("伺服器明確拒絕")
+
+// waitActionOrReject 同時監看動作證據、明確拒絕訊息與 stop 條件；回傳拒絕時附上訊息號與耗時。
+func (run *worldRun) waitActionOrReject(c *worldClient, action, fail *pktWaiter, sentAt time.Time, stop func() bool) (*ReceivedPacket, error) {
+	defer c.cancel(action)
+	defer c.cancel(fail)
+	deadline := time.NewTimer(run.cfg.OpTimeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case rp, ok := <-action.ch:
+			if !ok {
+				return nil, errClientClosed
+			}
+			return rp, nil
+		case rp, ok := <-fail.ch:
+			if !ok {
+				return nil, errClientClosed
+			}
+			id, _ := parseMessageCode(rp)
+			if id == msgOverweightCast {
+				return nil, fmt.Errorf("%w: msg 316（負重 %d%%）", errOverweight, c.weightPercent())
+			}
+			return nil, fmt.Errorf("%w: msg %d 於送出後 %.0fms", errRejected, id, float64(time.Since(sentAt))/float64(time.Millisecond))
+		case <-tick.C:
+			if stop() {
+				return nil, errStopped
+			}
+		case <-deadline.C:
+			return nil, errTimeout
+		case <-c.dispatchDone:
+			return nil, errClientClosed
+		}
+	}
 }
 
 // errTargetLost：受理後目標已被他人擊殺，無攻擊動作可收；不計成功也不計失敗，另計 target_lost。
@@ -414,6 +459,7 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 		cancelAll()
 		return err
 	}
+	sentAt := time.Now()
 	if err := run.waitCastOutcome(c, mana, fail); err != nil {
 		c.cancel(self)
 		if seen != nil {
@@ -421,9 +467,15 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 		}
 		return err
 	}
-	if _, err := c.wait(self, run.cfg.OpTimeout); err != nil {
+	if _, err := run.waitActionOrReject(c, self, fail, sentAt, func() bool { return c.isDead() }); err != nil {
 		if seen != nil {
 			obs.cancel(seen)
+		}
+		if errors.Is(err, errStopped) {
+			return fmt.Errorf("%w: 施法期間死亡", errInterrupted)
+		}
+		if errors.Is(err, errRejected) {
+			return err
 		}
 		return fmt.Errorf("MP 已扣但未收到自身施法特效: %w", err)
 	}
@@ -459,18 +511,20 @@ const (
 	msgOverweightCast   uint16 = 316
 )
 
+// waitCastOutcome 等 MP 扣除或立即拒絕；成功回傳時 fail 等待者保留給呼叫端繼續監看。
 func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter) error {
 	timer := time.NewTimer(run.cfg.OpTimeout)
 	defer timer.Stop()
 	defer c.cancel(mana)
-	defer c.cancel(fail)
 	select {
 	case _, ok := <-mana.ch:
 		if !ok {
+			c.cancel(fail)
 			return errClientClosed
 		}
 		return nil
 	case rp, ok := <-fail.ch:
+		c.cancel(fail)
 		if !ok {
 			return errClientClosed
 		}
@@ -481,10 +535,12 @@ func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter) erro
 		case msgOverweightCast:
 			return fmt.Errorf("%w: 施法被 msg 316 拒絕（負重 %d%%）", errOverweight, c.weightPercent())
 		}
-		return fmt.Errorf("施法失敗 msg#%d", id)
+		return fmt.Errorf("%w: msg %d（施法受理前）", errRejected, id)
 	case <-c.dispatchDone:
+		c.cancel(fail)
 		return errClientClosed
 	case <-timer.C:
+		c.cancel(fail)
 		return fmt.Errorf("等待施法受理: %w%s", errTimeout, c.recentMessages())
 	}
 }

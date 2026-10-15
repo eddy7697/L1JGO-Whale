@@ -536,14 +536,14 @@ func TestWorldDispatcherTracksMobMovement(t *testing.T) {
 	c.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(555); w.WriteH(100); w.WriteH(100); w.WriteC(4); w.WriteH(0) })
 	time.Sleep(20 * time.Millisecond)
 	c.setPosition(100, 103, 0)
-	id, x, y, ok := c.nearestMob(map[uint16]bool{56: true})
+	id, x, y, ok := c.nearestMob(map[uint16]bool{56: true}, nil)
 	if !ok || id != 555 || x != 100 || y != 101 {
 		t.Fatalf("移動後座標未更新 id=%d (%d,%d) ok=%v", id, x, y, ok)
 	}
 	// 死亡後不再是目標
 	c.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(555); w.WriteC(actionCodeDie) })
 	time.Sleep(20 * time.Millisecond)
-	if _, _, _, ok := c.nearestMob(map[uint16]bool{56: true}); ok {
+	if _, _, _, ok := c.nearestMob(map[uint16]bool{56: true}, nil); ok {
 		t.Fatal("死亡怪物不應被選為目標")
 	}
 }
@@ -723,5 +723,62 @@ func TestWorldManifestPveShopNpcZeroIsValidIndex(t *testing.T) {
 	m.Actors[0].ShopNpc = 1
 	if _, err := loadWorldManifest(writeManifest(t, m)); err == nil || !strings.Contains(err.Error(), "補給商人") {
 		t.Fatalf("pve shop_npc 指向非商人應被拒絕: %v", err)
+	}
+}
+
+func TestWorldCastRejectedAfterManaIsNotSuccess(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	run := &worldRun{cfg: &loadConfig{OpTimeout: 2 * time.Second}}
+	action := c.expect(predAttackBy(1001, 555, 18))
+	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		// 伺服器先扣 MP（已由呼叫端消耗），再以 msg 280 拒絕（LOS）
+		c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(msgCastFailWorld); w.WriteC(0) })
+	}()
+	started := time.Now()
+	_, err := run.waitActionOrReject(c, action, fail, started, func() bool { return false })
+	if !errors.Is(err, errRejected) {
+		t.Fatalf("msg 280 應分類為 rejected: %v", err)
+	}
+	if time.Since(started) > time.Second {
+		t.Fatal("拒絕不應等到逾時")
+	}
+	if !strings.Contains(err.Error(), "msg 280") {
+		t.Fatalf("錯誤應含訊息號: %v", err)
+	}
+}
+
+func TestWorldNearestMobSkipsAvoidedTarget(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	pack := func(id int32, x int32) *ReceivedPacket {
+		return buildRaw(opPutObject, func(w *packet.Writer) {
+			w.WriteH(uint16(x))
+			w.WriteH(100)
+			w.WriteD(id)
+			w.WriteH(56)
+			w.WriteC(0)
+			w.WriteC(0)
+			w.WriteC(0)
+			w.WriteC(0)
+			w.WriteD(5)
+			w.WriteH(0)
+			w.WriteS("$59")
+		})
+	}
+	c.packets <- pack(555, 101) // 最近，但被拒絕過
+	c.packets <- pack(556, 104)
+	time.Sleep(20 * time.Millisecond)
+	c.setPosition(100, 100, 0)
+	avoid := map[int32]time.Time{555: time.Now().Add(time.Minute)}
+	id, _, _, ok := c.nearestMob(map[uint16]bool{56: true}, avoid)
+	if !ok || id != 556 {
+		t.Fatalf("應避開 555 改選 556，得 %d ok=%v", id, ok)
+	}
+	avoid[555] = time.Now().Add(-time.Second) // 到期後恢復
+	if id, _, _, _ = c.nearestMob(map[uint16]bool{56: true}, avoid); id != 555 {
+		t.Fatalf("避開到期後應回到最近目標 555，得 %d", id)
 	}
 }

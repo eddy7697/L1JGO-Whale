@@ -31,13 +31,15 @@ type worldReport struct {
 	LoginLatency latencyReport `json:"login_latency"`
 
 	// Ops 以 client 端完成時間計；Lag 為實際開始時間減理想排程時間（排程落後）。
-	Ops         map[string]opReport            `json:"ops"`
-	Lag         map[string]latencyReport       `json:"lag"`
-	ByPlacement map[string]map[string]opReport `json:"by_placement"` // hotspot / spread → op
-	Schedule    map[string]schedStats          `json:"schedule"`     // role → offered/achieved/missed/idle
-	SLO         map[string]sloResult           `json:"slo"`
-	Totals      worldTotals                    `json:"totals"`
-	Uncovered   []string                       `json:"uncovered"`
+	Ops map[string]opReport      `json:"ops"`
+	Lag map[string]latencyReport `json:"lag"`
+	// RejectedLatency：各操作從送出到收到明確拒絕的耗時（毫秒）。
+	RejectedLatency map[string]latencyReport       `json:"rejected_latency"`
+	ByPlacement     map[string]map[string]opReport `json:"by_placement"` // hotspot / spread → op
+	Schedule        map[string]schedStats          `json:"schedule"`     // role → offered/achieved/missed/idle
+	SLO             map[string]sloResult           `json:"slo"`
+	Totals          worldTotals                    `json:"totals"`
+	Uncovered       []string                       `json:"uncovered"`
 
 	AssetEventsFile string          `json:"asset_events_file"`
 	AssetEventCount int64           `json:"asset_event_count"`
@@ -99,13 +101,14 @@ type worldTotals struct {
 	Restocks          int64 `json:"restocks"`     // 補給購買次數
 	RestockQty        int64 `json:"restock_qty"`  // 補給瓶數
 	RestockPaid       int64 `json:"restock_paid_gold"`
+	Rejected          int64 `json:"rejected"` // 受理後被系統訊息明確拒絕（msg 280 LOS 等；不計成功／失敗，計入容量門檻）
 }
 
 func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {
 	r := &worldReport{
 		Scenario: "world", ServerAddr: cfg.Addr, ManifestPath: manifestPath, Clients: len(m.Actors), Roles: m.roleCounts(),
 		WarmupS: cfg.Warmup.Seconds(), DurationS: cfg.Duration.Seconds(), OpTimeoutS: cfg.OpTimeout.Seconds(), Pace: m.Pace,
-		Ops: map[string]opReport{}, Lag: map[string]latencyReport{}, ByPlacement: map[string]map[string]opReport{},
+		Ops: map[string]opReport{}, Lag: map[string]latencyReport{}, RejectedLatency: map[string]latencyReport{}, ByPlacement: map[string]map[string]opReport{},
 		Schedule: map[string]schedStats{}, SLO: map[string]sloResult{}, AssetEventsFile: eventsPath,
 	}
 	for _, a := range m.Actors {
