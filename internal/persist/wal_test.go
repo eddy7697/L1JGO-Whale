@@ -28,11 +28,8 @@ func TestWALReplayClassifiesGoldAndItemEntries(t *testing.T) {
 	}
 }
 
-func TestRecoverWALItemTransferSQLUsesPersistedObjectID(t *testing.T) {
-	if !strings.Contains(recoverWALItemTransferSQL, "obj_id = $2") {
-		t.Fatalf("WAL 物品 replay 必須使用 character_items.obj_id: %s", recoverWALItemTransferSQL)
-	}
-	if strings.Contains(recoverWALItemTransferSQL, "WHERE id = $2") {
-		t.Fatalf("WAL 物品 replay 不可使用 character_items.id: %s", recoverWALItemTransferSQL)
+func TestRecoverWALItemDeleteUsesPersistedObjectIDAndOwner(t *testing.T) {
+	if !strings.Contains(recoverWALItemDeleteSQL, "obj_id = $1 AND char_id = $2") {
+		t.Fatalf("WAL removal must match object ID and source owner: %s", recoverWALItemDeleteSQL)
 	}
 }

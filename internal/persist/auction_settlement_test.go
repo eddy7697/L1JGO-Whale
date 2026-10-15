@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/l1jgo/server/internal/world"
 )
 
 func TestAuctionPostgresRoundTrip(t *testing.T) {
@@ -45,7 +46,7 @@ func TestAuctionPostgresRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	for _, file := range []string{"001_phase1.sql", "002_items.sql", "007_clans.sql", "008_item_objid.sql", "023_auction.sql", "024_houses_extend.sql"} {
+	for _, file := range economyTestMigrations {
 		migration, err := migrations.ReadFile("migrations/" + file)
 		if err != nil {
 			t.Fatal(err)
@@ -142,7 +143,7 @@ func TestAuctionPostgresRoundTrip(t *testing.T) {
 				req.Deadline = time.Date(2026, 10, 20, 19, 0, 0, 0, time.UTC)
 			}
 			if tc.online {
-				req.SellerGold = &AuctionGold{ObjectID: 888, Count: 90037}
+				req.SellerGold = &AuctionGold{ObjectID: 888, Count: 90037, Inventory: world.NewInventory()}
 			}
 			result, err := repo.Settle(ctx, req)
 			if err != nil {
@@ -270,7 +271,7 @@ func TestAuctionPostgresRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 		exec(`INSERT INTO character_items(char_id,item_id,count,obj_id) VALUES(102,40308,300,888)`)
-		req := AuctionBid{Entry: entry, Now: now, Amount: 200, BidderID: 102, BidderName: "buyer", BidderGold: AuctionGold{ObjectID: 888, Count: 100}}
+		req := AuctionBid{Entry: entry, Now: now, Amount: 200, BidderID: 102, BidderName: "buyer", BidderGold: AuctionGold{ObjectID: 888, Count: 100, Inventory: world.NewInventory()}}
 		exec(`ALTER TABLE auction_board ADD CONSTRAINT fail_bid CHECK(price<=100)`)
 		if err := repo.Bid(ctx, req); err == nil {
 			t.Fatal("expected bid failure")

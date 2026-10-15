@@ -133,7 +133,7 @@ func (s *PersistenceSystem) savePlayers(dirtyOnly bool) error {
 			Food:        p.Food,
 		}
 		recordError("自動存檔角色失敗", s.charRepo.SaveCharacter(ctx, row))
-		recordError("自動存檔背包失敗", s.itemRepo.SaveInventory(ctx, p.CharID, p.Inv, &p.Equip))
+		recordError("自動存檔背包失敗", s.itemRepo.SavePlayerInventory(ctx, p))
 		recordError("自動存檔書籤失敗", s.charRepo.SaveBookmarks(ctx, p.Name, bookmarksToRows(p.Bookmarks)))
 		recordError("自動存檔魔法書失敗", s.charRepo.SaveKnownSpells(ctx, p.Name, p.KnownSpells))
 		if len(p.MapTimeUsed) > 0 {
@@ -156,8 +156,8 @@ func (s *PersistenceSystem) savePlayers(dirtyOnly bool) error {
 		s.log.Info("自動存檔完成", zap.Int("玩家數", count))
 	}
 
-	// Mark WAL entries as processed after successful batch save.
-	// This prevents replay of already-persisted economic transactions on crash recovery.
+	// Inventory saves already acknowledge their own WAL side atomically. This
+	// cleanup may only complete entries whose BOTH participants were saved.
 	if s.walRepo != nil && saveErr == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

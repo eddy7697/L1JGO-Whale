@@ -36,13 +36,13 @@ func (r *HouseRepo) PayTax(ctx context.Context, req HouseTaxPayment) error {
 	if !deadline.Equal(req.PreviousDeadline) || !req.Deadline.After(deadline) {
 		return fmt.Errorf("house tax deadline changed")
 	}
-	if err = replaceAuctionGold(ctx, tx, req.CharID, req.Gold); err != nil {
+	if err = saveAuctionInventory(ctx, tx, req.CharID, req.Gold); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE houses SET tax_deadline=$1 WHERE house_id=$2`, req.Deadline, req.HouseID); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	return commitEconomyTx(ctx, tx)
 }
 
 type HouseTaxForeclosure struct {
@@ -110,7 +110,7 @@ func (r *HouseRepo) Foreclose(ctx context.Context, req HouseTaxForeclosure) (Hou
 	if _, err = tx.Exec(ctx, `UPDATE clans SET has_house=0 WHERE has_house=$1`, req.HouseID); err != nil {
 		return result, err
 	}
-	if err = tx.Commit(ctx); err != nil {
+	if err = commitEconomyTx(ctx, tx); err != nil {
 		return result, err
 	}
 	result.Entry = &entry

@@ -281,8 +281,12 @@ func (s *AuctionSystem) settleEntry(ctx context.Context, entry *persist.AuctionE
 
 // auctionGoldAfter 不修改背包；DB 成功後才套用。
 func auctionGoldAfter(player *world.PlayerInfo, delta int64) (*persist.AuctionGold, error) {
+	inv, err := player.InventoryForSave()
+	if err != nil {
+		return nil, err
+	}
 	count := int64(player.Inv.GetAdena()) + delta
-	if count < 0 || count > math.MaxInt32 {
+	if count < 0 || count+int64(player.TradeGold) > math.MaxInt32 {
 		return nil, fmt.Errorf("auction gold outside supported range")
 	}
 	objID := int32(0)
@@ -292,7 +296,7 @@ func auctionGoldAfter(player *world.PlayerInfo, delta int64) (*persist.AuctionGo
 	if objID == 0 {
 		objID = world.NextItemObjID()
 	}
-	return &persist.AuctionGold{ObjectID: objID, Count: int32(count)}, nil
+	return &persist.AuctionGold{ObjectID: objID, Count: int32(count), Inventory: inv, Equipment: &player.Equip, ReservedGold: player.TradeGold}, nil
 }
 
 func (s *AuctionSystem) applyGold(player *world.PlayerInfo, snapshot persist.AuctionGold) {
