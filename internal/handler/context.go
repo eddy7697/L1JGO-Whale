@@ -211,8 +211,12 @@ type SummonManager interface {
 type PolymorphManager interface {
 	// DoPoly 將玩家變身為指定形態。cause: PolyCauseMagic(1)/PolyCauseGM(2)/PolyCauseNPC(4)。
 	DoPoly(player *world.PlayerInfo, polyID int32, durationSec int, cause int)
-	// UndoPoly 解除玩家變身，恢復原始外觀。
+	// UndoPoly 解除玩家變身，恢復原始外觀；覺醒外觀 6894 回 1384 並保留（Java PolymorphEffect.cancelEffect）。
 	UndoPoly(player *world.PlayerInfo)
+	// GMUndoPoly GM 指令解除變身：不受覺醒 1384 守衛限制，只還原外觀、不停止覺醒（Java GM 路徑無覺醒檢查）。
+	GMUndoPoly(player *world.PlayerInfo)
+	// UndoAwakePoly 覺醒解除時還原外觀；玩家死亡時不送 S_ChangeShape（Java L1Awake.undoPoly）。
+	UndoAwakePoly(player *world.PlayerInfo)
 	// UsePolyScroll 處理變身卷軸使用。monsterName="" 表示取消變身。
 	UsePolyScroll(sess *net.Session, player *world.PlayerInfo, invItem *world.InvItem, monsterName string)
 	// UseDirectPolyScroll 處理使用後不開清單、直接變身的特殊卷軸。

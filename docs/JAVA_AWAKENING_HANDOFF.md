@@ -62,6 +62,25 @@ Java 可證實的瑕疵，未照搬：
 ## 五、剩餘差異
 
 - Java 變身魔杖（`C_ItemUSe:4590`）可對他人施放，覺醒目標為他人時給施術者 79。Go `usePolyMorphWand`（`item_use.go` 約 2060）原本就只允許對自己，目標為他人時直接回 79、不進 `DoPoly`；對自己施放時覺醒中由 `DoPoly` 回 1384，與 Java 一致。對他人變身未支援屬既有魔杖差異，非本任務範圍。
-- 待辦：Java `L1Awake.undoPoly` 在 `isDead()` 時只改 `tempCharGfx` 不送 `S_ChangeShape`；Go `PolymorphSystem.UndoPoly` 不分死活廣播。GM `.clearbuff` 可對死亡玩家執行，會對屍體多送一組 ChangeShape（MP 耗盡與再施放不會發生於死亡中）。`UndoPoly` 另供 67 到期／死亡清 buff 共用，調整需一併評估，故本任務未改。
 - Go `ClearAllBuffsOnDeath` 其餘 buff 的死亡清除策略（與 Java CANCELLATION 不同）不在本任務範圍，僅對覺醒加入例外。
-- Go 的 `UndoPoly` 覺醒守衛對 GM `.undopoly` 也回 1384（Java GM 指令無此檢查）。
+
+## 六、第二批：GM 邊界（分支 `codex/java-awake-gm-boundary`，基準 `c95b4fd`）
+
+Java 證據：
+- `L1Awake.undoPoly`（`model/L1Awake.java:114-121`）與 `L1PolyMorph.undoPoly`（`model/L1PolyMorph.java:344-352`）皆只在 `!isDead()` 時送 `S_ChangeShape`，死亡時只改 `tempCharGfx`。
+- Java 沒有 `.undopoly` 指令（`command/executor/` 僅 `L1Poly`、`L1AdvPoly*`）。GM `.poly`（`L1Poly` → `L1PolyMorph.doPoly(MORPH_BY_GM)`）直接呼叫 `doPoly`；`L1PolyMorph.doPoly/undoPoly` 本身沒有 `getAwakeSkillId` 檢查，1384 全在呼叫端（卷軸、NPC、套裝）。因此 GM 路徑不受覺醒守衛限制，且只改外觀、不呼叫 `L1Awake.stop`。
+
+Go 變更：
+| 檔案 | 內容 |
+|---|---|
+| `internal/system/polymorph.go` | 解除流程抽成 `undoPoly(player, broadcastShape)`；`UndoPoly` 維持 1384 守衛；新增 `GMUndoPoly`（無守衛、不停覺醒）與 `UndoAwakePoly`（死亡時不送 `S_ChangeShape`）；`DoPoly` 的覺醒守衛對 `PolyCauseGM` 放行；`applyPoly` 內部覆蓋既有變身改走原始 `undoPoly` |
+| `internal/system/skill_awake.go` | `onAwakeRemoved` 改呼叫 `UndoAwakePoly` |
+| `internal/handler/context.go` | `PolymorphManager` 介面加 `GMUndoPoly`、`UndoAwakePoly` |
+| `internal/handler/gmcommand.go` | `.undopoly` 與 `.polygfx` 覆蓋既有變身改走 `GMUndoPoly` |
+| `internal/system/skill_clan_shock_stun_test.go` | `TestSkillClanShockStunNpcCasterExistingBuffSendsJavaPacketsOnly` 固定 `rand.Seed(3)`：NPC 震暈成功率上限 90，未固定種子約一成走失敗分支不送 4434；種子 1、2、7 在目前亂數消耗順序下會命中失敗分支，3～6 命中成功分支。若日後實作改變亂數呼叫次數需重選種子 |
+
+GM `.undopoly` 語義（依 Java）：只還原外觀，覺醒狀態與每 4 秒扣 MP 照舊；之後 `L1Awake.stop`（再施放／MP 耗盡／GM 清除）因外觀已非 6894 不再改外觀，仍還原屬性。
+
+測試：`internal/system/skill_awake_gm_test.go`（GM 解除繞過守衛且覺醒續扣 MP、一般 `UndoPoly` 仍 1384、GM 來源 `DoPoly` 放行而魔法來源仍 1384、死亡／存活 GM 清除是否送 `S_ChangeShape`）、`internal/handler/gmcommand_undopoly_test.go`（實際 `HandleGMCommand` 路由 `.undopoly` 自己／他人與 `.polygfx` 皆走 `GMUndoPoly`、未變身不呼叫）。
+
+實機補充：V-18 第 7 項延伸——對死亡的覺醒玩家下 `.clearbuff`，屍體不應閃動外觀，復活後外觀為本體；對覺醒玩家下 `.undopoly`，外觀回本體但 MP 仍每 4 秒扣 8，再施放同一覺醒可解除。
