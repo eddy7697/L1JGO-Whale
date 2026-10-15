@@ -1,4 +1,5 @@
-# Validate seeding and verification only in a fresh loopback test database.
+param([ValidateSet('fixture','persistence')][string]$Suite='fixture')
+# Validate only in a fresh loopback test database.
 $ErrorActionPreference = 'Stop'
 $taskContainer = 'codex-world-fixture-' + [guid]::NewGuid().ToString('N').Substring(0,12)
 $taskPassword = [guid]::NewGuid().ToString('N')
@@ -25,7 +26,11 @@ try {
     $env:L1JGO_LOAD_DSN="postgres://fixture:${taskPassword}@127.0.0.1:${taskPort}/${taskDB}?sslmode=disable"
     Push-Location (Split-Path -Parent $PSScriptRoot)
     try {
-        go test ./cmd/loadfixture -run '^TestWorldFixturePostgres$' -count=1 -timeout 5m -v
+        if ($Suite -eq 'persistence') {
+            go test ./internal/system -run '^TestAutoSavePostgres$' -count=1 -timeout 5m -v
+        } else {
+            go test ./cmd/loadfixture -run '^TestWorldFixturePostgres$' -count=1 -timeout 5m -v
+        }
         if ($LASTEXITCODE -ne 0) { throw 'World fixture database validation failed.' }
     } finally { Pop-Location }
 } finally {
