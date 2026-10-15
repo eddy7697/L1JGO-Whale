@@ -97,21 +97,23 @@ func handleHousePay(sess *net.Session, player *world.PlayerInfo, npcObjID int32,
 }
 
 // handleHousePayFee 處理「繳稅」動作（Java: "payfee" → payFee()）。
-// 非所有者或管家不符：Java payFee 回 false、htmlid "" → 不送封包。
-// 免繳或已繳：送 agpayfee {管家名, "2000"}；金幣不足：189；系統失敗：不送。
+// Java 先設 htmldata={管家名,"2000"}、htmlid=""，payFee 成功才改為 "agpayfee"；
+// 最後 htmlid != null 一律送 S_NPCTalkReturn，因此失敗分支送 htmlid "" 的關窗封包（仍帶資料）。
+// 免繳或已繳：agpayfee；金幣不足：189 再關窗；非所有者、管家不符或系統失敗：只關窗。
 func handleHousePayFee(sess *net.Session, player *world.PlayerInfo, npcObjID int32, npcID int32, deps *Deps) bool {
-	houseID := ownedHouseByKeeper(player, npcID, deps)
-	if houseID == 0 || deps.HouseTax == nil {
-		return true
+	htmlData := []string{keeperNpcName(npcID, deps), houseTaxFee}
+	htmlID := ""
+	if houseID := ownedHouseByKeeper(player, npcID, deps); houseID != 0 && deps.HouseTax != nil {
+		switch deps.HouseTax.PayTax(player, houseID) {
+		case HouseTaxPayExempt, HouseTaxPayPaid:
+			htmlID = "agpayfee"
+		case HouseTaxPayNotEnoughAdena:
+			SendServerMessage(sess, 189) // 金幣不足
+		default:
+			// HouseTaxPayFailed：等同 Java payFee 回 false，只關窗
+		}
 	}
-	switch deps.HouseTax.PayTax(player, houseID) {
-	case HouseTaxPayExempt, HouseTaxPayPaid:
-		sendHypertextWithData(sess, npcObjID, "agpayfee", []string{keeperNpcName(npcID, deps), houseTaxFee})
-	case HouseTaxPayNotEnoughAdena:
-		SendServerMessage(sess, 189) // 金幣不足
-	default:
-		// HouseTaxPayFailed：Java payFee 回 false → htmlid "" 關窗，不送封包
-	}
+	sendHypertextWithData(sess, npcObjID, htmlID, htmlData)
 	return true
 }
 
@@ -119,7 +121,9 @@ func handleHousePayFee(sess *net.Session, player *world.PlayerInfo, npcObjID int
 // Java 不檢查施令者身分或血盟：依管家找屋，把屋範圍內（含地下室地圖）所有
 // clanId 不同於施令者的玩家傳送到該屋 tel0（倉庫）座標。
 // 施令者 clanId=0 時，其他 clanId=0 的玩家與 Java 一樣不被驅逐（0 != 0 為 false）。
-func handleHouseExpel(player *world.PlayerInfo, npcID int32, deps *Deps) bool {
+// Java 明設 htmlid=""，結尾一律送 S_NPCTalkReturn 關窗（無資料）。
+func handleHouseExpel(sess *net.Session, player *world.PlayerInfo, npcObjID int32, npcID int32, deps *Deps) bool {
+	defer sendHypertext(sess, npcObjID, "")
 	if deps.Houses == nil {
 		return true
 	}
@@ -158,8 +162,8 @@ func handleHouseExpel(player *world.PlayerInfo, npcID int32, deps *Deps) bool {
 	return true
 }
 
-// handleHouseRem 處理「移除家具」動作（Java: "rem" 分支為空，只關閉視窗）。
-// 刻意不實作家具移除；Java 權威版本身沒有任何行為。
+// handleHouseRem 處理「移除家具」動作（Java: "rem" 分支為空）。
+// Java 該分支不設 htmlid（維持初始 null），結尾不送任何封包；刻意不實作家具移除。
 func handleHouseRem() bool {
 	return true
 }

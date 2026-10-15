@@ -266,7 +266,17 @@ func TestHousePayFeeExemptAndPaidSendAgpayfee(t *testing.T) {
 	}
 }
 
-func TestHousePayFeeNotEnoughAdenaSends189(t *testing.T) {
+// assertPayFeeCloseWindow 斷言只收到 Java 失敗路徑的關窗封包：htmlid "" 帶 {管家名,"2000"}。
+func assertPayFeeCloseWindow(t *testing.T, pkts [][]byte, keeperName string, what string) {
+	t.Helper()
+	hts := parseHypertextPackets(pkts)
+	want := []string{keeperName, "2000"}
+	if len(hts) != 1 || hts[0].htmlID != "" || hts[0].objID != 999 || !equalStrings(hts[0].data, want) {
+		t.Fatalf("%s 應只送 htmlid \"\" 帶 %v 的關窗封包，實際=%+v", what, want, hts)
+	}
+}
+
+func TestHousePayFeeNotEnoughAdenaSends189ThenCloses(t *testing.T) {
 	stub := &houseTaxStub{result: HouseTaxPayNotEnoughAdena}
 	deps, _, member := newHouseTaxTestDeps(t, stub)
 	sess := newHandlerTestSession(t, 1)
@@ -276,14 +286,15 @@ func TestHousePayFeeNotEnoughAdenaSends189(t *testing.T) {
 
 	pkts := drainHandlerTestPackets(sess)
 	if ids := serverMessageIDs(pkts); len(ids) != 1 || ids[0] != 189 {
-		t.Fatalf("金幣不足應只送 189，實際=%v", ids)
+		t.Fatalf("金幣不足應送一次 189，實際=%v", ids)
 	}
-	if hts := parseHypertextPackets(pkts); len(hts) != 0 {
-		t.Fatalf("金幣不足不應送 hypertext，實際=%+v", hts)
+	assertPayFeeCloseWindow(t, pkts, "Keeper", "金幣不足")
+	if len(pkts) != 2 || pkts[0][0] != packet.S_OPCODE_MESSAGE_CODE {
+		t.Fatalf("應先送 189 再關窗，實際 %d 個封包", len(pkts))
 	}
 }
 
-func TestHousePayFeeFailedSendsNothing(t *testing.T) {
+func TestHousePayFeeFailedOnlyClosesWindow(t *testing.T) {
 	stub := &houseTaxStub{result: HouseTaxPayFailed}
 	deps, _, member := newHouseTaxTestDeps(t, stub)
 	sess := newHandlerTestSession(t, 1)
@@ -291,9 +302,11 @@ func TestHousePayFeeFailedSendsNothing(t *testing.T) {
 
 	handleHousePayFee(sess, member, 999, taxTestKeeperID, deps)
 
-	if pkts := drainHandlerTestPackets(sess); len(pkts) != 0 {
-		t.Fatalf("系統失敗不應送任何封包，實際 %d 個", len(pkts))
+	pkts := drainHandlerTestPackets(sess)
+	if len(pkts) != 1 {
+		t.Fatalf("系統失敗應只送關窗封包，實際 %d 個", len(pkts))
 	}
+	assertPayFeeCloseWindow(t, pkts, "Keeper", "系統失敗")
 	if len(stub.payCalls) != 1 {
 		t.Fatalf("仍應呼叫 PayTax 一次，實際=%v", stub.payCalls)
 	}
@@ -309,9 +322,11 @@ func TestHousePayFeeRejectsNonOwnerAndWrongKeeper(t *testing.T) {
 	sess2 := newHandlerTestSession(t, 2)
 	outsider.Session = sess2
 	handleHousePayFee(sess2, outsider, 999, taxTestKeeperID, deps)
-	if pkts := drainHandlerTestPackets(sess2); len(pkts) != 0 || len(stub.payCalls) != 0 {
-		t.Fatalf("無血盟者不應呼叫 PayTax 或收到封包，pkts=%d calls=%v", len(pkts), stub.payCalls)
+	pkts := drainHandlerTestPackets(sess2)
+	if len(pkts) != 1 || len(stub.payCalls) != 0 {
+		t.Fatalf("無血盟者不應呼叫 PayTax，pkts=%d calls=%v", len(pkts), stub.payCalls)
 	}
+	assertPayFeeCloseWindow(t, pkts, "Keeper", "無血盟者")
 
 	// 有血盟但無屋
 	other := &world.PlayerInfo{SessionID: 3, CharID: 9300, Name: "other", ClanID: 88, Inv: world.NewInventory()}
@@ -320,24 +335,30 @@ func TestHousePayFeeRejectsNonOwnerAndWrongKeeper(t *testing.T) {
 	sess3 := newHandlerTestSession(t, 3)
 	other.Session = sess3
 	handleHousePayFee(sess3, other, 999, taxTestKeeperID, deps)
-	if pkts := drainHandlerTestPackets(sess3); len(pkts) != 0 || len(stub.payCalls) != 0 {
+	pkts = drainHandlerTestPackets(sess3)
+	if len(pkts) != 1 || len(stub.payCalls) != 0 {
 		t.Fatalf("無屋血盟不應呼叫 PayTax，pkts=%d calls=%v", len(pkts), stub.payCalls)
 	}
+	assertPayFeeCloseWindow(t, pkts, "Keeper", "無屋血盟")
 
-	// 所有者但管家不符
+	// 所有者但管家不符（50531 無模板 → 名稱空字串）
 	sess1 := newHandlerTestSession(t, 1)
 	member.Session = sess1
 	handleHousePayFee(sess1, member, 999, taxTestOtherNPC, deps)
-	if pkts := drainHandlerTestPackets(sess1); len(pkts) != 0 || len(stub.payCalls) != 0 {
+	pkts = drainHandlerTestPackets(sess1)
+	if len(pkts) != 1 || len(stub.payCalls) != 0 {
 		t.Fatalf("管家不符不應呼叫 PayTax，pkts=%d calls=%v", len(pkts), stub.payCalls)
 	}
+	assertPayFeeCloseWindow(t, pkts, "", "管家不符")
 
 	// 無稅務服務
 	deps.HouseTax = nil
 	handleHousePayFee(sess1, member, 999, taxTestKeeperID, deps)
-	if pkts := drainHandlerTestPackets(sess1); len(pkts) != 0 {
-		t.Fatalf("HouseTax 未接線時不應送封包，實際 %d 個", len(pkts))
+	pkts = drainHandlerTestPackets(sess1)
+	if len(pkts) != 1 {
+		t.Fatalf("HouseTax 未接線時應只關窗，實際 %d 個", len(pkts))
 	}
+	assertPayFeeCloseWindow(t, pkts, "Keeper", "未接線")
 }
 
 // --- expel ---
@@ -386,6 +407,7 @@ func TestHouseExpelTeleportsOtherClansInsideHouseAndBasement(t *testing.T) {
 	if !handleHousekeeperAction(f.issuer.Session, f.issuer, 999, taxTestKeeperID, "expel", f.deps) {
 		t.Fatal("expel 應由管家動作處理")
 	}
+	assertExpelCloseWindow(t, f.issuer)
 
 	assertAt(t, inside, 33419, 32810, 4, "屋內外盟玩家")
 	assertAt(t, subRange, 33419, 32810, 4, "屋內無血盟玩家")
@@ -402,20 +424,31 @@ func TestHouseExpelByClanlessIssuerKeepsOtherClanless(t *testing.T) {
 	clanless := f.addPC(1, 0, 100, 100, 4)
 	clanned := f.addPC(2, 88, 100, 100, 4)
 
-	handleHouseExpel(f.issuer, taxTestKeeperID, f.deps)
+	handleHouseExpel(f.issuer.Session, f.issuer, 999, taxTestKeeperID, f.deps)
 
 	assertAt(t, clanless, 100, 100, 4, "無血盟玩家")
 	assertAt(t, clanned, 33419, 32810, 4, "有血盟玩家")
+	assertExpelCloseWindow(t, f.issuer)
 }
 
-func TestHouseExpelUnknownKeeperIsNoOp(t *testing.T) {
+func TestHouseExpelUnknownKeeperOnlyClosesWindow(t *testing.T) {
 	f := newExpelFixture(t)
 	inside := f.addPC(1, 88, 100, 100, 4)
 
-	if !handleHouseExpel(f.issuer, taxTestOtherNPC, f.deps) {
-		t.Fatal("未知管家仍應回 true 關窗")
+	if !handleHouseExpel(f.issuer.Session, f.issuer, 999, taxTestOtherNPC, f.deps) {
+		t.Fatal("未知管家仍應回 true")
 	}
 	assertAt(t, inside, 100, 100, 4, "屋內玩家")
+	assertExpelCloseWindow(t, f.issuer)
+}
+
+// assertExpelCloseWindow 斷言施令者收到 Java expel 的關窗封包（htmlid ""、無資料）且無其他 hypertext。
+func assertExpelCloseWindow(t *testing.T, issuer *world.PlayerInfo) {
+	t.Helper()
+	hts := parseHypertextPackets(drainHandlerTestPackets(issuer.Session))
+	if len(hts) != 1 || hts[0].htmlID != "" || hts[0].objID != 999 || len(hts[0].data) != 0 {
+		t.Fatalf("expel 應只送一個 htmlid \"\" 無資料的關窗封包，實際=%+v", hts)
+	}
 }
 
 // --- rem ---

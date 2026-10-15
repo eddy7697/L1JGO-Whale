@@ -97,7 +97,7 @@ func handleHousekeeperAction(sess *net.Session, player *world.PlayerInfo, npcObj
 	case "payfee":
 		return handleHousePayFee(sess, player, npcObjID, npcID, deps)
 	case "expel":
-		return handleHouseExpel(player, npcID, deps)
+		return handleHouseExpel(sess, player, npcObjID, npcID, deps)
 	case "rem":
 		return handleHouseRem()
 	default:
