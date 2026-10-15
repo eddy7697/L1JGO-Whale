@@ -215,11 +215,17 @@ func (s *SkillSystem) CancelAllBuffs(target *world.PlayerInfo) {
 }
 
 // ClearAllBuffsOnDeath implements handler.SkillManager — 死亡時清除所有 buff（含不可取消的）。
+// 例外：龍騎士覺醒（185/190/195）。Java 死亡流程（L1PcInstance.Death）不會呼叫 L1Awake.stop，
+// 覺醒屬性、awakeSkillId 與 6894 外觀皆保留，MpReductionByAwake 在 isDead 期間只跳過扣 MP，
+// 復活後繼續消耗；此處同樣保留，由 tickAwakeMP 的 Dead 檢查暫停扣 MP。
 func (s *SkillSystem) ClearAllBuffsOnDeath(target *world.PlayerInfo) {
 	if target.ActiveBuffs == nil {
 		return
 	}
 	for skillID, buff := range target.ActiveBuffs {
+		if world.IsAwakeSkill(skillID) {
+			continue
+		}
 		s.revertBuffStats(target, buff)
 		delete(target.ActiveBuffs, skillID)
 		s.cancelBuffIcon(target, skillID)
@@ -269,6 +275,9 @@ func (s *SkillSystem) GMClearAllStatuses(target *world.PlayerInfo) {
 
 			if skillID == handler.SkillShapeChange && s.deps.Polymorph != nil {
 				s.deps.Polymorph.UndoPoly(target)
+			}
+			if world.IsAwakeSkill(skillID) {
+				s.onAwakeRemoved(target, skillID)
 			}
 			if buff.SetMoveSpeed > 0 {
 				target.MoveSpeed = 0
@@ -440,6 +449,13 @@ func (s *SkillSystem) processSkill(req handler.SkillRequest) {
 	// 全域施法冷卻
 	now := time.Now()
 	if now.Before(player.SkillDelayUntil) {
+		s.failTeleportSkill(sess, skillID)
+		return
+	}
+
+	// 覺醒狀態中非覺醒技能無法使用（Java L1SkillUse.java:463-469 → S_ServerMessage 1385）
+	if awakeBlocksSkillLikeJava(player, skillID) {
+		handler.SendServerMessage(sess, skillMsgAwakeNoSkill)
 		s.failTeleportSkill(sess, skillID)
 		return
 	}

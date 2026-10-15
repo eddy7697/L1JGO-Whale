@@ -151,7 +151,9 @@ BUFF_DEFS = {
     [182] = {},                                                               -- Burning Slash（燃燒擊砍；Java 一次性 +10 + 消耗 buff，於 burningSlashDamage 處理，無 passive 屬性）
     [183] = { ac = 10 },                                                      -- Guard Brake（護衛毀滅；Java L1SkillUse2:2271-2275 cast addAc(10), L1SkillStop:669-673 stop addAc(-10), 無 DmgMod 影響）
 
-    [185] = { ac = -3, regist_sustain = 10, exclusions = {190, 195} },         -- Awaken Antharas（安塔瑞斯覺醒：AC-3, 持傷抗+10）
+    -- 龍騎士覺醒數值對齊 Java L1Awake.start()/stop()（L1JTW-Eddy model/L1Awake.java）：
+    -- 無到期時間、互斥與再施放解除由 Go skill_awake.go 處理（Java 1385 擋非覺醒技能，故不需 exclusions）。
+    [185] = { max_hp = 127, ac = -12 },                                        -- Awaken Antharas（安塔瑞斯覺醒：addMaxHp(127), addAc(-12)）
     [186] = { brave_speed = 1,
               exclusions = {52, 101, 150, 155, 1000, 1016} },                -- Blood Lust（血之渴望：純勇敢速度+1，對齊 Java skillmode/BLOODLUST.java 只 setBraveSpeed(1)；exclusions 對齊 L1BuffUtil.braveStart() 清單 {52,101,150,1000,1016,155}）
     [188] = { dodge = -5 },                                                   -- Resist Fear
@@ -159,10 +161,10 @@ BUFF_DEFS = {
     -- 但 yiwei/fly skills.sql 第 189 列實際為 `岩漿之箭`（type=64 attack），沒有任何 Java 路徑會 setSkillEffect(189)，是 L1BuffUtil 的 dead code。
     -- Go yaml `[189] type=64 area=2 damage_value=45` 走 `executeSelfAreaAttackSkill` 自身 AOE 攻擊路徑（已 return 不到 applyBuffEffect），
     -- 原本的 `[189] = { ac = -5 }` 為 dead entry，移除避免誤導後續對齊。
-    [190] = { regist_freeze = 10, exclusions = {185, 195} },                  -- Awaken Fafurion（法利昂覺醒：凍結抗+10）
+    [190] = { mr = 30, fire_res = 30, water_res = 30, wind_res = 30, earth_res = 30 }, -- Awaken Fafurion（法利昂覺醒：addMr(30) + 四屬性 +30）
     [191] = {},                                                               -- Mortal Body（致命身軀：純旗標，無屬性加成；Java L1PcInstance:2776 在 receiveDamage 內 23% 機率反彈 40 傷害）
     [193] = { str = -3, intel = -3 },                                         -- 驚悚死神 HORROR_OF_DEATH（Java L1SkillUse:2290/L1SkillUse2:2277：對 PC addStr(-3)+addInt(-3)，L1SkillStop case 193 解除時 +3 還原）
-    [195] = { hit_mod = 5, regist_stun = 10, exclusions = {185, 190} },       -- Awaken Valakas（巴拉卡斯覺醒：HIT+5, 暈眩抗+10）
+    [195] = { str = 5, con = 5, dex = 5, cha = 5, intel = 5, wis = 5 },       -- Awaken Valakas（巴拉卡斯覺醒：六屬性 +5）
 
     -- ==================== Illusionist Skills (201-220) ====================
 
