@@ -136,9 +136,11 @@ func TestFindNpcRespawnPointNearSpawnSkipsBlockedAndOccupiedTiles(t *testing.T) 
 	for i := 0; i < 10; i++ {
 		x, y, ok := FindNpcRespawnPoint(rule, ws, maps, 0, 0, rng)
 		if !ok {
-			// 40 次 randomLocation 都沒命中兩格時 Java 回傳玩家本身座標，之後 51 次皆不合格 → Go 走一般生成
+			// 40 次 randomLocation 都沒命中兩格時 Java 回傳玩家本身座標，之後 51 次皆不合格 → Go 走嚴格 fallback；
+			// (126,126) 超出區域規則的搜尋半徑，fallback 找不到合格點時必須回傳基準點且 ok=false，
+			// 不得像寬鬆路徑那樣把不可通行的基準點 (112,112) 當成功回傳
 			if x != rule.X || y != rule.Y {
-				t.Fatalf("近身候選全數不合格時應回到一般生成結果，got (%d,%d)", x, y)
+				t.Fatalf("fallback 無合格點時應回傳基準點，got (%d,%d)", x, y)
 			}
 			continue
 		}
@@ -187,5 +189,58 @@ func TestRandomLocationLikeJavaReturnsBaseWhenNothingPassable(t *testing.T) {
 		if chebyshev(x, y, 100, 100) > javaPCAroundDistance || !maps.IsPassablePoint(1, x, y) {
 			t.Fatalf("應在 30 格內的可通行點，got (%d,%d)", x, y)
 		}
+	}
+}
+
+// 牆內：同地圖無玩家且地圖上完全沒有可通行點時，near fallback 不得退回牆內座標，應回傳 ok=false 待重試。
+func TestFindNpcRespawnPointNearSpawnFallbackNeverReturnsImpassable(t *testing.T) {
+	ws := world.NewState()
+	maps := fakeSpawnMap{passable: map[[2]int32]bool{}}
+	rule := nearSpawnAreaRule
+	rng := rand.New(rand.NewSource(4))
+
+	x, y, ok := FindNpcRespawnPoint(rule, ws, maps, 0, 0, rng)
+	if ok || x != rule.X || y != rule.Y {
+		t.Fatalf("無可通行點時應回傳基準點且 ok=false，got (%d,%d) ok=%v", x, y, ok)
+	}
+	// 對照：非 near 的既有 FindNpcSpawnPoint 會以 isUsableNpcFallbackPoint 退回基準點並回 ok=true（相容行為不變）
+	plain := rule
+	plain.NearSpawn = false
+	if _, _, plainOK := FindNpcSpawnPoint(plain, ws, maps, 0, rng); !plainOK {
+		t.Fatal("既有非 near 路徑的寬鬆 fallback 行為應維持不變")
+	}
+	// 同地圖有玩家但 51 次近身候選皆不可通行時，同樣不得落牆
+	ws.AddPlayer(&world.PlayerInfo{SessionID: 1, CharID: 1001, Name: "pc", X: 112, Y: 112, MapID: 1})
+	x, y, ok = FindNpcRespawnPoint(rule, ws, maps, 0, 0, rng)
+	if ok || x != rule.X || y != rule.Y {
+		t.Fatalf("近身候選全不可通行時應回傳基準點且 ok=false，got (%d,%d) ok=%v", x, y, ok)
+	}
+}
+
+// 異 ShowID：主世界 near fallback 的 avoid_pc 不應被其他副本實例的玩家擋住；同 ShowID 玩家才會擋。
+func TestFindNpcRespawnPointNearSpawnFallbackIgnoresOtherShowPlayers(t *testing.T) {
+	ws := world.NewState()
+	// 區域只有 (112,112) 一格可通行，且位於副本玩家畫面內
+	maps := fakeSpawnMap{passable: map[[2]int32]bool{{112, 112}: true}}
+	rule := nearSpawnAreaRule
+	rule.AvoidPC = true
+	ws.AddPlayer(&world.PlayerInfo{SessionID: 1, CharID: 1001, Name: "instance", X: 113, Y: 113, MapID: 1, ShowID: 7})
+	rng := rand.New(rand.NewSource(6))
+
+	// 主世界（ShowID 0）：同地圖同 Show 無玩家 → fallback；副本玩家不算 avoid_pc
+	x, y, ok := FindNpcRespawnPoint(rule, ws, maps, 0, 0, rng)
+	if !ok || x != 112 || y != 112 {
+		t.Fatalf("異 ShowID 玩家不應阻擋主世界 near fallback，got (%d,%d) ok=%v", x, y, ok)
+	}
+	// 對照：既有非 near 路徑的 avoid_pc 看全部 ShowID（相容行為不變）
+	plain := rule
+	plain.NearSpawn = false
+	if _, _, plainOK := FindNpcSpawnPoint(plain, ws, maps, 0, rng); plainOK {
+		t.Fatal("既有非 near 路徑應仍受任意 ShowID 玩家影響")
+	}
+	// 同 ShowID 的主世界玩家在畫面內且 51 次近身候選皆落在畫面內 → avoid_pc 延後（ok=false）
+	ws.AddPlayer(&world.PlayerInfo{SessionID: 2, CharID: 1002, Name: "main", X: 113, Y: 113, MapID: 1})
+	if x, y, ok := FindNpcRespawnPoint(rule, ws, maps, 0, 0, rng); ok {
+		t.Fatalf("同 ShowID 玩家在畫面內時 near 應延後，got (%d,%d)", x, y)
 	}
 }

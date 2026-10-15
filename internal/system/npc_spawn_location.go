@@ -55,7 +55,7 @@ func FindNpcRespawnPoint(rule NpcSpawnRule, ws *world.State, maps npcSpawnMap, e
 	}
 	players := playersOnMapInShow(ws, rule.MapID, showID)
 	if len(players) == 0 {
-		return FindNpcSpawnPoint(rule, ws, maps, excludeID, rng)
+		return findNearSpawnFallbackPoint(rule, ws, maps, excludeID, showID, rng)
 	}
 	for try := 0; try < javaNearSpawnTryLimit; try++ {
 		pc := players[randIntn(rng, len(players))]
@@ -72,7 +72,63 @@ func FindNpcRespawnPoint(rule NpcSpawnRule, ws *world.State, maps npcSpawnMap, e
 		}
 		return x, y, true
 	}
-	return FindNpcSpawnPoint(rule, ws, maps, excludeID, rng)
+	return findNearSpawnFallbackPoint(rule, ws, maps, excludeID, showID, rng)
+}
+
+// findNearSpawnFallbackPoint 是 near_spawn 的一般生成路徑（同地圖無玩家，或 51 次近身候選皆不合格）。
+// 與 FindNpcSpawnPoint 走相同的候選順序（隨機 50 次 → 區域掃描 → 環狀擴散 → 基準點），
+// 但判定一律嚴格：maps 存在時必須在地圖內且可通行、格子未佔用、avoid_pc 只看同 ShowID 的玩家；
+// 沒有合格點時回傳 (rule.X, rule.Y, false) 交由呼叫端稍後重試，不會像 FindNpcSpawnPoint 的
+// isUsableNpcFallbackPoint 那樣忽略 maps 退回牆內座標，也不會被其他副本實例的玩家擋住。
+func findNearSpawnFallbackPoint(rule NpcSpawnRule, ws *world.State, maps npcSpawnMap, excludeID int32, showID int32, rng *rand.Rand) (int32, int32, bool) {
+	valid := func(x, y int32) bool {
+		return isValidNpcSpawnPointInShow(rule.MapID, x, y, ws, maps, excludeID, rule.AvoidPC, showID)
+	}
+	for i := 0; i < 50; i++ {
+		x, y := randomSpawnCandidate(rule, rng)
+		if valid(x, y) {
+			return x, y, true
+		}
+	}
+	if isAreaSpawnRule(rule) {
+		for x := rule.LocX1; x < rule.LocX2; x++ {
+			for y := rule.LocY1; y < rule.LocY2; y++ {
+				if valid(x, y) {
+					return x, y, true
+				}
+			}
+		}
+	}
+	maxRadius := spawnSearchRadius(rule)
+	for radius := int32(1); radius <= maxRadius; radius++ {
+		for _, pt := range ringCandidates(rule.X, rule.Y, radius) {
+			if valid(pt[0], pt[1]) {
+				return pt[0], pt[1], true
+			}
+		}
+	}
+	if valid(rule.X, rule.Y) {
+		return rule.X, rule.Y, true
+	}
+	return rule.X, rule.Y, false
+}
+
+// isValidNpcSpawnPointInShow 同 isValidNpcSpawnPoint，但 avoid_pc 只計入相同 ShowID 的玩家（副本隔離）。
+func isValidNpcSpawnPointInShow(mapID int16, x, y int32, ws *world.State, maps npcSpawnMap, excludeID int32, avoidPC bool, showID int32) bool {
+	if maps != nil {
+		if !maps.IsInMap(mapID, x, y) || !maps.IsPassablePoint(mapID, x, y) {
+			return false
+		}
+	}
+	if ws != nil {
+		if ws.IsOccupied(x, y, mapID, excludeID) {
+			return false
+		}
+		if avoidPC && len(ws.GetNearbyPlayersInShow(x, y, mapID, 0, showID)) > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // playersOnMapInShow 對應 Java 的 getAllPlayers() 依 mapId 篩選，另加 Go ShowID 隔離。
