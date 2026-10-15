@@ -163,6 +163,30 @@ func TestWorldFixturePostgres(t *testing.T) {
 	if err = rows.Err(); err != nil {
 		t.Fatal(err)
 	}
+	catalog, err := loadWorldPacketCatalog(o.source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objectRows, err := pool.Query(context.Background(), `SELECT char_id-10000,obj_id,item_id,count FROM character_items`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for objectRows.Next() {
+		var actor int
+		var obj worldObjectHolding
+		if err = objectRows.Scan(&actor, &obj.ObjectID, &obj.ItemID, &obj.Count); err != nil {
+			t.Fatal(err)
+		}
+		info := catalog.items.Get(obj.ItemID)
+		obj.Name, obj.Gfx, obj.Desc, obj.Bless = info.Name, uint16(info.InvGfx), uint16(info.ItemDescID), 1
+		obj.Candidates = catalog.candidates(obj)
+		obj.Ambiguous = len(obj.Candidates) > 1
+		holdings[actor].Objects = append(holdings[actor].Objects, obj)
+	}
+	objectRows.Close()
+	if err = objectRows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	report, err := json.Marshal(map[string]any{"scenario": "world", "clients": 100, "holdings": holdings, "asset_checks": []map[string]any{{"name": "fixture-baseline", "ok": true}}})
 	if err != nil {
 		t.Fatal(err)

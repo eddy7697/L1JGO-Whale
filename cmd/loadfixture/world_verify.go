@@ -10,16 +10,17 @@ import (
 )
 
 type worldHolding struct {
-	Actor     int             `json:"actor"`
-	Account   string          `json:"account"`
-	CharName  string          `json:"char_name"`
-	CharID    int             `json:"char_id"`
-	Role      string          `json:"role"`
-	Inventory map[int32]int64 `json:"inventory"`
-	Warehouse map[int32]int64 `json:"warehouse"`
-	StartInv  map[int32]int64 `json:"start_inventory"`
-	StartWh   map[int32]int64 `json:"start_warehouse"`
-	NetEvents map[int32]int64 `json:"net_events"`
+	Objects   []worldObjectHolding `json:"objects"`
+	Actor     int                  `json:"actor"`
+	Account   string               `json:"account"`
+	CharName  string               `json:"char_name"`
+	CharID    int                  `json:"char_id"`
+	Role      string               `json:"role"`
+	Inventory map[int32]int64      `json:"inventory"`
+	Warehouse map[int32]int64      `json:"warehouse"`
+	StartInv  map[int32]int64      `json:"start_inventory"`
+	StartWh   map[int32]int64      `json:"start_warehouse"`
+	NetEvents map[int32]int64      `json:"net_events"`
 }
 
 func sameWorldCounts(label string, got, want map[int32]int64) error {
@@ -136,6 +137,32 @@ func verifyWorldFixture(ctx context.Context, pool *pgxpool.Pool, o options) erro
 			return e
 		}
 	}
+	catalog, err := loadWorldPacketCatalog(o.source)
+	if err != nil {
+		return err
+	}
+	objects := map[int]map[int32]persistedWorldObject{}
+	rows, err := pool.Query(ctx, `SELECT char_id-10000,obj_id,item_id,count,bless,identified,equipped FROM character_items`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var actor int
+		var id int32
+		var obj persistedWorldObject
+		if err = rows.Scan(&actor, &id, &obj.ItemID, &obj.Count, &obj.Bless, &obj.Identified, &obj.Equipped); err != nil {
+			rows.Close()
+			return err
+		}
+		if objects[actor] == nil {
+			objects[actor] = map[int32]persistedWorldObject{}
+		}
+		objects[actor][id] = obj
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return err
+	}
 	seen := map[int]bool{}
 	for _, h := range report.Holdings {
 		i := h.Actor
@@ -143,10 +170,25 @@ func verifyWorldFixture(ctx context.Context, pool *pgxpool.Pool, o options) erro
 			return fmt.Errorf("holdings identity mismatch for actor%d", i)
 		}
 		seen[i] = true
+		if err = catalog.verifyObjects(i, h.Objects, objects[i], h.Inventory); err != nil {
+			return err
+		}
+		initialGroup, e := catalog.grouped(initial[i])
+		if e != nil {
+			return e
+		}
+		inventoryGroup, e := catalog.grouped(inventory[i])
+		if e != nil {
+			return e
+		}
+		warehouseGroup, e := catalog.grouped(warehouse[i])
+		if e != nil {
+			return e
+		}
 		for _, check := range []struct {
 			label     string
 			got, want map[int32]int64
-		}{{"initial", h.StartInv, initial[i]}, {"inventory", inventory[i], h.Inventory}, {"warehouse", warehouse[i], h.Warehouse}, {"initial warehouse", h.StartWh, nil}} {
+		}{{"initial", h.StartInv, initialGroup}, {"inventory", inventoryGroup, h.Inventory}, {"warehouse", warehouseGroup, h.Warehouse}, {"initial warehouse", h.StartWh, nil}} {
 			if err = sameWorldCounts(fmt.Sprintf("actor%d %s", i, check.label), check.got, check.want); err != nil {
 				return err
 			}

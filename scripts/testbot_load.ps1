@@ -9,6 +9,7 @@ param(
     [ValidateRange(0,600)][int]$WarmupSeconds = 10,
     [ValidateRange(1,60)][int]$OpTimeoutSeconds = 5,
     [ValidateRange(0,10000)][int]$MoveIntervalMilliseconds = 200,
+    [ValidateRange(200,100000)][int]$MaxEvents = 10000,
     [string]$Label = 'candidate',
     [string]$OutputRoot = '',
     [switch]$StartupOnly
@@ -129,7 +130,7 @@ try {
         return
     }
     $reportPath = Join-Path $taskRun 'bot.json'
-    $botArgs = @('-load','-addr',"127.0.0.1:$gamePort",'-clients',$Clients,'-duration',"${DurationSeconds}s",'-warmup',"${WarmupSeconds}s",'-op-timeout',"${OpTimeoutSeconds}s",'-move-interval',"${MoveIntervalMilliseconds}ms",'-scenario',$Scenario,'-account-prefix','load','-json',('"'+$reportPath+'"'))
+    $botArgs = @('-load','-addr',"127.0.0.1:$gamePort",'-clients',$Clients,'-duration',"${DurationSeconds}s",'-warmup',"${WarmupSeconds}s",'-op-timeout',"${OpTimeoutSeconds}s",'-move-interval',"${MoveIntervalMilliseconds}ms",'-scenario',$Scenario,'-account-prefix','load','-max-events',$MaxEvents,'-json',('"'+$reportPath+'"'))
     if ($Scenario -eq 'world') { $botArgs += @('-world-manifest',('"'+(Join-Path $taskRuntime 'world-manifest.json')+'"')) }
     $botProcess = Start-Process -FilePath $BotExe -ArgumentList $botArgs -WorkingDirectory $taskRuntime -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $taskRun 'bot.stdout.log') -RedirectStandardError (Join-Path $taskRun 'bot.stderr.log')
     # Windows PowerShell 5.1 needs the native handle retained to report ExitCode after polling.
