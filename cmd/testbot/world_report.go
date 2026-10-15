@@ -38,10 +38,12 @@ type worldReport struct {
 	// RejectedLatency：各操作從送出到收到明確拒絕的耗時（毫秒）。
 	RejectedLatency map[string]latencyReport       `json:"rejected_latency"`
 	ByPlacement     map[string]map[string]opReport `json:"by_placement"` // hotspot / spread → op
-	Schedule        map[string]schedStats          `json:"schedule"`     // role → offered/achieved/missed/idle
-	SLO             map[string]sloResult           `json:"slo"`
-	Totals          worldTotals                    `json:"totals"`
-	Uncovered       []string                       `json:"uncovered"`
+	Schedule        map[string]schedStats          `json:"schedule"`     // role → 量測期 offered/attempted/completed/missed/idle/cooldown_blocked（另有 offered_raw/missed_raw 原始時間軸）
+	// ScheduleWarmup：暖機期的同一組統計，只供對照，不計入容量門檻。
+	ScheduleWarmup map[string]schedStats `json:"schedule_warmup"`
+	SLO            map[string]sloResult  `json:"slo"`
+	Totals         worldTotals           `json:"totals"`
+	Uncovered      []string              `json:"uncovered"`
 
 	AssetEventsFile string       `json:"asset_events_file"`
 	AssetEventCount int64        `json:"asset_event_count"`
@@ -49,6 +51,9 @@ type worldReport struct {
 	AssetChecks     []assetCheck `json:"asset_checks"`
 	// UnexplainedGains：沒有掉落訊息證據的正向背包變動（前 200 筆；任何一筆都使 unexplained_asset_gains 失敗）。
 	UnexplainedGains []unexplainedGain `json:"unexplained_gains"`
+	// SlowSuccesses：量測期成功但超過該操作 p99 目標的單筆記錄（前 500 筆），含本地節流時間，供與伺服器 loop 對時。
+	SlowSuccessCount int64       `json:"slow_success_count"`
+	SlowSuccesses    []slowEvent `json:"slow_successes"`
 	// LootEvidence：已配對掉落證據（背包增額＋原始 msg 143／813）；報告保留前 2000 筆，NDJSON 事件檔以 kind=loot_evidence 保留全部。
 	LootEvidenceCount int64           `json:"loot_evidence_count"`
 	LootEvidence      []lootEvidence  `json:"loot_evidence"`
@@ -123,7 +128,7 @@ func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath 
 		Scenario: "world", ServerAddr: cfg.Addr, ManifestPath: manifestPath, Clients: len(m.Actors), Roles: m.roleCounts(),
 		WarmupS: cfg.Warmup.Seconds(), DurationS: cfg.Duration.Seconds(), OpTimeoutS: cfg.OpTimeout.Seconds(), Pace: m.Pace,
 		Ops: map[string]opReport{}, Lag: map[string]latencyReport{}, RejectedLatency: map[string]latencyReport{}, ByPlacement: map[string]map[string]opReport{},
-		Schedule: map[string]schedStats{}, SLO: map[string]sloResult{}, AssetEventsFile: eventsPath, DeathAttackers: map[string]int64{},
+		Schedule: map[string]schedStats{}, ScheduleWarmup: map[string]schedStats{}, SLO: map[string]sloResult{}, AssetEventsFile: eventsPath, DeathAttackers: map[string]int64{},
 	}
 	for _, a := range m.Actors {
 		if a.Hotspot {
@@ -151,7 +156,7 @@ func printWorldSummary(r *worldReport) {
 	sort.Strings(roles)
 	for _, k := range roles {
 		s := r.Schedule[k]
-		fmt.Printf("  role %-9s n=%-4d offered=%d attempted=%d completed=%d missed=%d idle=%d\n", k, r.Roles[k], s.Offered, s.Attempted, s.Completed, s.Missed, s.Idle)
+		fmt.Printf("  role %-9s n=%-4d offered=%d attempted=%d completed=%d missed=%d idle=%d cooldown_blocked=%d(%dms) raw_missed=%d/%d\n", k, r.Roles[k], s.Offered, s.Attempted, s.Completed, s.Missed, s.Idle, s.CooldownBlocked, s.CooldownBlockedMS, s.MissedRaw, s.OfferedRaw)
 	}
 	fmt.Printf("  登入: %d/%d 成功  p95=%.1fms p99=%.1fms\n", r.Login.Success, r.Login.Attempts, r.LoginLatency.P95, r.LoginLatency.P99)
 	for _, name := range sortedOpKeys(r.Ops) {

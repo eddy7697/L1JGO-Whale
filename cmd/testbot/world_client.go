@@ -52,11 +52,12 @@ type worldClient struct {
 	*botClient
 	actor *worldActor
 
-	sendMu    sync.Mutex
-	ppsMax    int
-	ppsSecond int64
-	ppsCount  int
-	sentTotal atomic.Int64
+	sendMu      sync.Mutex
+	ppsMax      int
+	ppsSecond   int64
+	ppsCount    int
+	sentTotal   atomic.Int64
+	throttledNs atomic.Int64 // sendPkt 本地節流累計睡眠（奈秒）
 
 	stateMu              sync.Mutex
 	waiters              map[uint64]*pktWaiter
@@ -84,8 +85,9 @@ type worldClient struct {
 	// objCount 以 objectID 追蹤背包數量，用於計算資產事件 delta。
 	objCount map[int32]invShadow
 
-	currentOp atomic.Value // string
-	ledger    *assetLedgerWorld
+	currentOp      atomic.Value // string
+	opThrottleMark atomic.Int64 // 目前操作開始時的節流累計，供 slow 事件計算本次節流時間
+	ledger         *assetLedgerWorld
 	// acquisitions：不需掉落證據的 (op, item) 正向變動（由 runner 依 manifest 設定）。
 	acquisitions map[acqKey]bool
 	autoParty    bool
@@ -737,16 +739,29 @@ func (c *worldClient) sendPkt(w *packet.Writer) error {
 			c.ppsCount++
 			break
 		}
-		time.Sleep(time.Until(time.Unix(sec+1, 0)))
+		wait := time.Until(time.Unix(sec+1, 0))
+		time.Sleep(wait)
+		c.throttledNs.Add(int64(wait)) // 本地每秒封包上限造成的等待（不是伺服器延遲）
 	}
 	c.sentTotal.Add(1)
 	return c.send(w)
 }
 
+// throttledSince 回傳自 mark 以來 sendPkt 因本地 pps 上限睡眠的總時間。
+func (c *worldClient) throttledSince(mark int64) time.Duration {
+	return time.Duration(c.throttledNs.Load() - mark)
+}
+func (c *worldClient) throttleMark() int64 { return c.throttledNs.Load() }
+
 // ---- 狀態讀取 ----
 
-func (c *worldClient) setOp(op string) { c.currentOp.Store(op) }
-func (c *worldClient) op() string      { return c.currentOp.Load().(string) }
+func (c *worldClient) setOp(op string) {
+	c.currentOp.Store(op)
+	if op != "idle" {
+		c.opThrottleMark.Store(c.throttleMark())
+	}
+}
+func (c *worldClient) op() string { return c.currentOp.Load().(string) }
 
 func (c *worldClient) position() (int32, int32, byte) {
 	c.stateMu.Lock()

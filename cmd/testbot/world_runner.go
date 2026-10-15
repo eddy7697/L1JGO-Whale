@@ -36,7 +36,8 @@ type worldRun struct {
 	loginMetrics           *opMetrics
 
 	schedMu        sync.Mutex
-	sched          map[string]*schedStats // role → 統計
+	sched          map[string]*schedStats // role → 量測期統計
+	schedWarmup    map[string]*schedStats // role → 暖機期統計（不計入容量門檻）
 	actorAchieved  map[int]int64          // actor → 實際執行次數（每人活躍核對）
 	deathAttackers map[int]int64          // 死亡時攻擊者數 → 次數
 
@@ -50,6 +51,9 @@ type worldRun struct {
 	overweight                atomic.Int64 // 超重被 msg 110／316 拒絕
 	rejected                  atomic.Int64 // 受理後被系統訊息明確拒絕（msg 280 LOS 等）
 	unmatchedLootMessages     int64        // 有掉落訊息但無對應背包變動（資訊，不影響判定）
+	slowMu                    sync.Mutex
+	slowEvents                []slowEvent
+	slowCount                 int64
 	recentMu                  sync.Mutex
 	recentTimeoutRing         []string // 最近 3 筆逾時（進度列用）
 	neutralMu                 sync.Mutex
@@ -76,8 +80,15 @@ type schedStats struct {
 	Offered   int64 `json:"offered"`   // 理想時間軸上應執行的槽位數
 	Attempted int64 `json:"attempted"` // 實際執行的操作數（含失敗）
 	Completed int64 `json:"completed"` // 成功完成的操作數
-	Missed    int64 `json:"missed"`    // 因前一操作尚未完成而略過（不追趕）
+	Missed    int64 `json:"missed"`    // 因前一操作尚未完成（服務延遲）而略過（不追趕）
 	Idle      int64 `json:"idle"`      // 執行時沒有可做的事（PvE 無目標、等待回魔）
+	// CooldownBlocked：槽位內為遵守合法遊戲冷卻（施法／近戰／喝水／步距）而等待的槽位數與總毫秒。
+	// 這是排程尊重的已知規則，不算服務延遲，不計入 Missed；原始數值保留供核對。
+	CooldownBlocked   int64 `json:"cooldown_blocked"`
+	CooldownBlockedMS int64 `json:"cooldown_blocked_ms"`
+	// OfferedRaw / MissedRaw：未扣除合法冷卻的原始理想時間軸（原本的計法），保留供核對哪些槽位是冷卻阻擋、哪些是服務落後。
+	OfferedRaw int64 `json:"offered_raw"`
+	MissedRaw  int64 `json:"missed_raw"`
 }
 
 // worldLoadConfig 由旗標填入的 world 專屬設定。
@@ -146,6 +157,9 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 	run.metric(run.metrics, op).record(outcome, latency, measured, startedAt)
 	if measured {
 		run.detail.recordOp(c, op, outcome, latency, startedAt, run.measure)
+		if err == nil {
+			run.noteSlowSuccess(c, op, startedAt, latency)
+		}
 	}
 	groupKey := "spread|" + op
 	if c.actor.Hotspot {
@@ -310,6 +324,44 @@ func (run *worldRun) sentPackets() int64 {
 	return n
 }
 
+// slowEvent：量測期成功但延遲超過該操作 p99 目標的單筆記錄，附本地節流時間，供與伺服器 loop 對時。
+type slowEvent struct {
+	At         string  `json:"at"`
+	EndAt      string  `json:"end_at"`
+	Client     string  `json:"client"`
+	Actor      int     `json:"actor"`
+	Op         string  `json:"op"`
+	ElapsedMS  float64 `json:"elapsed_ms"`
+	TargetMS   float64 `json:"p99_target_ms"`
+	ThrottleMS float64 `json:"local_throttle_ms"` // sendPkt 因每秒封包上限的睡眠，屬本地等待
+}
+
+const slowEventsKeep = 500
+
+// noteSlowSuccess 只在成功且超過 p99 目標時記錄（有上限），不影響統計與判定。
+func (run *worldRun) noteSlowSuccess(c *worldClient, op string, startedAt time.Time, latency time.Duration) {
+	target, ok := run.m.SLO[op]
+	if !ok {
+		return
+	}
+	ms := float64(latency) / float64(time.Millisecond)
+	if ms <= target[1] {
+		return
+	}
+	throttle := c.throttledSince(c.opThrottleMark.Load())
+	run.slowMu.Lock()
+	defer run.slowMu.Unlock()
+	run.slowCount++
+	if len(run.slowEvents) >= slowEventsKeep {
+		return
+	}
+	run.slowEvents = append(run.slowEvents, slowEvent{
+		At: startedAt.Format(time.RFC3339Nano), EndAt: startedAt.Add(latency).Format(time.RFC3339Nano),
+		Client: c.label, Actor: c.actor.Index, Op: op, ElapsedMS: ms, TargetMS: target[1],
+		ThrottleMS: float64(throttle) / float64(time.Millisecond),
+	})
+}
+
 // mirrorOp 把配對操作的結果也記到另一位參與者的每 actor 統計（整體 ops 只記一次，避免重複計數）。
 func (run *worldRun) mirrorOp(c *worldClient, op string, startedAt time.Time, err error) {
 	if !run.measured(startedAt) {
@@ -340,13 +392,20 @@ func (run *worldRun) note(c *worldClient, op, kind, detail string) {
 	run.events.add(loadEvent{At: now.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(now), Kind: kind, Detail: detail})
 }
 
-func (run *worldRun) stats(role string) *schedStats {
+// stats 回傳量測期的排程統計；statsAt 依槽位時間分到量測期或暖機（schedule 只含正式期）。
+func (run *worldRun) stats(role string) *schedStats { return run.statsAt(role, run.measure) }
+
+func (run *worldRun) statsAt(role string, at time.Time) *schedStats {
 	run.schedMu.Lock()
 	defer run.schedMu.Unlock()
-	s := run.sched[role]
+	table := run.sched
+	if !run.measure.IsZero() && at.Before(run.measure) {
+		table = run.schedWarmup
+	}
+	s := table[role]
 	if s == nil {
 		s = &schedStats{}
-		run.sched[role] = s
+		table[role] = s
 	}
 	return s
 }
@@ -390,7 +449,7 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 		events:  newEventLog(cfg.MaxEvents),
 		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, rejectedLag: map[string]*opMetrics{},
 		neutralByOp: map[string]*neutralCounts{},
-		sched:       map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats(),
+		sched:       map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats(),
 		startInv: map[int]map[int32]int64{}, startWh: map[int]map[int32]int64{}, endWh: map[int]map[int32]int64{},
 	}
 	run.loginMetrics = newOpMetrics(cfg.MaxSamples, 3)
@@ -651,15 +710,17 @@ func (run *worldRun) collectEndWarehouse() error {
 // ---------------------------------------------------------------
 
 type actorSchedule struct {
-	role  string
-	rng   *rand.Rand
-	think [2]int
-	next  time.Time
+	role    string
+	rng     *rand.Rand
+	think   [2]int
+	next    time.Time // 尊重合法冷卻的理想時間軸（容量判定用）
+	rawNext time.Time // 原始理想時間軸（不扣冷卻，僅供核對）
 }
 
 func (run *worldRun) newSchedule(role string, seed int64) *actorSchedule {
 	s := &actorSchedule{role: role, rng: rand.New(rand.NewSource(seed)), think: run.m.thinkRange(role)}
 	s.next = run.start.Add(s.interval())
+	s.rawNext = s.next
 	return s
 }
 
@@ -691,17 +752,42 @@ func (run *worldRun) waitSlot(ctx context.Context, s *actorSchedule) (time.Time,
 }
 
 // advance 推進理想時間軸；若前一操作完成時間已超過下一槽位，略過被錯過的槽位而不追趕。
-func (run *worldRun) advance(s *actorSchedule, finished time.Time) {
-	stats := run.stats(s.role)
+// advance 推進理想時間軸；若前一操作完成時間已超過下一槽位，略過被錯過的槽位而不追趕。
+// states 內累積的 cooldownWait 是槽位內為遵守合法冷卻而等待的時間：排程尊重它（從完成時間扣除後再判 missed），
+// 但原始等待次數與毫秒仍記錄於 CooldownBlocked，missed 只反映真正的服務延遲。
+func (run *worldRun) advance(s *actorSchedule, finished time.Time, states ...*actorState) {
+	slotAt := s.next
+	stats := run.statsAt(s.role, slotAt)
+	var blocked time.Duration
+	for _, st := range states {
+		if st != nil {
+			blocked += st.cooldownWait
+			st.cooldownWait = 0
+		}
+	}
 	interval := s.interval()
-	s.next = s.next.Add(interval)
+	run.schedMu.Lock()
+	defer run.schedMu.Unlock()
+	// 原始時間軸：不扣冷卻，完整保留原本的 offered／missed 計法
+	s.rawNext = s.rawNext.Add(interval)
+	if s.rawNext.Before(finished) {
+		missedRaw := int64(finished.Sub(s.rawNext)/interval) + 1
+		s.rawNext = s.rawNext.Add(time.Duration(missedRaw) * interval)
+		stats.MissedRaw += missedRaw
+		stats.OfferedRaw += missedRaw
+	}
+	// 尊重冷卻的時間軸：合法 not-before 讓整條時間軸往後移 blocked，而不是只放過本槽，
+	// 這樣下一槽不會落在過去而補跑；扣除後仍晚於下一槽的部分才是服務落後 → missed。
+	if blocked > 0 {
+		stats.CooldownBlocked++
+		stats.CooldownBlockedMS += int64(blocked / time.Millisecond)
+	}
+	s.next = s.next.Add(interval + blocked)
 	if s.next.Before(finished) {
 		missed := int64(finished.Sub(s.next)/interval) + 1
 		s.next = s.next.Add(time.Duration(missed) * interval)
-		run.schedMu.Lock()
 		stats.Missed += missed
 		stats.Offered += missed
-		run.schedMu.Unlock()
 	}
 }
 
@@ -712,9 +798,10 @@ func (run *worldRun) recordSlot(c *worldClient, op string, scheduled, started ti
 		// 生命週期／補給分支占用槽位但沒有送出任何封包：是 idle，不是 attempted／completed
 		executed, err = false, nil
 	}
-	stats := run.stats(c.actor.Role)
+	stats := run.statsAt(c.actor.Role, scheduled)
 	run.schedMu.Lock()
 	stats.Offered++
+	stats.OfferedRaw++
 	if executed {
 		stats.Attempted++
 		if err == nil {
@@ -737,19 +824,34 @@ func (run *worldRun) recordSlot(c *worldClient, op string, scheduled, started ti
 
 // paced 確保同類操作不快於最小間隔（合法遊戲速度）。
 func paced(ctx context.Context, last *time.Time, min time.Duration) bool {
+	ok, _ := pacedWait(ctx, last, min)
+	return ok
+}
+
+// pacedWait 等到合法冷卻結束並回傳請求時算出的合法 not-before 等待長度（不含 OS 喚醒延遲）。
+func pacedWait(ctx context.Context, last *time.Time, min time.Duration) (bool, time.Duration) {
+	var waited time.Duration
 	if !last.IsZero() {
 		if wait := time.Until(last.Add(min)); wait > 0 {
 			t := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
 				t.Stop()
-				return false
+				return false, wait
 			case <-t.C:
 			}
+			waited = wait // 只扣「已知合法 not-before」長度；OS 睡過頭或喚醒延遲仍算落後
 		}
 	}
 	*last = time.Now()
-	return ctx.Err() == nil
+	return ctx.Err() == nil, waited
+}
+
+// pace 與 paced 相同，但把合法冷卻等待累積到 cooldownWait，供 advance 從完成時間扣除。
+func (st *actorState) pace(ctx context.Context, last *time.Time, min time.Duration) bool {
+	ok, waited := pacedWait(ctx, last, min)
+	st.cooldownWait += waited
+	return ok
 }
 
 func (run *worldRun) runActors() {
@@ -824,7 +926,7 @@ func (run *worldRun) singleLoop(ctx context.Context, c *worldClient) {
 			return
 		}
 		run.recordSlot(c, op, scheduled, started, executed, err)
-		run.advance(s, time.Now())
+		run.advance(s, time.Now(), st)
 	}
 }
 
@@ -952,6 +1054,7 @@ func (run *worldRun) afterTargetTimeout(c *worldClient, st *actorState, id int32
 // actorState 跨槽位的角色狀態。
 type actorState struct {
 	lastMove, lastAttack, lastCast, lastPotion time.Time
+	cooldownWait                               time.Duration // 本槽位內為合法冷卻等待的總時間（advance 消費後歸零）
 	lowManaUntil                               time.Time
 	startSlots                                 int
 	reserved                                   map[int32]bool // 起始庫存物品 ID（不可銷毀）
@@ -963,6 +1066,7 @@ type actorState struct {
 	attackTimeouts                             int                 // 同一目標連續攻擊逾時
 	avoidTargets                               map[int32]time.Time // 被明確拒絕的目標 → 避開到期時間
 	targetID                                   int32               // 鎖定中的目標（直到死亡／消失／被拒絕）
+	pendingKill                                int32               // 上一槽攻擊後尚待確認死亡的目標
 	posUnverified                              bool                // 移動未確認後座標不可信，回家同步前禁止丟物／施法
 	needsHomeRecovery                          bool                // 重生成功後且重生點≠出生點時設定，成功回家才清除
 	needsHealRecovery                          bool                // 重生後先補到 recoverHPPercent
@@ -986,6 +1090,7 @@ type actorState struct {
 
 func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState) (string, bool, error) {
 	pace := run.m.Pace
+	run.settleKillCheck(c, st)
 
 	// 負重達 45% 或格數超過起始＋slack：先以真實 C_DESTROY_ITEM 清理非保留戰利品（在補血／攻擊之前）
 	if op, done, err := run.weightCleanup(c, st); done {
@@ -1001,7 +1106,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 	manaOK := time.Now().After(st.lowManaUntil)
 	if needHeal {
 		if run.m.Skills.Heal != 0 && manaOK && mp >= 4 {
-			if !paced(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
+			if !st.pace(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
 				return "cast_heal", false, nil
 			}
 			c.setOp("cast_heal")
@@ -1016,7 +1121,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 				return "cast_heal", true, err
 			}
 		}
-		if !paced(ctx, &st.lastPotion, time.Duration(pace.PotionIntervalMS)*time.Millisecond) {
+		if !st.pace(ctx, &st.lastPotion, time.Duration(pace.PotionIntervalMS)*time.Millisecond) {
 			return "potion", false, nil
 		}
 		if c.countOf(run.m.Items.HealPotion) == 0 {
@@ -1089,7 +1194,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 	}
 	if dist > reach {
 		// 向目標走一步（南北優先，避免走進鄰人與 NPC 格）
-		if !paced(ctx, &st.lastMove, time.Duration(pace.MoveStepMS)*time.Millisecond) {
+		if !st.pace(ctx, &st.lastMove, time.Duration(pace.MoveStepMS)*time.Millisecond) {
 			return "move", false, nil
 		}
 		heading := headingToward(px, py, tx, ty)
@@ -1107,7 +1212,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 	}
 
 	if useSpell {
-		if !paced(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
+		if !st.pace(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
 			return "cast_attack", false, nil
 		}
 		c.setOp("cast_attack")
@@ -1135,7 +1240,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 			return "cast_attack", true, err
 		}
 	}
-	if !paced(ctx, &st.lastAttack, time.Duration(pace.AttackIntervalMS)*time.Millisecond) {
+	if !st.pace(ctx, &st.lastAttack, time.Duration(pace.AttackIntervalMS)*time.Millisecond) {
 		return "attack", false, nil
 	}
 	c.setOp("attack")
@@ -1174,16 +1279,25 @@ func (run *worldRun) markLowMana(c *worldClient, st *actorState, op string, mp i
 }
 
 // checkKill 攻擊後短暫等待死亡動作（在同一 tick 送達），計入擊殺數。
+// checkKill 不再在槽位內等待觀測（純觀測等待會被誤算成服務延遲）：
+// 立即檢查一次，未死則留到下一槽開頭由 settleKillCheck 再看死亡動作是否已到。
 func (run *worldRun) checkKill(c *worldClient, st *actorState, npcID int32) {
-	deadline := time.Now().Add(150 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if c.npcDead(npcID) {
-			st.kills++
-			run.kills.Add(1)
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if c.npcDead(npcID) {
+		st.kills++
+		run.kills.Add(1)
+		st.pendingKill = 0
+		return
 	}
+	st.pendingKill = npcID
+}
+
+// settleKillCheck 在槽位開頭結算上一槽的擊殺觀測。
+func (run *worldRun) settleKillCheck(c *worldClient, st *actorState) {
+	if st.pendingKill != 0 && c.npcDead(st.pendingKill) {
+		st.kills++
+		run.kills.Add(1)
+	}
+	st.pendingKill = 0
 }
 
 func headingToward(px, py, tx, ty int32) byte {
@@ -1232,10 +1346,10 @@ func (run *worldRun) moveLoopW(ctx context.Context, c *worldClient) {
 				return
 			}
 			run.recordSlot(c, lop, scheduled, started, true, lerr)
-			run.advance(s, time.Now())
+			run.advance(s, time.Now(), st)
 			continue
 		}
-		if !paced(ctx, &st.lastMove, time.Duration(run.m.Pace.MoveStepMS)*time.Millisecond) {
+		if !st.pace(ctx, &st.lastMove, time.Duration(run.m.Pace.MoveStepMS)*time.Millisecond) {
 			return
 		}
 		heading := southNorthHeading(st.steps) // fixture 只保證南方一格可走：先南再北
@@ -1243,13 +1357,14 @@ func (run *worldRun) moveLoopW(ctx context.Context, c *worldClient) {
 		if obs == nil {
 			op, executed, nerr := run.noObserver(c, st)
 			run.recordSlot(c, op, scheduled, started, executed, nerr)
-			run.advance(s, time.Now())
+			run.advance(s, time.Now(), st)
 			continue
 		}
 		c.setOp("move")
+		moveStart := time.Now() // 延遲只量伺服器往返，不含步距冷卻等待
 		err := run.opMove(c, obs, heading)
 		c.setOp("idle")
-		run.finishOp(c, "move", started, err)
+		run.finishOp(c, "move", moveStart, err)
 		if errors.Is(err, errClientClosed) {
 			return
 		}
@@ -1258,7 +1373,7 @@ func (run *worldRun) moveLoopW(ctx context.Context, c *worldClient) {
 			st.steps++
 		}
 		run.recordSlot(c, "move", scheduled, started, true, err)
-		run.advance(s, time.Now())
+		run.advance(s, time.Now(), st)
 	}
 }
 
@@ -1273,8 +1388,7 @@ func southNorthHeading(step int) byte {
 func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
 	s := run.newSchedule(roleWorldMove, int64(a.actor.Index)+1)
 	st := &actorState{}
-	states := map[*worldClient]*actorState{a: run.newActorState(a), b: run.newActorState(b)}
-	pacing := map[*worldClient]*time.Time{a: new(time.Time), b: new(time.Time)} // 每人獨立節奏
+	states := map[*worldClient]*actorState{a: run.newActorState(a), b: run.newActorState(b)} // 每人獨立節奏與冷卻
 	every := run.m.Items.TeleportEvery
 	for {
 		scheduled, ok := run.waitSlot(ctx, s)
@@ -1297,7 +1411,7 @@ func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
 			}
 		}
 		if lifecycle {
-			run.advance(s, time.Now())
+			run.advance(s, time.Now(), states[a], states[b])
 			continue
 		}
 		if every > 0 && st.steps > 0 && st.steps%every == 0 {
@@ -1327,7 +1441,7 @@ func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
 			}
 			st.away = !st.away
 			st.steps = 0 // 傳送後重置方向：下一步先往南
-			run.advance(s, time.Now())
+			run.advance(s, time.Now(), states[a], states[b])
 			continue
 		}
 		heading := southNorthHeading(st.steps)
@@ -1343,7 +1457,7 @@ func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
 				moved = false
 				continue
 			}
-			if !paced(ctx, pacing[mover], time.Duration(run.m.Pace.MoveStepMS)*time.Millisecond) {
+			if !states[mover].pace(ctx, &states[mover].lastMove, time.Duration(run.m.Pace.MoveStepMS)*time.Millisecond) {
 				return
 			}
 			mover.setOp("move")
@@ -1362,11 +1476,11 @@ func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
 		}
 		if !moved {
 			// 任一人未確認移動：不推進步數，等生命週期把兩人同步回家後重置
-			run.advance(s, time.Now())
+			run.advance(s, time.Now(), states[a], states[b])
 			continue
 		}
 		st.steps++
-		run.advance(s, time.Now())
+		run.advance(s, time.Now(), states[a], states[b])
 	}
 }
 
@@ -1416,7 +1530,7 @@ func (run *worldRun) npcStep(ctx context.Context, c *worldClient, st *actorState
 			run.shopPaid.Add(shopPaymentForListPrice(it.ShopBuyPrice, it.ShopBuyQty, run.m.Npcs[c.actor.ShopNpc].CastleTaxRate))
 		}
 	case "potion":
-		if !paced(ctx, &st.lastPotion, time.Duration(run.m.Pace.PotionIntervalMS)*time.Millisecond) {
+		if !st.pace(ctx, &st.lastPotion, time.Duration(run.m.Pace.PotionIntervalMS)*time.Millisecond) {
 			return op, false, nil
 		}
 		err = run.opPotion(c)
@@ -1527,7 +1641,7 @@ func (run *worldRun) tradePairLoop(ctx context.Context, a, b *worldClient) {
 			}
 		}
 		if lifecycle {
-			run.advance(s, time.Now())
+			run.advance(s, time.Now(), states[a], states[b])
 			continue
 		}
 		started := time.Now()
@@ -1549,7 +1663,7 @@ func (run *worldRun) tradePairLoop(ctx context.Context, a, b *worldClient) {
 		run.recordSlot(a, "trade", scheduled, started, true, err)
 		run.recordSlot(b, "trade", scheduled, started, true, err)
 		initiatorIsA = !initiatorIsA
-		run.advance(s, time.Now())
+		run.advance(s, time.Now(), states[a], states[b])
 	}
 }
 
@@ -1583,6 +1697,9 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 	run.schedMu.Lock()
 	for role, s := range run.sched {
 		r.Schedule[role] = *s
+	}
+	for role, s := range run.schedWarmup {
+		r.ScheduleWarmup[role] = *s
 	}
 	run.schedMu.Unlock()
 
@@ -1662,6 +1779,10 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 	r.AssetChecks = run.assetChecks()
 	_, r.UnexplainedGains = run.ledger.unexplainedGains()
 	r.LootEvidenceCount, r.LootEvidence = run.ledger.lootEvidenceSnapshot()
+	run.slowMu.Lock()
+	r.SlowSuccessCount = run.slowCount
+	r.SlowSuccesses = append([]slowEvent(nil), run.slowEvents...)
+	run.slowMu.Unlock()
 	r.Totals.UnmatchedLootMessages = run.unmatchedLootMessages
 	r.Events, r.EventsDropped = run.events.snapshot()
 	r.Disconnects = run.disconnects.Load()

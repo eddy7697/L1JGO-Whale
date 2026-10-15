@@ -1516,3 +1516,117 @@ func TestWorldBalanceSnapshotIsConsistentWithLedger(t *testing.T) {
 		t.Fatal("快照之前的掉落不得計入之後的起算點")
 	}
 }
+
+func TestWorldAdvanceShiftsTimelineByLegalCooldownWithoutCatchUp(t *testing.T) {
+	run := &worldRun{m: &worldManifest{ThinkTimeMS: map[string][2]int{roleWorldPvE: {1200, 1200}}}, sched: map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}}
+	run.start = time.Now().Add(-time.Hour)
+	run.measure = run.start
+	s := run.newSchedule(roleWorldPvE, 1)
+	T := s.next
+	stats := run.stats(roleWorldPvE)
+	// 連續兩槽：每槽合法冷卻 600ms ＋ 服務 500ms（完成於槽位 +1100ms）
+	run.advance(s, T.Add(1100*time.Millisecond), &actorState{cooldownWait: 600 * time.Millisecond})
+	if got := s.next.Sub(T); got != 1800*time.Millisecond || stats.Missed != 0 {
+		t.Fatalf("時間軸應往後移 interval+blocked=1.8s 且不計 missed，得 next=+%v missed=%d", got, stats.Missed)
+	}
+	slot1 := s.next
+	run.advance(s, slot1.Add(1100*time.Millisecond), &actorState{cooldownWait: 600 * time.Millisecond})
+	if got := s.next.Sub(slot1); got != 1800*time.Millisecond || stats.Missed != 0 || stats.CooldownBlocked != 2 {
+		t.Fatalf("第二槽亦不得補跑或計 missed: next=+%v stats=%+v", got, stats)
+	}
+	if !s.next.After(slot1.Add(1100 * time.Millisecond)) {
+		t.Fatal("下一槽不得落在上一槽完成時間之前（會造成追趕爆送）")
+	}
+	// 原始時間軸照舊：T+1200 < T+1100？否；T+2400 < slot1+1100=T+2900 → raw missed 1
+	if stats.MissedRaw != 1 {
+		t.Fatalf("原始時間軸應保留冷卻造成的 1 次 missed_raw，得 %+v", stats)
+	}
+	// 合法冷卻 600ms 與額外服務延遲並存：完成於槽位 +1900ms，扣掉 600ms 仍晚於 +1200ms → 仍 missed
+	slot2 := s.next
+	run.advance(s, slot2.Add(1900*time.Millisecond), &actorState{cooldownWait: 600 * time.Millisecond})
+	if stats.Missed != 1 || stats.CooldownBlocked != 3 {
+		t.Fatalf("冷卻不得吞掉額外的服務延遲: %+v", stats)
+	}
+	// 一槽內 8 次治療共 10 秒合法冷卻（回城補血）：時間軸移 10 秒，不計 missed，raw 記多次
+	slot3 := s.next
+	before := stats.Missed
+	run.advance(s, slot3.Add(10500*time.Millisecond), &actorState{cooldownWait: 10 * time.Second})
+	if stats.Missed != before || stats.MissedRaw < 8 {
+		t.Fatalf("多次合法等待應整體後移且 raw 保留: %+v", stats)
+	}
+	if got := s.next.Sub(slot3); got != 11200*time.Millisecond {
+		t.Fatalf("時間軸應移 interval+10s，得 +%v", got)
+	}
+}
+
+func TestWorldScheduleSeparatesWarmupFromMeasured(t *testing.T) {
+	run := &worldRun{cfg: &loadConfig{}, m: exampleWorldManifest(), sched: map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats(),
+		lag: map[string]*opMetrics{}, metrics: map[string]*opMetrics{}, group: map[string]*opMetrics{}}
+	run.measure = time.Now()
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	warm := run.measure.Add(-time.Minute)
+	run.recordSlot(c, "attack", warm, warm, true, nil)
+	meas := run.measure.Add(time.Minute)
+	run.recordSlot(c, "attack", meas, meas, true, nil)
+	if run.schedWarmup[c.actor.Role].Offered != 1 || run.sched[c.actor.Role].Offered != 1 || run.sched[c.actor.Role].OfferedRaw != 1 {
+		t.Fatalf("暖機與量測槽位應分開: warm=%+v measured=%+v", run.schedWarmup[c.actor.Role], run.sched[c.actor.Role])
+	}
+}
+
+func TestWorldPaceAccumulatesOnlyRequestedCooldown(t *testing.T) {
+	st := &actorState{lastCast: time.Now()}
+	started := time.Now()
+	if !st.pace(context.Background(), &st.lastCast, 80*time.Millisecond) {
+		t.Fatal("pace 應成功")
+	}
+	if st.cooldownWait < 60*time.Millisecond || st.cooldownWait > 80*time.Millisecond || time.Since(started) < 60*time.Millisecond {
+		t.Fatalf("應只累積請求時算出的合法等待（<=80ms，不含 OS 喚醒延遲），得 %v", st.cooldownWait)
+	}
+	st.cooldownWait = 0
+	st.lastCast = time.Time{}
+	st.pace(context.Background(), &st.lastCast, 80*time.Millisecond)
+	if st.cooldownWait != 0 {
+		t.Fatalf("沒有冷卻時不應累積等待，得 %v", st.cooldownWait)
+	}
+}
+
+func TestWorldSlowSuccessRecordedOnlyAboveP99Target(t *testing.T) {
+	run := &worldRun{cfg: &loadConfig{}, m: exampleWorldManifest(), metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{},
+		events: newEventLog(10), detail: newDetailStats(), neutralByOp: map[string]*neutralCounts{}}
+	run.measure = time.Now().Add(-time.Minute)
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	c.actor = &run.m.Actors[0]
+	c.setOp("move")
+	run.finishOp(c, "move", time.Now().Add(-50*time.Millisecond), nil)  // 50ms < p99 100：不記
+	run.finishOp(c, "move", time.Now().Add(-152*time.Millisecond), nil) // 152ms > 100：記
+	if run.slowCount != 1 || len(run.slowEvents) != 1 || run.slowEvents[0].Op != "move" || run.slowEvents[0].ElapsedMS < 150 || run.slowEvents[0].TargetMS != 100 {
+		t.Fatalf("slow 事件應只記超過 p99 目標者: count=%d %+v", run.slowCount, run.slowEvents)
+	}
+	run.finishOp(c, "move", time.Now().Add(-500*time.Millisecond), errTimeout) // 失敗不算 slow success
+	if run.slowCount != 1 {
+		t.Fatal("逾時不應記為 slow success")
+	}
+}
+
+func TestWorldCheckKillDoesNotBlock(t *testing.T) {
+	run := &worldRun{}
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	st := &actorState{}
+	started := time.Now()
+	run.checkKill(c, st, 555)
+	if time.Since(started) > 50*time.Millisecond {
+		t.Fatal("checkKill 不得在槽位內等待觀測")
+	}
+	if st.pendingKill != 555 || st.kills != 0 {
+		t.Fatalf("未死時應留待下一槽結算: %+v", st)
+	}
+	c.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(555); w.WriteC(actionCodeDie) })
+	time.Sleep(20 * time.Millisecond)
+	run.settleKillCheck(c, st)
+	if st.kills != 1 || run.kills.Load() != 1 || st.pendingKill != 0 {
+		t.Fatalf("下一槽應結算擊殺: %+v kills=%d", st, run.kills.Load())
+	}
+}

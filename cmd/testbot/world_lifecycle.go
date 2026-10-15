@@ -129,7 +129,7 @@ func (run *worldRun) recoverHP(ctx context.Context, c *worldClient, st *actorSta
 		}
 		st.recoverHeals++
 		if run.m.Skills.Heal != 0 && mp >= 4 && time.Now().After(st.lowManaUntil) {
-			if !paced(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
+			if !st.pace(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
 				return op, acted, lastErr
 			}
 			c.setOp("cast_heal")
@@ -156,7 +156,7 @@ func (run *worldRun) recoverHP(ctx context.Context, c *worldClient, st *actorSta
 			st.needsHealRecovery = false
 			return op, acted, lastErr
 		}
-		if !paced(ctx, &st.lastPotion, time.Duration(pace.PotionIntervalMS)*time.Millisecond) {
+		if !st.pace(ctx, &st.lastPotion, time.Duration(pace.PotionIntervalMS)*time.Millisecond) {
 			return op, acted, lastErr
 		}
 		c.setOp("potion")
