@@ -163,6 +163,9 @@ type PlayerInfo struct {
 
 	TempCharGfx int32 // 0=use ClassID; >0=current polymorph GFX sprite
 	PolyID      int32 // current polymorph poly_id (for equip/skill checks; 0=not polymorphed)
+	// AwakeMPTicks 龍騎士覺醒 MP 消耗計數（Java: MpReductionByAwake 每 4000ms 扣 8 MP）。
+	// 覺醒 buff（185/190/195）存在且未死亡時每 tick 累加，達 AwakeMPDrainTicks 時扣 MP 並歸零。
+	AwakeMPTicks int
 	ActiveSetID int   // armor set ID currently active (0=none); cleared when set is incomplete
 
 	// Summon selection mode: true when "summonlist" dialog is open, waiting for player to pick a summon.
@@ -428,6 +431,31 @@ type ActiveBuff struct {
 	SetSleeped         bool // buff put player to sleep
 	SetSilenced        bool // buff made player unable to cast spells
 	SetAbsoluteBarrier bool // buff 設定了絕對屏障（到期/移除時清 flag）
+}
+
+// 龍騎士覺醒（Java L1Awake / L1SkillId.AWAKEN_*）。
+const (
+	AwakeSkillAntharas int32 = 185 // 覺醒：安塔瑞斯
+	AwakeSkillFafurion int32 = 190 // 覺醒：法利昂
+	AwakeSkillValakas  int32 = 195 // 覺醒：巴拉卡斯
+	AwakePolyID        int32 = 6894 // Java L1Awake.doPoly 固定變身外觀
+	AwakeMPDrainTicks        = 20   // Java INTERVAL_BY_AWAKE 4000ms ÷ 200ms tick
+	AwakeMPDrainAmount int32 = 8    // Java MpReductionByAwake.decreaseMp 每週期扣 8
+)
+
+// IsAwakeSkill 回傳技能是否為三種龍騎士覺醒之一。
+func IsAwakeSkill(skillID int32) bool {
+	return skillID == AwakeSkillAntharas || skillID == AwakeSkillFafurion || skillID == AwakeSkillValakas
+}
+
+// AwakeSkillID 回傳玩家目前生效的覺醒技能 ID（Java pc.getAwakeSkillId()），無則 0。
+func (p *PlayerInfo) AwakeSkillID() int32 {
+	for _, id := range [...]int32{AwakeSkillAntharas, AwakeSkillFafurion, AwakeSkillValakas} {
+		if p.HasBuff(id) {
+			return id
+		}
+	}
+	return 0
 }
 
 // HasBuff returns true if the player has the given skill effect active.

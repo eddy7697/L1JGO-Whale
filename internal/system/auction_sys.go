@@ -2,8 +2,12 @@ package system
 
 import (
 	"context"
+	"fmt"
+	"math"
+	"strconv"
 	"time"
 
+	"github.com/l1jgo/server/internal/config"
 	coresys "github.com/l1jgo/server/internal/core/system"
 	"github.com/l1jgo/server/internal/handler"
 	"github.com/l1jgo/server/internal/net"
@@ -12,28 +16,37 @@ import (
 	"go.uber.org/zap"
 )
 
-// 拍賣結算間隔（每 5 分鐘 = 1500 ticks @ 200ms/tick）
-const auctionSettleTicks = 1500
+// Java AuctionTimeController 每分鐘檢查一次。
+const auctionSettleInterval = time.Minute
+
+type auctionStore interface {
+	LoadAll(context.Context) ([]persist.AuctionEntry, error)
+	Bid(context.Context, persist.AuctionBid) error
+	InsertAuction(context.Context, *persist.AuctionEntry) error
+	Settle(context.Context, persist.AuctionSettlement) (persist.AuctionSettlementResult, error)
+}
 
 // AuctionSystem 血盟小屋拍賣系統。
 // Phase 3 System：記憶體快取 + 出價 + 定時結算。
 type AuctionSystem struct {
 	deps    *handler.Deps
 	ws      *world.State
-	repo    *persist.AuctionRepo
+	repo    auctionStore
 	log     *zap.Logger
-	elapsed int
+	elapsed time.Duration
+	now     func() time.Time
 
 	// 記憶體快取：houseID → entry
 	entries map[int32]*persist.AuctionEntry
 }
 
 // NewAuctionSystem 建構拍賣系統（啟動時從 DB 載入所有拍賣記錄）。
-func NewAuctionSystem(ws *world.State, deps *handler.Deps, repo *persist.AuctionRepo) *AuctionSystem {
+func NewAuctionSystem(ws *world.State, deps *handler.Deps, repo auctionStore) *AuctionSystem {
 	s := &AuctionSystem{
 		deps:    deps,
 		ws:      ws,
 		repo:    repo,
+		now:     time.Now,
 		log:     deps.Log,
 		entries: make(map[int32]*persist.AuctionEntry),
 	}
@@ -57,9 +70,9 @@ func NewAuctionSystem(ws *world.State, deps *handler.Deps, repo *persist.Auction
 
 func (s *AuctionSystem) Phase() coresys.Phase { return coresys.PhasePostUpdate }
 
-func (s *AuctionSystem) Update(_ time.Duration) {
-	s.elapsed++
-	if s.elapsed < auctionSettleTicks {
+func (s *AuctionSystem) Update(dt time.Duration) {
+	s.elapsed += dt
+	if s.elapsed < auctionSettleInterval {
 		return
 	}
 	s.elapsed = 0
@@ -88,72 +101,61 @@ func (s *AuctionSystem) GetEntry(houseID int32) *persist.AuctionEntry {
 	return s.entries[houseID]
 }
 
-// PlaceBid 出價（含 WAL 保護）。
+// PlaceBid 驗證到期與資格，再以同一交易完成扣款、退款及更新出價。
 func (s *AuctionSystem) PlaceBid(sess *net.Session, player *world.PlayerInfo, houseID int32, amount int64) bool {
 	entry := s.entries[houseID]
-	if entry == nil {
+	now := s.clock()
+	if entry == nil || now.After(entry.Deadline) || amount <= 0 || amount > 2_000_000_000 {
 		return false
 	}
-
-	// 驗證出價金額
-	minBid := entry.Price
-	if entry.BidderID != 0 {
-		minBid = entry.Price + 1
-	}
-	if amount < minBid {
-		handler.SendServerMessage(sess, 524) // "出價金額不足"
+	clan := s.ws.Clans.GetClan(player.ClanID)
+	if player.ClassType != 0 || clan == nil || clan.LeaderID != player.CharID {
+		handler.SendServerMessage(sess, 518)
 		return false
 	}
-	if amount > 2000000000 {
-		amount = 2000000000
-	}
-
-	// 驗證金幣（adena 為 int32，拍賣金額上限 2B 在 int32 範圍內）
-	bidAmount := int32(amount)
-	currentGold := player.Inv.GetAdena()
-	if currentGold < bidAmount {
-		handler.SendServerMessage(sess, 189) // "金幣不足"
+	if player.Level < 15 {
+		handler.SendServerMessage(sess, 519)
 		return false
 	}
-
-	// WAL 保護：先寫 DB 再改記憶體
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// 退還前一位競標者的金幣
-	if entry.BidderID != 0 {
-		prevBidder := s.ws.GetByName(entry.Bidder)
-		if prevBidder != nil {
-			// 線上玩家：直接加記憶體
-			addAdena(prevBidder, int32(entry.Price))
-			handler.SendAdenaUpdate(prevBidder.Session, prevBidder)
-			handler.SendServerMsgWithParam(prevBidder.Session, 525, player.Name) // "{0} 出了更高的價錢"
-		} else {
-			// 離線玩家：直接 DB UPDATE
-			if err := s.repo.RefundOfflineGold(ctx, entry.BidderID, entry.Price); err != nil {
-				s.log.Error("退還離線競標者金幣失敗",
-					zap.Int32("charID", entry.BidderID),
-					zap.Error(err))
-			}
+	if clan.HasHouse != 0 {
+		handler.SendServerMessage(sess, 521)
+		return false
+	}
+	for _, other := range s.entries {
+		if other.BidderID == player.CharID {
+			handler.SendServerMessage(sess, 523)
+			return false
 		}
 	}
-
-	// 更新 DB
-	if err := s.repo.UpdateBid(ctx, houseID, amount, player.Name, player.CharID); err != nil {
-		s.log.Error("更新拍賣出價失敗", zap.Error(err))
+	if amount < entry.Price || (entry.BidderID != 0 && amount == entry.Price) {
 		return false
 	}
-
-	// 扣金幣（直接在 system 層操作，不再反向呼叫 handler）
-	deductAdena(player, bidAmount)
-	handler.SendAdenaUpdate(sess, player)
-
-	// 更新記憶體快取
-	entry.Price = amount
-	entry.Bidder = player.Name
-	entry.BidderID = player.CharID
-
-	handler.SendServerMessage(sess, 526) // "出價成功"
+	payer, err := auctionGoldAfter(player, -amount)
+	if err != nil {
+		handler.SendServerMessage(sess, 189)
+		return false
+	}
+	req := persist.AuctionBid{Entry: *entry, Now: now, Amount: amount, BidderID: player.CharID, BidderName: player.Name, BidderGold: *payer}
+	previous := s.ws.GetByCharID(entry.BidderID)
+	if previous != nil {
+		req.PreviousGold, err = auctionGoldAfter(previous, entry.Price)
+		if err != nil {
+			s.log.Error("拍賣退款超過金幣上限", zap.Error(err))
+			return false
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err = s.repo.Bid(ctx, req); err != nil {
+		s.log.Error("拍賣出價交易失敗", zap.Error(err))
+		return false
+	}
+	s.applyGold(player, req.BidderGold)
+	if previous != nil {
+		s.applyGold(previous, *req.PreviousGold)
+		handler.SendServerMessageArgs(previous.Session, 525, strconv.FormatInt(entry.Price, 10))
+	}
+	entry.Price, entry.Bidder, entry.BidderID = amount, player.Name, player.CharID
 	return true
 }
 
@@ -198,153 +200,116 @@ func (s *AuctionSystem) CreateSale(entry *persist.AuctionEntry) bool {
 
 // --- 結算邏輯 ---
 
-// settleExpired 結算所有到期的拍賣。
-// Java: AuctionTimeController — 4 種情況：
-// 1. 有原屋主 + 有競標者 → 轉讓所有權，原屋主得 price × 0.9
-// 2. 無原屋主 + 有競標者 → 直接獲得小屋
-// 3. 有原屋主 + 無競標者 → 取消拍賣，小屋歸還原屋主
-// 4. 無原屋主 + 無競標者 → 延期 1 天
+func (s *AuctionSystem) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// Java Calendar.add(DATE,n)，保留小時、清除分鐘與秒。
+func auctionDeadlineAfterDays(now time.Time, days int) time.Time {
+	t := now.AddDate(0, 0, days)
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, t.Location())
+}
+
+func (s *AuctionSystem) taxDays() int {
+	if s.deps != nil && s.deps.Config != nil && s.deps.Config.Gameplay.HouseTaxIntervalDays > 0 {
+		return s.deps.Config.Gameplay.HouseTaxIntervalDays
+	}
+	return config.DefaultHouseTaxIntervalDays
+}
+
+// settleExpired 依 Java 四個分支結算；持久化成功後才改記憶體／發通知。
 func (s *AuctionSystem) settleExpired() {
-	now := time.Now()
+	now := s.clock()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
 	for _, entry := range s.entries {
-		if now.Before(entry.Deadline) {
+		if !now.After(entry.Deadline) {
 			continue
 		}
-
-		hasOwner := entry.OldOwnerID != 0
-		hasBidder := entry.BidderID != 0
-
-		switch {
-		case hasOwner && hasBidder:
-			s.settleWithOwnerAndBidder(ctx, entry)
-		case !hasOwner && hasBidder:
-			s.settleNewOwner(ctx, entry)
-		case hasOwner && !hasBidder:
-			s.settleCancelAuction(ctx, entry)
-		default:
-			// 無屋主 + 無競標者 → 延期 1 天
-			s.extendDeadline(ctx, entry)
+		if err := s.settleEntry(ctx, entry, now); err != nil {
+			s.log.Error("拍賣結算失敗，保留公告重試", zap.Int32("houseID", entry.HouseID), zap.Error(err))
 		}
 	}
 }
 
-// settleWithOwnerAndBidder 有原屋主+有競標者：轉讓所有權。
-func (s *AuctionSystem) settleWithOwnerAndBidder(ctx context.Context, entry *persist.AuctionEntry) {
-	// 原屋主得 price × 0.9（10% 手續費）
-	refund := int64(float64(entry.Price) * 0.9)
+func (s *AuctionSystem) settleEntry(ctx context.Context, entry *persist.AuctionEntry, now time.Time) error {
+	extend := entry.OldOwnerID == 0 && entry.BidderID == 0
+	deadline := auctionDeadlineAfterDays(now, s.taxDays())
+	if extend {
+		deadline = auctionDeadlineAfterDays(now, 5)
+	}
+	req := persist.AuctionSettlement{Entry: *entry, Now: now, Deadline: deadline}
+	seller := s.ws.GetByCharID(entry.OldOwnerID)
+	payout := entry.Price * 9 / 10
+	if seller != nil && entry.BidderID != 0 {
+		var err error
+		req.SellerGold, err = auctionGoldAfter(seller, payout)
+		if err != nil {
+			return err
+		}
+	}
+	result, err := s.repo.Settle(ctx, req)
+	if err != nil {
+		return err
+	}
+	if extend {
+		entry.Deadline = deadline
+		return nil
+	}
+	for clanID, houseID := range result.ClanHouses {
+		if clan := s.ws.Clans.GetClan(clanID); clan != nil {
+			clan.HasHouse = houseID
+		}
+	}
+	delete(s.entries, entry.HouseID)
+	if seller != nil {
+		if entry.BidderID == 0 {
+			handler.SendServerMessage(seller.Session, 528)
+		} else {
+			s.applyGold(seller, *req.SellerGold)
+			handler.SendServerMessageArgs(seller.Session, 527, strconv.FormatInt(payout, 10))
+		}
+	}
+	if bidder := s.ws.GetByCharID(entry.BidderID); bidder != nil {
+		handler.SendServerMessageArgs(bidder.Session, 524, strconv.FormatInt(entry.Price, 10), entry.Bidder)
+	}
+	return nil
+}
 
-	// 退金幣給原屋主
-	oldOwner := s.ws.GetByName(entry.OldOwner)
-	if oldOwner != nil {
-		addAdena(oldOwner, int32(refund))
-		handler.SendAdenaUpdate(oldOwner.Session, oldOwner)
+// auctionGoldAfter 不修改背包；DB 成功後才套用。
+func auctionGoldAfter(player *world.PlayerInfo, delta int64) (*persist.AuctionGold, error) {
+	count := int64(player.Inv.GetAdena()) + delta
+	if count < 0 || count > math.MaxInt32 {
+		return nil, fmt.Errorf("auction gold outside supported range")
+	}
+	objID := int32(0)
+	if gold := player.Inv.FindByItemID(world.AdenaItemID); gold != nil {
+		objID = gold.ObjectID
+	}
+	if objID == 0 {
+		objID = world.NextItemObjID()
+	}
+	return &persist.AuctionGold{ObjectID: objID, Count: int32(count)}, nil
+}
+
+func (s *AuctionSystem) applyGold(player *world.PlayerInfo, snapshot persist.AuctionGold) {
+	gold := player.Inv.FindByItemID(world.AdenaItemID)
+	if gold == nil {
+		name, gfx, weight := "金幣", int32(318), int32(0)
+		if s.deps.Items != nil {
+			if tmpl := s.deps.Items.Get(world.AdenaItemID); tmpl != nil {
+				name, gfx, weight = tmpl.Name, tmpl.InvGfx, tmpl.Weight
+			}
+		}
+		gold = player.Inv.AddItemWithID(snapshot.ObjectID, world.AdenaItemID, snapshot.Count, name, gfx, weight, true, 0)
+		gold.Identified = true
+		handler.SendAddItem(player.Session, gold)
 	} else {
-		_ = s.repo.RefundOfflineGold(ctx, entry.OldOwnerID, refund)
+		gold.Count = snapshot.Count
+		handler.SendAdenaUpdate(player.Session, player)
 	}
-
-	// 更新競標者的血盟 HasHouse
-	bidder := s.ws.GetByName(entry.Bidder)
-	if bidder != nil && bidder.ClanID > 0 {
-		clan := s.ws.Clans.GetClan(bidder.ClanID)
-		if clan != nil {
-			clan.HasHouse = entry.HouseID
-		}
-	}
-
-	// 清除原屋主血盟的 HasHouse
-	if oldOwner != nil && oldOwner.ClanID > 0 {
-		oldClan := s.ws.Clans.GetClan(oldOwner.ClanID)
-		if oldClan != nil {
-			oldClan.HasHouse = 0
-		}
-	}
-
-	// 刪除拍賣記錄
-	if err := s.repo.DeleteAuction(ctx, entry.HouseID); err != nil {
-		s.log.Error("刪除拍賣記錄失敗", zap.Int32("houseID", entry.HouseID), zap.Error(err))
-		return
-	}
-	delete(s.entries, entry.HouseID)
-
-	s.log.Info("拍賣結標：轉讓",
-		zap.Int32("houseID", entry.HouseID),
-		zap.String("原屋主", entry.OldOwner),
-		zap.String("得標者", entry.Bidder),
-		zap.Int64("價格", entry.Price))
-}
-
-// settleNewOwner 無原屋主+有競標者：直接獲得小屋。
-func (s *AuctionSystem) settleNewOwner(ctx context.Context, entry *persist.AuctionEntry) {
-	// 更新競標者的血盟 HasHouse
-	bidder := s.ws.GetByName(entry.Bidder)
-	if bidder != nil && bidder.ClanID > 0 {
-		clan := s.ws.Clans.GetClan(bidder.ClanID)
-		if clan != nil {
-			clan.HasHouse = entry.HouseID
-		}
-	}
-
-	// 刪除拍賣記錄
-	if err := s.repo.DeleteAuction(ctx, entry.HouseID); err != nil {
-		s.log.Error("刪除拍賣記錄失敗", zap.Int32("houseID", entry.HouseID), zap.Error(err))
-		return
-	}
-	delete(s.entries, entry.HouseID)
-
-	s.log.Info("拍賣結標：新屋主",
-		zap.Int32("houseID", entry.HouseID),
-		zap.String("得標者", entry.Bidder),
-		zap.Int64("價格", entry.Price))
-}
-
-// settleCancelAuction 有原屋主+無競標者：取消拍賣，歸還小屋。
-func (s *AuctionSystem) settleCancelAuction(ctx context.Context, entry *persist.AuctionEntry) {
-	// 刪除拍賣記錄
-	if err := s.repo.DeleteAuction(ctx, entry.HouseID); err != nil {
-		s.log.Error("刪除拍賣記錄失敗", zap.Int32("houseID", entry.HouseID), zap.Error(err))
-		return
-	}
-	delete(s.entries, entry.HouseID)
-
-	s.log.Info("拍賣取消：無人出價",
-		zap.Int32("houseID", entry.HouseID),
-		zap.String("原屋主", entry.OldOwner))
-}
-
-// extendDeadline 無屋主+無競標者：延期 1 天。
-func (s *AuctionSystem) extendDeadline(ctx context.Context, entry *persist.AuctionEntry) {
-	newDeadline := auctionNextMidnight(time.Now())
-	if err := s.repo.UpdateDeadline(ctx, entry.HouseID, newDeadline); err != nil {
-		s.log.Error("延期拍賣失敗", zap.Int32("houseID", entry.HouseID), zap.Error(err))
-		return
-	}
-	entry.Deadline = newDeadline
-}
-
-// auctionNextMidnight 回傳下一個午夜時間。
-func auctionNextMidnight(t time.Time) time.Time {
-	y, m, d := t.Date()
-	return time.Date(y, m, d+1, 0, 0, 0, 0, t.Location())
-}
-
-// addAdena 為玩家增加金幣。
-func addAdena(player *world.PlayerInfo, amount int32) {
-	adena := player.Inv.FindByItemID(world.AdenaItemID)
-	if adena != nil {
-		adena.Count += amount
-	}
-	player.Dirty = true
-}
-
-// deductAdena 扣除玩家金幣。
-func deductAdena(player *world.PlayerInfo, amount int32) {
-	adena := player.Inv.FindByItemID(world.AdenaItemID)
-	if adena == nil || adena.Count < amount {
-		return
-	}
-	adena.Count -= amount
 	player.Dirty = true
 }

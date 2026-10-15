@@ -36,6 +36,14 @@ func fireBlessWeaponAllowed(player *world.PlayerInfo, items *data.ItemTable) boo
 func (s *SkillSystem) executeSelfSkill(sess *net.Session, player *world.PlayerInfo, skill *data.SkillInfo) {
 	nearby := s.deps.World.GetNearbyPlayersInShow(player.X, player.Y, player.MapID, 0, player.ShowID)
 
+	// 龍騎士覺醒（185/190/195，target=none）：對齊 Java L1Awake（owner: skill_awake.go）。
+	// Java sendGrfx 一律送 S_DoActionGFX；啟動時另廣播 castgfx，再施放解除時不播放。
+	if world.IsAwakeSkill(skill.SkillID) {
+		handler.BroadcastToPlayers(nearby, handler.BuildActionGfx(player.CharID, byte(skill.ActionID)))
+		s.handleAwakeCast(player, skill)
+		return
+	}
+
 	switch skill.SkillID {
 	case 2: // 日光術
 		// 有持續時間但無屬性變化，由 applyBuffEffect 處理

@@ -147,13 +147,16 @@ type GameplayConfig struct {
 	WarInterval time.Duration `toml:"war_interval"`
 	// SimWarTime 對應 Java L1War.SimWarTimer：血盟戰（模擬戰）自動休戰時間（預設 240m）。
 	SimWarTime time.Duration `toml:"sim_war_time"`
+	// HouseTaxIntervalDays 對應 Java HOUSE_TAX_INTERVAL（預設 10 天）。
+	HouseTaxIntervalDays int `toml:"house_tax_interval_days"`
 }
 
 // 攻城排程預設值（Java altsettings.properties：WarTime = 2h、WarInterval = 4d；SimWarTimer 固定 240 分鐘）。
 const (
-	DefaultWarTime     = 2 * time.Hour
-	DefaultWarInterval = 4 * 24 * time.Hour
-	DefaultSimWarTime  = 240 * time.Minute
+	DefaultWarTime              = 2 * time.Hour
+	DefaultWarInterval          = 4 * 24 * time.Hour
+	DefaultSimWarTime           = 240 * time.Minute
+	DefaultHouseTaxIntervalDays = 10
 )
 
 type DebugConfig struct {
@@ -259,6 +262,7 @@ func defaults() *Config {
 			WarTime:                 DefaultWarTime,
 			WarInterval:             DefaultWarInterval,
 			SimWarTime:              DefaultSimWarTime,
+			HouseTaxIntervalDays:    DefaultHouseTaxIntervalDays,
 		},
 		Lua: LuaConfig{
 			TickBudgetPct: 0.50,                   // warn if Lua uses > 50% of tick
