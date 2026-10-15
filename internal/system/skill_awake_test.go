@@ -377,3 +377,42 @@ func TestAwakePolyTemplateMatchesJavaRow(t *testing.T) {
 		t.Fatal("6894 isSkillUse=1：變身中應可施法（否則連解除覺醒都會被 285 擋下）")
 	}
 }
+
+// 邊界：玩家已透過一般變身／GM 變成 6894 且仍有 67 計時。
+// Java L1Awake.doPoly 無條件 killSkillEffectTimer(67)；Go 若未先清 67，applyPoly→UndoPoly 會被覺醒守衛擋下，
+// 殘留的 67 到期後會誤解除覺醒外觀。
+func TestAwakeStartClearsExistingShapeChangeTimerWhenAlreadyPoly6894(t *testing.T) {
+	ws := world.NewState()
+	s := newAwakeTestSystem(t, ws)
+	p := newAwakeTestPlayer(t, ws, 1, 1001, 185)
+	s.deps.Polymorph.DoPoly(p, world.AwakePolyID, 1800, data.PolyCauseGM)
+	if !p.HasBuff(handler.SkillShapeChange) || p.TempCharGfx != world.AwakePolyID {
+		t.Fatal("前置：應為 6894 且帶 67 計時")
+	}
+	drainSkillTestPackets(p.Session)
+
+	castAwake(s, p, 185)
+	if p.HasBuff(handler.SkillShapeChange) {
+		t.Fatal("啟動覺醒應清除既有 67 計時")
+	}
+	if !p.HasBuff(185) || p.TempCharGfx != world.AwakePolyID || p.MaxHP != 427 {
+		t.Fatalf("覺醒應正常啟動：awake=%v gfx=%d maxhp=%d", p.HasBuff(185), p.TempCharGfx, p.MaxHP)
+	}
+	if hasServerMessage(drainSkillTestPackets(p.Session), 1384) {
+		t.Fatal("啟動覺醒不應對自己送出 1384")
+	}
+
+	// 舊 67 若未清除，9000 tick 後到期會走 UndoPoly；此處確認長時間 tick 不影響覺醒外觀
+	p.MP = 1_000_000
+	for i := 0; i < 1800*5+5; i++ {
+		s.tickPlayerBuffs(p)
+	}
+	if !p.HasBuff(185) || p.TempCharGfx != world.AwakePolyID {
+		t.Fatalf("長時間後覺醒與 6894 應仍在：awake=%v gfx=%d", p.HasBuff(185), p.TempCharGfx)
+	}
+
+	castAwake(s, p, 185)
+	if p.TempCharGfx != 0 || p.HasBuff(185) {
+		t.Fatalf("解除覺醒應回原外觀：gfx=%d", p.TempCharGfx)
+	}
+}

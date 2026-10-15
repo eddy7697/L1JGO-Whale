@@ -78,6 +78,17 @@ func (s *SkillSystem) startAwake(player *world.PlayerInfo, skill *data.SkillInfo
 		buff.DeltaWindRes = int16(eff.WindRes)
 		buff.DeltaEarthRes = int16(eff.EarthRes)
 	}
+	// Java L1Awake.doPoly 無條件 killSkillEffectTimer(SHAPE_CHANGE)：先清掉既有變形術計時與圖示。
+	// 必須在登記覺醒之前處理——玩家若已是 6894（一般變身／GM），之後 applyPoly→UndoPoly 會被覺醒守衛擋下，
+	// 舊 67 計時就會殘留並在到期時誤解除覺醒外觀。
+	alreadyAwakeGfx := player.TempCharGfx == world.AwakePolyID
+	if player.HasBuff(handler.SkillShapeChange) {
+		s.removeBuffAndRevert(player, handler.SkillShapeChange)
+		if player.Session != nil {
+			handler.SendPolyIcon(player.Session, 0)
+		}
+	}
+
 	if old := player.AddBuff(buff); old != nil {
 		s.revertBuffStats(player, old)
 	}
@@ -85,8 +96,8 @@ func (s *SkillSystem) startAwake(player *world.PlayerInfo, skill *data.SkillInfo
 	player.AwakeMPTicks = 0 // Java startMpReductionByAwake：首次扣 MP 在 4000ms 後
 	s.sendAwakeStatPackets(player, skill.SkillID)
 
-	// Java L1Awake.doPoly：固定 6894，killSkillEffectTimer(SHAPE_CHANGE)、不設變身計時與圖示。
-	if s.deps.Polymorph != nil {
+	// Java L1Awake.doPoly：固定 6894，不設變身計時與圖示。外觀已是 6894 時狀態等價，不重複變身。
+	if s.deps.Polymorph != nil && !alreadyAwakeGfx {
 		s.deps.Polymorph.DoPoly(player, world.AwakePolyID, 0, data.PolyCauseMagic)
 	}
 }

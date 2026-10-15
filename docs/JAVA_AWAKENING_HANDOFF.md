@@ -32,7 +32,7 @@ Java 可證實的瑕疵，未照搬：
 | 檔案 | 內容 |
 |---|---|
 | `internal/world/state.go` | 常數 `AwakeSkillAntharas/Fafurion/Valakas`、`AwakePolyID=6894`、`AwakeMPDrainTicks=20`、`AwakeMPDrainAmount=8`；`IsAwakeSkill()`、`PlayerInfo.AwakeSkillID()`（對應 `getAwakeSkillId`）；新欄位 `AwakeMPTicks` |
-| `internal/system/skill_awake.go`（新） | `handleAwakeCast/startAwake/stopAwake/onAwakeRemoved/sendAwakeStatPackets/tickAwakeMP/awakeBlocksSkillLikeJava` |
+| `internal/system/skill_awake.go`（新） | `handleAwakeCast/startAwake/stopAwake/onAwakeRemoved/sendAwakeStatPackets/tickAwakeMP/awakeBlocksSkillLikeJava`；`startAwake` 先無條件清除既有 67 計時與圖示（Java `killSkillEffectTimer(SHAPE_CHANGE)`），已是 6894 外觀時不重複變身 |
 | `internal/system/skill_self.go` | 185/190/195 為 `target=none`，實際走 `executeSelfSkill`；在最前面送 `S_DoActionGFX` 後交 `handleAwakeCast` |
 | `internal/system/skill_buff.go` | 移除舊 yiwei 覺醒分支（含 190→169 Physical Power 連動，Java L1JTW 無此行為）；`removeBuffAndRevert` 對覺醒呼叫 `onAwakeRemoved`；`tickPlayerBuffsAt` 每 tick 呼叫 `tickAwakeMP` |
 | `internal/system/skill.go` | `processSkill` 在冷卻檢查後、資源消耗前加入 1385 檢查；`ClearAllBuffsOnDeath` 跳過覺醒（Java 死亡保留）；`GMClearAllStatuses` 對覺醒呼叫 `onAwakeRemoved` |
@@ -44,7 +44,7 @@ Java 可證實的瑕疵，未照搬：
 
 ## 三、測試
 
-- `internal/system/skill_awake_test.go`：三覺醒數值與還原、6894 變身與再施放解除（含不播放效果、解除仍消耗）、1385（其他覺醒／一般技能，資源不扣）、巴拉卡斯 184/189/194 放行、MP 每 20 tick 扣 8 與耗盡解除、死亡保留並暫停扣 MP、相消術不解除、GM 清除還原、1384（DoPoly／UndoPoly／卷軸不消耗）、覺醒清除既有變形術、不寫入 buff 存檔列、YAML 6894 cause/武器/可施法條件。
+- `internal/system/skill_awake_test.go`：三覺醒數值與還原、6894 變身與再施放解除（含不播放效果、解除仍消耗）、已是 6894 且帶 67 計時時啟動覺醒會清 67 且不送 1384、1385（其他覺醒／一般技能，資源不扣）、巴拉卡斯 184/189/194 放行、MP 每 20 tick 扣 8 與耗盡解除、死亡保留並暫停扣 MP、相消術不解除、GM 清除還原、1384（DoPoly／UndoPoly／卷軸不消耗）、覺醒清除既有變形術、不寫入 buff 存檔列、YAML 6894 cause/武器/可施法條件。
 - `internal/handler/enterworld_awake_legacy_test.go`：舊 185/190/195 列不還原、不被誤判為覺醒，一般列照常還原。
 - 執行：`go build ./...`、`go vet ./...`、`go test ./internal/system/ ./internal/handler/ ./internal/world/ ./internal/scripting/ ./internal/data/`（結果見提交回報）。
 
@@ -60,7 +60,7 @@ Java 可證實的瑕疵，未照搬：
 
 ## 五、剩餘差異
 
-- Java 變身魔杖（`C_ItemUSe:4590`）對覺醒目標：施術者=目標時給施術者 1384，否則給施術者 79；Go 統一由 `DoPoly` 給目標 1384。
-- Java 死亡期間 `undoPoly` 不送封包；Go `UndoPoly` 不分死活廣播（覺醒解除實際只發生於 MP 耗盡、再施放、GM 清除，皆非死亡中）。
+- Java 變身魔杖（`C_ItemUSe:4590`）可對他人施放，覺醒目標為他人時給施術者 79。Go `usePolyMorphWand`（`item_use.go` 約 2060）原本就只允許對自己，目標為他人時直接回 79、不進 `DoPoly`；對自己施放時覺醒中由 `DoPoly` 回 1384，與 Java 一致。對他人變身未支援屬既有魔杖差異，非本任務範圍。
+- 待辦：Java `L1Awake.undoPoly` 在 `isDead()` 時只改 `tempCharGfx` 不送 `S_ChangeShape`；Go `PolymorphSystem.UndoPoly` 不分死活廣播。GM `.clearbuff` 可對死亡玩家執行，會對屍體多送一組 ChangeShape（MP 耗盡與再施放不會發生於死亡中）。`UndoPoly` 另供 67 到期／死亡清 buff 共用，調整需一併評估，故本任務未改。
 - Go `ClearAllBuffsOnDeath` 其餘 buff 的死亡清除策略（與 Java CANCELLATION 不同）不在本任務範圍，僅對覺醒加入例外。
 - Go 的 `UndoPoly` 覺醒守衛對 GM `.undopoly` 也回 1384（Java GM 指令無此檢查）。
