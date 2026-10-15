@@ -414,12 +414,13 @@ func TestWorldDestroyLootKeepsStartCount(t *testing.T) {
 
 func TestWorldItemIndexDisambiguatesByBlessOnly(t *testing.T) {
 	idx := &worldItemIndex{byKey: map[itemKey][]itemCandidate{
-		{Name: "歐西斯頭盔", Gfx: 54, Desc: 0}: {{ID: 20034, Bless: 1}, {ID: 220034, Bless: 2}},
-		{Name: "金幣", Gfx: 1, Desc: 0}:     {{ID: 40308, Bless: 1}},
+		{Name: "歐西斯頭盔", Gfx: 54}: {{ID: 20034, Bless: 1, Desc: [2]uint16{0, 0}}, {ID: 220034, Bless: 2, Desc: [2]uint16{0, 0}}},
+		{Name: "金幣", Gfx: 1}:     {{ID: 40308, Bless: 1, Desc: [2]uint16{0, 0}}},
+		{Name: "大馬士革刀", Gfx: 9}:  {{ID: 50, Bless: 1, Desc: [2]uint16{235, 0}}},
 	}}
-	// 未鑑定（bless 3）：無法唯一辨識 → 以最小 ID 分組並列候選
+	// 未鑑定（bless 3）：無法唯一辨識 → 以名稱分組最小 ID 並列候選
 	res := idx.resolve(invStack{Name: "歐西斯頭盔", InvGfx: 54, Bless: 3, ItemID: 20034})
-	if !res.Ambiguous || res.ItemID != 20034 || len(res.Candidates) != 2 {
+	if !res.Ambiguous || res.Unknown || res.ItemID != 20034 || len(res.Candidates) != 2 {
 		t.Fatalf("未鑑定同名物品應標 ambiguous: %+v", res)
 	}
 	// 已鑑定詛咒版本：唯一
@@ -428,8 +429,24 @@ func TestWorldItemIndexDisambiguatesByBlessOnly(t *testing.T) {
 		t.Fatalf("bless=2 應解為 220034: %+v", res)
 	}
 	res = idx.resolve(invStack{Name: "金幣", InvGfx: 1, Bless: 1, ItemID: 40308})
-	if res.Ambiguous || res.ItemID != 40308 {
+	if res.Ambiguous || res.Unknown || res.ItemID != 40308 {
 		t.Fatalf("金幣應唯一: %+v", res)
+	}
+	// desc 兩種合法來源：商店路徑送 YAML 235、掉落入包路徑送 world.ItemDescID 0，兩者都要命中
+	for _, desc := range []uint16{235, 0} {
+		res = idx.resolve(invStack{Name: "大馬士革刀", InvGfx: 9, DescID: desc, Bless: 3, ItemID: 50})
+		if res.Unknown || res.Ambiguous || res.ItemID != 50 {
+			t.Fatalf("desc=%d 應唯一解為 50: %+v", desc, res)
+		}
+	}
+	// desc 兩種來源都不符，或名稱／gfx 不在表中 → unknown，不得視為唯一
+	res = idx.resolve(invStack{Name: "大馬士革刀", InvGfx: 9, DescID: 999, Bless: 3, ItemID: 50})
+	if !res.Unknown {
+		t.Fatalf("desc 不符應為 unknown: %+v", res)
+	}
+	res = idx.resolve(invStack{Name: "不存在", InvGfx: 1, ItemID: 0})
+	if !res.Unknown {
+		t.Fatalf("不存在的物品應為 unknown: %+v", res)
 	}
 }
 
