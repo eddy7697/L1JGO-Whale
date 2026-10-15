@@ -109,6 +109,7 @@ type NpcInfo struct {
 	SpawnLocY2   int32
 	SpawnAvoidPC bool
 	SpawnScreen  bool
+	SpawnNear    bool // spawnlist.near_spawn：再生時靠近同地圖玩家（Java L1Spawn SPAWN_TYPE_PC_AROUND）
 
 	// State
 	Dead               bool
