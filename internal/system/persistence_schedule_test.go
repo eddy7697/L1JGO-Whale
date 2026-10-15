@@ -101,3 +101,30 @@ func TestAutoSaveSkipsCleanPlayerWithoutWriting(t *testing.T) {
 		t.Fatal("clean player persisted or mutated", saved, err)
 	}
 }
+
+func TestAutoSaveKeepsDeadlinesWhenPopulationDrops(t *testing.T) {
+	for _, survivor := range []int32{1, 100} {
+		s := &PersistenceSystem{world: world.NewState(), interval: 100}
+		for id := int32(1); id <= 100; id++ {
+			s.world.AddPlayer(&world.PlayerInfo{SessionID: uint64(id), CharID: id, Name: fmt.Sprint(id)})
+		}
+		last := 0
+		for tick := 1; tick <= 220; tick++ {
+			if tick == 91 {
+				for id := int32(1); id <= 100; id++ {
+					if id != survivor {
+						s.world.RemovePlayer(uint64(id))
+					}
+				}
+			}
+			for _, p := range s.nextAutoSaveBatch() {
+				if p.CharID == survivor {
+					last = tick
+				}
+			}
+			if tick-last > 100 {
+				t.Fatalf("survivor %d last visit %d missed its deadline at %d after population drop", survivor, last, tick)
+			}
+		}
+	}
+}

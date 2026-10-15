@@ -24,11 +24,12 @@ type PersistenceSystem struct {
 	walRepo    *persist.WALRepo
 	log        *zap.Logger
 	tickCount  int
-	interval   int // each continuously online player is visited within N ticks
-	lastCharID int32
+	interval   int                 // each continuously online player is visited within N ticks
 	players    []*world.PlayerInfo // scratch, owned by the game-loop goroutine
 	autoBatch  []*world.PlayerInfo
 	autoCredit int
+	autoTick   int
+	autoDue    map[int32]int
 	autoSaved  int
 	autoFailed bool
 }
@@ -74,12 +75,16 @@ func (s *PersistenceSystem) Update(_ time.Duration) {
 	s.autoSaved, s.autoFailed = 0, false
 }
 
-// nextAutoSaveBatch visits live character IDs in order. Rebuilding from live
+// nextAutoSaveBatch visits the earliest deadlines first. Rebuilding from live
 // players avoids retaining logged-out sessions or starving newly joined ones.
 // Fractional credit keeps N visits per interval, without increasing database
-// writes when only a few players are online. No tick visits more than
-// ceil(N/interval), even when character IDs collide modulo the interval.
+// writes with a stable population. Due players are still saved if population
+// drops suddenly; lowering the new average rate must not delay an old deadline.
 func (s *PersistenceSystem) nextAutoSaveBatch() []*world.PlayerInfo {
+	s.autoTick++
+	if s.autoDue == nil {
+		s.autoDue = make(map[int32]int)
+	}
 	clear(s.players)
 	s.players = s.players[:0]
 	clear(s.autoBatch)
@@ -87,25 +92,47 @@ func (s *PersistenceSystem) nextAutoSaveBatch() []*world.PlayerInfo {
 	n := s.world.PlayerCount()
 	if n == 0 {
 		s.autoCredit = 0
+		clear(s.autoDue)
 		return nil
 	}
 	interval := max(1, s.interval)
 	s.autoCredit += n
-	quota := s.autoCredit / interval
-	s.autoCredit %= interval
-	if quota == 0 {
+	quota := min(n, max(0, s.autoCredit/interval))
+	overdue := false
+	s.world.AllPlayers(func(p *world.PlayerInfo) {
+		if _, ok := s.autoDue[p.CharID]; !ok {
+			s.autoDue[p.CharID] = s.autoTick + interval - 1
+		}
+		if s.autoDue[p.CharID] <= s.autoTick {
+			overdue = true
+		}
+		s.players = append(s.players, p)
+	})
+	for id := range s.autoDue {
+		if s.world.GetByCharID(id) == nil {
+			delete(s.autoDue, id)
+		}
+	}
+	if quota == 0 && !overdue {
 		return nil
 	}
-	s.world.AllPlayers(func(p *world.PlayerInfo) { s.players = append(s.players, p) })
-	sort.Slice(s.players, func(i, j int) bool { return s.players[i].CharID < s.players[j].CharID })
-	start := sort.Search(n, func(i int) bool { return s.players[i].CharID > s.lastCharID })
-	if start == n {
-		start = 0
+	sort.Slice(s.players, func(i, j int) bool {
+		a, b := s.players[i].CharID, s.players[j].CharID
+		if s.autoDue[a] != s.autoDue[b] {
+			return s.autoDue[a] < s.autoDue[b]
+		}
+		return a < b
+	})
+	for i, p := range s.players {
+		if i >= quota && s.autoDue[p.CharID] > s.autoTick {
+			break
+		}
+		s.autoBatch = append(s.autoBatch, p)
+		s.autoDue[p.CharID] = s.autoTick + interval
 	}
-	for i := 0; i < quota; i++ {
-		s.autoBatch = append(s.autoBatch, s.players[(start+i)%n])
-	}
-	s.lastCharID = s.autoBatch[len(s.autoBatch)-1].CharID
+	// Deadline-forced work borrows future credit, avoiding unnecessary extra
+	// writes after a population change while keeping the save deadline intact.
+	s.autoCredit -= len(s.autoBatch) * interval
 	return s.autoBatch
 }
 
