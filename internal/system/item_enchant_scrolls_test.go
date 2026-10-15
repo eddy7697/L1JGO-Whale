@@ -465,7 +465,7 @@ func TestAccessoryScrollEquippedFailureUnequipsAndRemoves(t *testing.T) {
 
 func TestAccessoryBonusSurvivesWarehouseRoundTrip(t *testing.T) {
 	src := &world.InvItem{ObjectID: 1, ItemID: 20282, Count: 1, Accessory: world.AccessoryBonus{AddMP: 2, AddSP: 1}}
-	row := warehouseItemFromInvItem("acct", "char", 3, src, 1)
+	row := warehouseItemFromInvItem("acct", "char", 3, src, 1, 1)
 	if row.Accessory != src.Accessory {
 		t.Fatalf("倉庫列應保留飾品加成 got=%+v", row.Accessory)
 	}

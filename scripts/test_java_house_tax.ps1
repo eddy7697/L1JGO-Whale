@@ -21,7 +21,7 @@ try {
     $env:L1JGO_TEST_POINTS_DSN = "postgres://fixture:${taskPassword}@127.0.0.1:${taskPort}/fixture?sslmode=disable"
     Push-Location (Split-Path -Parent $PSScriptRoot)
     try {
-        go test ./internal/persist -run '^Test(Auction|HouseTax|EconomyRecovery|EnchantItems)PostgresRoundTrip$' -count=1 -timeout 120s -v
+        go test ./internal/persist -run '^Test(Auction|HouseTax|EconomyRecovery|EnchantItems|Warehouse|Castle)PostgresRoundTrip$' -count=1 -timeout 120s -v
         if ($LASTEXITCODE -ne 0) { throw 'Java house tax and auction persistence round-trip tests failed' }
     } finally { Pop-Location }
 } finally {

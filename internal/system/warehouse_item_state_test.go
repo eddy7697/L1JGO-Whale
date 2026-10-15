@@ -12,7 +12,7 @@ func TestWarehouseItemStateRoundTripPreservesInvItemState(t *testing.T) {
 	item := addTradeStateItem(player)
 	objectID := item.ObjectID
 
-	whItem := warehouseItemFromInvItem("test_account", player.Name, handler.WhTypePersonal, item, 1)
+	whItem := warehouseItemFromInvItem("test_account", player.Name, handler.WhTypePersonal, item, 1, item.Count)
 	if whItem.ItemObjID != objectID {
 		t.Fatalf("倉庫存入快照應保留原 ObjectID，got %d want %d", whItem.ItemObjID, objectID)
 	}
@@ -34,7 +34,7 @@ func TestWarehousePartialStackDepositUsesSeparateWarehouseObjectID(t *testing.T)
 	player := newTradeTestPlayer(t, 1, 100, "倉庫玩家")
 	item := player.Inv.AddItem(1001, 10, "測試藥水", 101, 10, true, 1)
 
-	whItem := warehouseItemFromInvItem("test_account", player.Name, handler.WhTypePersonal, item, 3)
+	whItem := warehouseItemFromInvItem("test_account", player.Name, handler.WhTypePersonal, item, 3, item.Count)
 	if whItem.ItemObjID == 0 {
 		t.Fatal("部分堆疊存入倉庫應建立可追蹤的新 ObjectID")
 	}
