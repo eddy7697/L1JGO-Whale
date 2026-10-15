@@ -1,8 +1,10 @@
 package main
 
 import (
+	"github.com/l1jgo/server/internal/net/packet"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestDiagnosticPercentilesIncludeTail(t *testing.T) {
@@ -31,5 +33,27 @@ func TestDiagnosticsRefuseOverwrite(t *testing.T) {
 	defer d.close()
 	if _, err = newLoopDiagnostics(path); err == nil {
 		t.Fatal("overwrote previous run")
+	}
+}
+
+func TestPacketDiagnosticsSeparateStateAndOpcode(t *testing.T) {
+	d, err := newLoopDiagnostics(filepath.Join(t.TempDir(), "loop.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+	d.observePacket(29, packet.StateInWorld, 150*time.Millisecond)
+	d.observePacket(29, packet.StateInWorld, 2*time.Millisecond)
+	d.observePacket(29, packet.StateAuthenticated, time.Millisecond)
+	d.observePacket(7, packet.StateInWorld, 3*time.Millisecond)
+	if len(d.packetNames) != 3 {
+		t.Fatalf("unbounded/repeated names: %v", d.packetNames)
+	}
+	s := summarizeDurations(d.values["packet.InWorld.29"])
+	if s.Count != 2 || s.Total != 152 || s.Max != 150 {
+		t.Fatalf("lost slow handler: %+v", s)
+	}
+	if len(d.values["packet.Authenticated.29"]) != 1 || len(d.values["packet.InWorld.7"]) != 1 {
+		t.Fatal("mixed handler/state timing")
 	}
 }

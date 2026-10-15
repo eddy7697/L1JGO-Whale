@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	coresys "github.com/l1jgo/server/internal/core/system"
+	"github.com/l1jgo/server/internal/net/packet"
 )
 
 // Explicit opt-in, local JSONL only. No HTTP listener or credentials are emitted.
@@ -18,11 +19,12 @@ import (
 // and thus memory does not grow with a long soak. OS process metrics are collected
 // out of process by the harness to avoid repeated runtime.ReadMemStats pauses.
 type loopDiagnostics struct {
-	file    *os.File
-	encoder *json.Encoder
-	next    time.Time
-	values  map[string][]float64
-	names   map[coresys.System]string
+	file        *os.File
+	encoder     *json.Encoder
+	next        time.Time
+	values      map[string][]float64
+	names       map[coresys.System]string
+	packetNames map[packetTimingKey]string
 }
 
 func newLoopDiagnostics(path string) (*loopDiagnostics, error) {
@@ -33,7 +35,7 @@ func newLoopDiagnostics(path string) (*loopDiagnostics, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &loopDiagnostics{file: f, encoder: json.NewEncoder(f), next: time.Now().Add(time.Second), values: map[string][]float64{}, names: map[coresys.System]string{}}, nil
+	return &loopDiagnostics{file: f, encoder: json.NewEncoder(f), next: time.Now().Add(time.Second), values: map[string][]float64{}, names: map[coresys.System]string{}, packetNames: map[packetTimingKey]string{}}, nil
 }
 func (d *loopDiagnostics) close() {
 	if d != nil {
@@ -53,6 +55,21 @@ func (d *loopDiagnostics) observe(s coresys.System, dt time.Duration) {
 		d.names[s] = name
 	}
 	d.record(name, dt)
+}
+
+type packetTimingKey struct {
+	opcode byte
+	state  packet.SessionState
+}
+
+func (d *loopDiagnostics) observePacket(opcode byte, state packet.SessionState, elapsed time.Duration) {
+	key := packetTimingKey{opcode, state}
+	name := d.packetNames[key]
+	if name == "" {
+		name = fmt.Sprintf("packet.%s.%d", state, opcode)
+		d.packetNames[key] = name
+	}
+	d.record(name, elapsed)
 }
 
 type durationSummary struct {

@@ -652,6 +652,7 @@ func run() error {
 	defer diagnostics.close()
 	if diagnostics != nil {
 		runner.Observe = diagnostics.observe
+		pktReg.ObserveDispatch = diagnostics.observePacket
 	}
 	// Phase 0: Input — 註冊到 Runner，並由 inputPoll 以 2ms 頻率高頻驅動
 	// （透過 Runner.TickPhase 在系統 tick 之間只跑 Phase 0，消除 0~200ms 的輸入延遲）
@@ -905,6 +906,7 @@ func run() error {
 				diagnostics.close()
 				diagnostics = nil
 				runner.Observe = nil
+				pktReg.ObserveDispatch = nil
 			}
 		}
 	}
