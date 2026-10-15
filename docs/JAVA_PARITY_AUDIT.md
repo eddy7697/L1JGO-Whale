@@ -33,7 +33,7 @@
 | 客戶端封包 `C_*` | 88 | 50 | 23 | 4 | 另 6 個 Java 未接線、3 個 Java opcode > 255 永遠不會觸發 |
 | GM 指令 | 59 | 55 | 4 | 0 | Java 另有 `crazy`/`save`/`system` 三個指令類別不存在 |
 | 伺服器封包 `S_*` | 173 | 多數 | 約 10 | 約 12 | 另有 3 個送錯格式、2 個 opcode 數值需實機驗證 |
-| 世界模型與計時器 | 約 100 | 約 55 | 約 25 | 約 20 | 整套缺：UB、屠龍、Boss 循環、地獄、村莊、盟屋稅 |
+| 世界模型與計時器 | 約 100 | 約 56 | 約 25 | 約 19 | 整套缺：UB、屠龍、Boss 循環、村莊；地獄、盟屋稅已實作待實機，數量仍為粗估 |
 | 資料表 | 76 張 SQL | 多數已轉 YAML | 製作/寶箱/升級為測試資料 | 6 張無對應 | 見第五節 |
 | 設定鍵 | 約 140 | 約 60 | — | — | 多數玩法開關寫死或不存在，見第六節 |
 
@@ -81,7 +81,7 @@
 | 2-4 | Boss 循環生成 | `L1BossCycle`、`L1BossSpawn`、`BossCycle.xml`、`spawnlist_boss` | 無 | 待辦 | |
 | 2-5 | 限時生成 | `spawnlist_time`、`L1SpawnTime`；`near_spawn`；min/max 重生隨機；`spawn_type`、`delay_interval` | 五筆時間規則匯入、四筆掛接，遊戲時間跨午夜、開服等待／到期移除、屍體後 `[min,max)` 隨機與 0/0 重生、417 筆 near 玩家 30 格與三秒重試、ShowID 隔離 | 待驗證 | `6218922`、Claude `72dc9cf`／`e3fbdb4`，整合 `5331d96`；build/vet/全測試通過。孤兒 62092 警告；V-20 實機驗證。tick、邊界選點與既有群組週期差異見 `JAVA_SPAWN_HANDOFF.md` |
 | 2-6 | 村莊系統 | `HomeTownTimeController`、`L1TownLocation`、`town` 表；NPC 動作 set/clear/ask/get/townscore；村莊稅；`TOWN_TELEPORT`（PacketBox 176）；`C_SendLocation` 0x30 | 只有 GM `.hometown daily/monthly`（`gmcommand_admin.go:463`）；`world/gametime.go` 無 onDayChanged listener；`shop.go:81-100` 無村莊稅 | 待辦 | |
-| 2-7 | 盟屋稅 | `HouseTaxTimeController` 欠稅收回送拍（10 萬底價、5 天）；管家 pay/payfee/expel/rem | `house_repo.go:69` `UpdateTaxDeadline` 從未被呼叫；管家只有 name/tel/upgrade/hall/agsell | 待辦 | |
+| 2-7 | 盟屋稅 | 開服與每 10 分鐘嚴格過期收回送拍（10 萬、5 天）；pay/payfee 每次 2000、剩餘至少半期免繳；expel；rem 原碼無動作 | 已接稅期系統、管家頁面／驅逐／關窗、扣款與期限同筆交易、收回與拍賣／血盟清除同筆交易；沿用預設 10 天設定 | 待驗證 | `3e9db65`，Claude `9ab6986`／`a9f57c3`；build/vet/全測試與隔離 PostgreSQL 回歸通過。V-21；保留 Java 收回後 basement=true，詳細語義見 `JAVA_AUCTION_HANDOFF.md` 的 2-7 補充 |
 | 2-8 | 裝備觸發魔法 | `L1EquipSpell`、`equip_spell_def`、`weapon_spell`、`armor_spell`、`spell_scroll`、`character_item_spell` | 無 | 待辦 | |
 | 2-9 | 限時道具 | `ItemExpireTimeController`（`delete_day`/`unit_type`）、`L1EquipmentTimer`（`max_use_time`）、封印 `can_seal` | `InvItem` 無 deleteTime/remainingTime；封印只有顯示旗標（`handler/item.go:632`） | 待辦 | |
 | 2-10 | 業／友好度 | `L1Karma`：NPC karma、擊殺增減、依業等級主動攻擊、NPC 兌換 | 只有欄位與 `S_Karma`（`pk.go:154`） | 待辦 | |
@@ -183,7 +183,7 @@ Java `altsettings` / `rates` / `charsettings` / `fights` 約 140 鍵，Go `confi
 
 `NonPvP`、`AutoLoot`、`NoviceProtectionIsActive`／`NoviceMaxLevel`／`ProtectionLevelRange`、`MaxClanMember`、`MaxPT`／`MaxChatPT`、`LootingRange`、`GDropItemTime`／`ItemDeletionTime`／`NpcDeletionTime`、`WarTime`／`WarInterval`、`ElixirMaxUses`／`ElixirStatCap`、`RateKarma`、`RateShopPurchasingPrice`／`RateShopSellingPrice`、`RateDropAdena` 與 `RateDropItems` 分離、`Lv50Exp`…`Lv99Exp`、各職業 `MaxHP`／`MaxMP`、`MaxHpMpValue`、`MaxDollCount`、`MaxPersonalInventoryItem`／`MaxPersonalWarehouseItem`／`MaxClanWarehouseItem`、`ClanAlliance`、`ReturnToNature`、`RevivalPotion`、`TalkingScrollQuest`、`GlobalChatLevel`／`WhisperChatLevel`、`WhoCommand`、`SpawnHomePoint*`、`ElementalStoneAmount`、`MagicStoneAttr`／`MagicStoneLevel`、`CreateChance*`、`AttrEnchantChance`、`FightIsActive`、`SimWarPenalty`、`InitBossSpawn`、`ShowDamageGfx`、`EnableHpMp32bit`。
 
-`HouseTaxInterval` 已於 1-24 接為 `[gameplay] house_tax_interval_days`（預設 10）；目前用於結標後稅期，收稅控制器仍待 2-7。
+`HouseTaxInterval` 已於 1-24 接為 `[gameplay] house_tax_interval_days`（預設 10），第六批 2-7 亦用於繳稅延期與收回後稅期。稅額 2000 與檢查週期 10 分鐘依 Java 固定值。
 
 ## 七、尚未逐項比對
 
@@ -202,7 +202,7 @@ Java `altsettings` / `rates` / `charsettings` / `fights` 約 140 鍵，Go `confi
 
 1. 第一節缺陷（攻城、盟戰、寵物目標、卷軸、封包格式、旅館鑰匙、經驗公式、掉落倍率）。
 2. 第五節資料轉檔（製作、寶箱、回城點、生怪核對）。
-3. 第二節系統，先做精靈屬性、盟屋稅、村莊、限時道具、業，再做 UB、屠龍、Boss 循環。
+3. 第二節精靈屬性、盟屋稅已實作待實機；接續村莊、限時道具、業，再做 UB、屠龍、Boss 循環。
 
 ## 修訂紀錄
 
@@ -223,3 +223,4 @@ Java `altsettings` / `rates` / `charsettings` / `fights` 約 140 鍵，Go `confi
 | 2026-10-15 | 第三批與既有 Claude Code session 協作 1-24、1-25：盟屋拍賣四分支、金幣／所有權交易保存與出價失敗回滾；龍騎士三覺醒數值、6894、扣魔、再施放及死亡／重登生命週期。新增隔離 PostgreSQL 拍賣回歸與實機 V-17／V-18，兩項標待驗證；覺醒 GM 邊界剩餘差異另列交接待辦，2-7 收稅未實作。 |
 | 2026-10-15 | 第四批與同一 Claude Code session 協作：1-19 依現行 Java DB 完成兩表資料對齊與可重現匯入，獨立保留 54 筆 Go 專屬點位以免副本入口消失，新增 V-19；修正 1-25 死亡 GM 清除外觀封包與 GM 變身守衛，穩定既有震暈測試。1-19／1-25 保持待實機驗證；2-5 排程與第六節事件開關仍未完成。 |
 | 2026-10-15 | 第五批與同一 Claude Code session 完成 2-5 伺服器排程：限時、隨機重生、near_spawn 及嚴格回退，保留 Java 0/0 與不刪除跨窗語義。五筆時間資料中 62092 為孤兒，四筆實際生效。新增 V-20，2-5 改待驗證；第六節事件開關與完整群組全滅週期仍未新增。 |
+| 2026-10-15 | 第六批與同一 Claude Code session 實作 2-7：管家繳稅、驅逐與 Java 空 rem 分支；稅期檢查、欠稅收回及兩類原子交易。保留 Java 半期免繳、原期限加天、收回後 basement=true。新增 V-21 與隔離 PostgreSQL 回歸，2-7 標待驗證；未部署或改動現有遊戲資料庫。 |
