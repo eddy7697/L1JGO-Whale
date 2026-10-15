@@ -104,10 +104,8 @@ func HandleChangeChar(sess *net.Session, _ *packet.Reader, deps *Deps) {
 		// Save inventory
 		if deps.ItemRepo != nil {
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-			if err := deps.ItemRepo.SavePlayerInventory(ctx2, player); err != nil {
-				deps.Log.Error("切換角色時存檔背包失敗",
-					zap.String("name", player.Name), zap.Error(err))
-			}
+			defer cancel2()
+			deps.ItemRepo.SavePlayerInventoryOnExit(ctx2, player)
 			cancel2()
 		}
 

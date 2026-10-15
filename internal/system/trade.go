@@ -190,6 +190,8 @@ func (s *TradeSystem) addGoldToTrade(sess *net.Session, player, partner *world.P
 		adena := player.Inv.FindByItemID(world.AdenaItemID)
 		if adena != nil {
 			adena.Count += player.TradeGold
+		} else {
+			player.Inv.AddItem(world.AdenaItemID, player.TradeGold, "金幣", 0, 0, true, 1)
 		}
 		player.TradeGold = 0
 	}
@@ -257,11 +259,25 @@ func (s *TradeSystem) CancelIfActive(player *world.PlayerInfo) {
 
 // executeTrade 執行物品+金幣交換。物品已在 AddItem 時從來源扣除。
 func (s *TradeSystem) executeTrade(p1, p2 *world.PlayerInfo) {
+	inv1, ok1 := tradeResultInventory(p1, p2)
+	inv2, ok2 := tradeResultInventory(p2, p1)
+	if !ok1 || !ok2 {
+		s.cancelTrade(p1, p2)
+		return
+	}
+	// Full endpoint snapshots also include acquisitions and consumption since
+	// the last save. Replaying a delta against an older inventory cannot do so.
+	if !persistInventoryMutation(s.deps,
+		persist.InventorySnapshot{CharID: p1.CharID, Inventory: inv1, Equipment: &p1.Equip},
+		persist.InventorySnapshot{CharID: p2.CharID, Inventory: inv2, Equipment: &p2.Equip}) {
+		s.cancelTrade(p1, p2)
+		return
+	}
 	// 建構 WAL 條目
 	walEntries := buildTradeWALEntries(p1, p2)
 
 	// 先寫入 WAL（安全保障）
-	if len(walEntries) > 0 && s.deps.WALRepo != nil {
+	if s.deps.ItemRepo == nil && len(walEntries) > 0 && s.deps.WALRepo != nil {
 		ctx := context.Background()
 		if err := s.deps.WALRepo.WriteWAL(ctx, walEntries); err != nil {
 			s.deps.Log.Error("交易 WAL 寫入失敗，取消交易", zap.Error(err))
@@ -292,6 +308,7 @@ func (s *TradeSystem) executeTrade(p1, p2 *world.PlayerInfo) {
 
 	clearTradeState(p1)
 	clearTradeState(p2)
+	p1.Dirty, p2.Dirty = true, true
 
 	s.deps.Log.Info(fmt.Sprintf("交易完成  玩家1=%s  玩家2=%s", p1.Name, p2.Name))
 }

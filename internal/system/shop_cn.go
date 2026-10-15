@@ -2,6 +2,7 @@ package system
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/l1jgo/server/internal/data"
 	"github.com/l1jgo/server/internal/handler"
@@ -22,6 +23,24 @@ func NewShopCnSystem(deps *handler.Deps) *ShopCnSystem {
 
 // BuyCnItem 購買天寶幣商城物品（扣幣+給物品）。
 func (s *ShopCnSystem) BuyCnItem(sess *net.Session, player *world.PlayerInfo, cnItem *data.ShopCnItem, buyCount, actualCount int32) {
+	pack := cnItem.PackCount
+	if pack < 1 {
+		pack = 1
+	}
+	packed := int64(buyCount) * int64(pack)
+	if buyCount <= 0 || cnItem.SellingPrice < 0 || packed <= 0 || packed > math.MaxInt32 || int64(actualCount) != packed {
+		return
+	}
+	info := s.deps.Items.Get(cnItem.ItemID)
+	if info == nil || !canReceiveItem(player, cnItem.ItemID, actualCount, info.Stackable) {
+		return
+	}
+	if !info.Stackable && int64(player.Inv.Size())+packed > world.MaxInventorySize {
+		return
+	}
+	if player.Inv.IsOverWeightAdd(info.Weight, actualCount, world.PlayerMaxWeight(player)) {
+		return
+	}
 	totalPrice := int64(cnItem.SellingPrice) * int64(buyCount)
 	if totalPrice > 2_000_000_000 {
 		handler.SendServerMessageArgs(sess, 904, "2000000000")
@@ -97,6 +116,9 @@ func (s *ShopCnSystem) BuyCnItem(sess *net.Session, player *world.PlayerInfo, cn
 
 // SellCnItem 回收物品換天寶幣（移除物品+給幣）。
 func (s *ShopCnSystem) SellCnItem(sess *net.Session, player *world.PlayerInfo, item *world.InvItem, sellCount, recyclePrice int32) {
+	if item == nil || sellCount <= 0 || recyclePrice <= 0 || item.Equipped || item.Bless >= 128 {
+		return
+	}
 	// 限制回收數量
 	if sellCount > item.Count {
 		sellCount = item.Count
@@ -108,6 +130,9 @@ func (s *ShopCnSystem) SellCnItem(sess *net.Session, player *world.PlayerInfo, i
 		totalPrice = 2_000_000_000
 	}
 	price := int32(totalPrice)
+	if !canReceiveItem(player, handler.CnCurrencyItemID, price, true) {
+		return
+	}
 	if s.deps.ItemCreate == nil || s.deps.Items == nil || s.deps.Items.Get(handler.CnCurrencyItemID) == nil {
 		return
 	}

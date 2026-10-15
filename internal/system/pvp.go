@@ -538,12 +538,16 @@ func (s *PvPSystem) dropOneItem(victim *world.PlayerInfo) {
 	if item.Stackable && item.Count > 0 {
 		dropCount = item.Count
 	}
+	if !persistGroundRemoval(s.deps, victim, item.ObjectID, dropCount) {
+		return
+	}
 
 	gndItem := &world.GroundItem{
 		ID:         item.ObjectID,
 		ItemID:     item.ItemID,
 		Count:      dropCount,
 		EnchantLvl: item.EnchantLvl,
+		Item:       cloneInventoryItemForGround(item, dropCount),
 		Name:       itemInfo.Name,
 		GrdGfx:     itemInfo.GrdGfx,
 		X:          victim.X,
@@ -553,7 +557,8 @@ func (s *PvPSystem) dropOneItem(victim *world.PlayerInfo) {
 	}
 	s.deps.World.AddGroundItem(gndItem)
 
-	victim.Inv.RemoveItem(item.ObjectID, 0)
+	victim.Inv.RemoveItem(item.ObjectID, dropCount)
+	victim.Dirty = true
 	handler.SendRemoveInventoryItem(victim.Session, item.ObjectID)
 	handler.SendWeightUpdate(victim.Session, victim)
 

@@ -62,6 +62,10 @@ func (s *ItemGroundSystem) DropItem(sess *net.Session, player *world.PlayerInfo,
 	if item == nil {
 		return
 	}
+	info := s.deps.Items.Get(item.ItemID)
+	if info == nil || !info.Tradeable || item.Bless >= 128 {
+		return
+	}
 
 	// 已裝備的物品不可掉落
 	if item.Equipped {
@@ -80,8 +84,12 @@ func (s *ItemGroundSystem) DropItem(sess *net.Session, player *world.PlayerInfo,
 	itemName := item.Name
 	enchantLvl := item.EnchantLvl
 	itemSnapshot := cloneInventoryItemForGround(item, count)
+	if !persistGroundRemoval(s.deps, player, objectID, count) {
+		return
+	}
 
 	removed := player.Inv.RemoveItem(objectID, count)
+	player.Dirty = true
 	if removed {
 		handler.SendRemoveInventoryItem(sess, objectID)
 	} else {
@@ -197,6 +205,9 @@ func (s *ItemGroundSystem) PickupItem(sess *net.Session, player *world.PlayerInf
 
 	// 負重檢查
 	pickupInfo := s.deps.Items.Get(gndItem.ItemID)
+	if pickupInfo == nil || !canReceiveItem(player, gndItem.ItemID, gndItem.Count, pickupInfo.Stackable || gndItem.ItemID == world.AdenaItemID) {
+		return
+	}
 	if pickupInfo != nil {
 		// Java C_PickUpItem → L1Inventory.checkAddItem == WEIGHT_OVER → S_ServerMessage(82)
 		maxW := world.PlayerMaxWeight(player)
@@ -236,6 +247,7 @@ func (s *ItemGroundSystem) PickupItem(sess *net.Session, player *world.PlayerInf
 		bless = byte(itemInfo.Bless)
 	}
 	invItem := player.Inv.AddItem(gndItem.ItemID, gndItem.Count, itemName, invGfx, weight, stackable, bless)
+	player.Dirty = true
 	if gndItem.Item != nil {
 		copyInventoryItemState(invItem, gndItem.Item)
 	} else {

@@ -5,6 +5,7 @@ import (
 
 	"github.com/l1jgo/server/internal/data"
 	"github.com/l1jgo/server/internal/handler"
+	"github.com/l1jgo/server/internal/persist"
 	"github.com/l1jgo/server/internal/world"
 	"go.uber.org/zap"
 )
@@ -111,7 +112,10 @@ func (s *FishingSystem) Tick(player *world.PlayerInfo) {
 	}
 
 	// 消耗餌料
-	s.deps.NpcSvc.ConsumeItem(player.Session, player, bait.ObjectID, 1)
+	if !s.deps.NpcSvc.ConsumeItem(player.Session, player, bait.ObjectID, 1) {
+		s.StopFishing(player, true)
+		return
+	}
 
 	// 隨機獲得魚
 	fish := rollFishReward()
@@ -159,6 +163,12 @@ func (s *FishingSystem) dropFishIfCannotCarry(player *world.PlayerInfo, fishID i
 		return false
 	}
 	s.StopFishing(player, true)
+	// The reward can be picked up by another player after protection expires;
+	// its consumed bait must not return from the fisher's older DB inventory.
+	owned, err := player.InventoryForSave()
+	if err != nil || !persistInventoryMutation(s.deps, persist.InventorySnapshot{CharID: player.CharID, Inventory: owned, Equipment: &player.Equip}) {
+		return true
+	}
 	item := &world.InvItem{
 		ItemID: fishID, Count: 1, Name: info.Name,
 		InvGfx: info.InvGfx, Weight: info.Weight,

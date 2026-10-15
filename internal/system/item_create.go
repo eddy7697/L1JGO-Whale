@@ -46,6 +46,9 @@ func (s *ItemCreateSystem) GiveItemWithOptions(sess *net.Session, player *world.
 	}
 
 	stackable := info.Stackable || itemID == world.AdenaItemID
+	if !opts.SingleItem && !canReceiveItem(player, itemID, count, stackable) {
+		return nil, false
+	}
 	newSlots := int32(1)
 	if opts.SingleItem {
 		newSlots = 1
@@ -112,6 +115,7 @@ func (s *ItemCreateSystem) GiveItemWithOptions(sess *net.Session, player *world.
 	if sess != nil {
 		handler.SendWeightUpdate(sess, player)
 	}
+	player.Dirty = true
 	return last, true
 }
 

@@ -8,11 +8,26 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/l1jgo/server/internal/world"
 )
 
 type commitReplyTx struct {
 	pgx.Tx
 	reply error
+}
+
+func TestInventoryExitFailureCannotReturnToCharacterSelection(t *testing.T) {
+	defer func() {
+		p := recover()
+		err, ok := p.(*InventoryExitError)
+		if !ok || err.CharID != 101 || !err.UnrecoverableState() {
+			t.Fatalf("expected fatal inventory exit failure, got %v", p)
+		}
+	}()
+	// Missing live inventory fails before DB access, exercising the same exit
+	// guard used by disconnect and character selection for all save errors.
+	(&ItemRepo{}).SavePlayerInventoryOnExit(context.Background(), &world.PlayerInfo{CharID: 101})
+	t.Fatal("returned after losing the character's authoritative inventory")
 }
 
 func (tx commitReplyTx) Commit(context.Context) error { return tx.reply }

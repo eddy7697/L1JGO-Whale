@@ -130,6 +130,64 @@ func TestEconomyRecoveryPostgresRoundTrip(t *testing.T) {
 			t.Fatalf("second startup: %d, %v", n, err)
 		}
 	}
+	t.Run("drop removal commits before another character can save pickup", func(t *testing.T) {
+		reset()
+		item := &world.InvItem{ObjectID: 500000777, ItemID: 1, Count: 1, EnchantLvl: 7, ChargeCount: 5}
+		save(102, inv(102, 1000, item))
+		if err := items.SaveInventoryMutation(ctx, InventorySnapshot{CharID: 102, Inventory: inv(102, 1000)}); err != nil {
+			t.Fatal(err)
+		}
+		// Only the recipient subsequently saves; sender never logs out cleanly.
+		save(101, inv(101, 0, item))
+		recoverTwice()
+		var copies int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM character_items WHERE obj_id=500000777`).Scan(&copies); err != nil {
+			t.Fatal(err)
+		}
+		if copies != 1 {
+			t.Fatalf("dropped item has %d copies after restart", copies)
+		}
+	})
+	t.Run("exchange snapshots include unsaved purchases and both participants", func(t *testing.T) {
+		reset()
+		save(102, inv(102, 1000))
+		save(101, inv(101, 100))
+		// Sender bought a sword for 400 after its last save, then sold it to
+		// receiver for 50. A delta replay against 1000 would refund the cost.
+		item := &world.InvItem{ObjectID: 500000778, ItemID: 1, Count: 1, EnchantLvl: 6}
+		if err := items.SaveInventoryMutation(ctx,
+			InventorySnapshot{CharID: 102, Inventory: inv(102, 650)},
+			InventorySnapshot{CharID: 101, Inventory: inv(101, 50, item)}); err != nil {
+			t.Fatal(err)
+		}
+		recoverTwice()
+		if gold(102) != 650 || gold(101) != 50 {
+			t.Fatal("exchange replay refunded unsaved consumption")
+		}
+		rows, err := items.LoadByCharID(ctx, 101)
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("lost purchased item: %+v %v", rows, err)
+		}
+	})
+	t.Run("failed second endpoint rolls back first and its WAL checkpoint", func(t *testing.T) {
+		reset()
+		save(102, inv(102, 1000))
+		save(101, inv(101, 100))
+		transfer(10)
+		err := items.SaveInventoryMutation(ctx,
+			InventorySnapshot{CharID: 102, Inventory: inv(102, 990)},
+			InventorySnapshot{CharID: 999999, Inventory: inv(999999, 110)}) // missing character FK
+		if err == nil {
+			t.Fatal("accepted missing recipient")
+		}
+		if gold(102) != 1000 {
+			t.Fatal("first endpoint committed despite second failure")
+		}
+		recoverTwice()
+		if gold(102) != 990 || gold(101) != 110 {
+			t.Fatal("failed transfer acknowledged an unsaved WAL side")
+		}
+	})
 	t.Run("trade receipt then tax then crash cannot replay receipt twice", func(t *testing.T) {
 		reset()
 		save(102, inv(102, 100000))

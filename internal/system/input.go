@@ -396,12 +396,8 @@ func (s *InputSystem) handleDisconnect(sess *net.Session) {
 		// Save inventory items to DB
 		if s.itemRepo != nil {
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-			if err := s.itemRepo.SavePlayerInventory(ctx2, player); err != nil {
-				s.log.Error("斷線存檔背包失敗",
-					zap.String("name", player.Name),
-					zap.Error(err),
-				)
-			}
+			defer cancel2()
+			s.itemRepo.SavePlayerInventoryOnExit(ctx2, player)
 			cancel2()
 		}
 
