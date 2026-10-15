@@ -15,6 +15,7 @@ import (
 	"github.com/l1jgo/server/internal/data"
 	"github.com/l1jgo/server/internal/persist"
 	"github.com/l1jgo/server/internal/scripting"
+	"github.com/l1jgo/server/internal/world"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
@@ -27,6 +28,16 @@ type fixturePoint struct {
 	X     int32 `json:"x"`
 	Y     int32 `json:"y"`
 }
+
+type fixtureGear struct {
+	ItemID int32           `json:"item_id"`
+	Slot   world.EquipSlot `json:"equip_slot"`
+}
+
+// Ordinary unenchanted, mage-compatible equipment from the original catalog.
+// It replaces filler inventory slots; all bonuses are applied by normal login.
+var worldPvEGear = []fixtureGear{{131, world.SlotWeapon}, {20111, world.SlotArmor}, {20063, world.SlotCloak}, {20002, world.SlotHelm}, {20192, world.SlotBoots}}
+
 type fixtureActor struct {
 	fixturePoint
 	Index        int          `json:"index"`
@@ -512,7 +523,12 @@ func runWorldFixture(ctx context.Context, pool *pgxpool.Pool, o options) error {
 			case 7:
 				item, count = 40013, 5
 			}
-			batch.Queue(`INSERT INTO character_items(char_id,item_id,count,bless,obj_id) VALUES($1,$2,$3,1,$4)`, 10000+a.Index, item, count, 1000000+a.Index*100+slot)
+			equipSlot := world.SlotNone
+			if a.Role == "pve" && slot >= 8 && slot-8 < len(worldPvEGear) {
+				gear := worldPvEGear[slot-8]
+				item, equipSlot = int(gear.ItemID), gear.Slot
+			}
+			batch.Queue(`INSERT INTO character_items(char_id,item_id,count,bless,obj_id,equipped,equip_slot) VALUES($1,$2,$3,1,$4,$5,$6)`, 10000+a.Index, item, count, 1000000+a.Index*100+slot, equipSlot != world.SlotNone, int16(equipSlot))
 			batch.Queue(`INSERT INTO world_fixture_initial VALUES($1,$2,$3)`, a.Index, item, count)
 		}
 		if err = tx.SendBatch(ctx, batch).Close(); err != nil {
@@ -527,15 +543,6 @@ func runWorldFixture(ctx context.Context, pool *pgxpool.Pool, o options) error {
 
 func writeWorldTopology(o options, f fixtureManifest, spawns []data.SpawnEntry) error {
 	counts := map[string][]int{"all": {}, "spread": {}, "hotspot": {}}
-	engine, err := scripting.NewEngine(filepath.Join(o.source, "scripts"), zap.NewNop())
-	if err != nil {
-		return err
-	}
-	fixtureExp := engine.ExpForLevel(50)
-	engine.Close()
-	if fixtureExp <= 0 {
-		return fmt.Errorf("invalid level50 experience from original scripts")
-	}
 	for _, a := range f.Actors {
 		n := 0
 		for _, b := range f.Actors {
@@ -562,7 +569,7 @@ func writeWorldTopology(o options, f fixtureManifest, spawns []data.SpawnEntry) 
 	for _, s := range spawns {
 		added += s.Count
 	}
-	raw, err := json.MarshalIndent(map[string]any{"layout": o.worldLayout, "clients": o.clients, "inventory_slots": o.slots, "added_npc_instances": added, "original_world_preserved": true, "placement_excludes_original_hostile_spawn_envelopes": true, "nearby_players_chebyshev_20": summary, "character": map[string]any{"class": "wizard", "level": 50, "str": 8, "dex": 7, "con": 16, "wis": 18, "cha": 8, "int": 18, "hp": 500, "mp": 500, "gm": false}, "limitations": []string{"PvE uses original level15 lizardman45156 (HP160), three per actor; this does not represent every boss or large spell interaction.", "Hotspot covers a 40x40 area; edge actors see fewer neighbors than central actors.", "One machine hosts server, PostgreSQL container and bots; network delay is excluded."}}, "", "  ")
+	raw, err := json.MarshalIndent(map[string]any{"layout": o.worldLayout, "clients": o.clients, "inventory_slots": o.slots, "added_npc_instances": added, "original_world_preserved": true, "placement_excludes_original_hostile_spawn_envelopes": true, "nearby_players_chebyshev_20": summary, "character": map[string]any{"class": "wizard", "level": 50, "str": 8, "dex": 7, "con": 16, "wis": 18, "cha": 8, "int": 18, "hp": 500, "mp": 500, "gm": false, "pve_equipment": worldPvEGear, "pve_equipment_enchant": 0}, "limitations": []string{"PvE uses original level15 lizardman45156 (HP160), three per actor; this does not represent every boss or large spell interaction.", "Hotspot covers a 40x40 area; edge actors see fewer neighbors than central actors.", "One machine hosts server, PostgreSQL container and bots; network delay is excluded."}}, "", "  ")
 	if err != nil {
 		return err
 	}

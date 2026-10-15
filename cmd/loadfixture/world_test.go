@@ -186,7 +186,7 @@ func TestWorldFixturePostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	objectRows, err := pool.Query(context.Background(), `SELECT char_id-10000,obj_id,item_id,count FROM character_items`)
+	objectRows, err := pool.Query(context.Background(), `SELECT char_id-10000,obj_id,item_id,count,equipped FROM character_items`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,10 +194,13 @@ func TestWorldFixturePostgres(t *testing.T) {
 	for objectRows.Next() {
 		var actor int
 		var obj worldObjectHolding
-		if err = objectRows.Scan(&actor, &obj.ObjectID, &obj.ItemID, &obj.Count); err != nil {
+		if err = objectRows.Scan(&actor, &obj.ObjectID, &obj.ItemID, &obj.Count, &obj.Equipped); err != nil {
 			t.Fatal(err)
 		}
 		info := catalog.items.Get(obj.ItemID)
+		if obj.Equipped && (!info.UseMage || info.MinLevel > 50 || (info.MaxLevel != 0 && info.MaxLevel < 50)) {
+			t.Fatalf("illegal fixture equipment %d", obj.ItemID)
+		}
 		weights[actor] += world.StackWeight(info.Weight, int32(obj.Count))
 		obj.Name, obj.Gfx, obj.Desc, obj.Bless = info.Name, uint16(info.InvGfx), uint16(info.ItemDescID), 1
 		obj.Candidates = catalog.candidates(obj)
