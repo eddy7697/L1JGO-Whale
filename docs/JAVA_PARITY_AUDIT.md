@@ -2,10 +2,10 @@
 
 本文件是 Go 版與 Java 權威版（`E:/L1JTW-Eddy`，`l1j.server.server` 套件）的功能對照總表，供多人共工時認領與追蹤。
 
-- 盤點日期：2026-10-13。方式為唯讀交叉閱讀兩邊原始碼與資料，未實機驗證。
+- 初版盤點日期：2026-10-13。方式為唯讀交叉閱讀兩邊原始碼與資料；後續實作依各列與修訂紀錄追蹤。最近一次現況校正為 2026-10-16（基準 `master ecd5594`），未實機驗證。
 - 對照基準：Java 版行為即權威。Go 端刻意偏離的地方也列為差異，需要保留時請在「備註」寫明原因。
 - 範圍排除（使用者決定）：**商城點數**（`custompoint/`、`.cpadd` `.cpquery` `.cpshopreload`、`S_CustomPointShopSellList`）不搬移；**自動練功機器人**（`AutoLvBot*`、`S_AutoSellList`、`S_MonsterExcludeList`、`S_SkillSelectList`）日後再處理。
-- Go 檔案路徑均相對於 `internal/`，行號為盤點當日。
+- Go 檔案路徑均相對於 `internal/`（明列 `docs/`、`scripts/`、`data/yaml/` 者除外），行號為各列最近盤點當日，可能隨後續程式變更移動。
 
 ## 如何更新本表
 
@@ -28,14 +28,21 @@
 
 ## 總覽
 
-| 面向 | Java 數量 | 完整 | 部分 | 缺少 | 備註 |
-|---|---|---|---|---|---|
-| 客戶端封包 `C_*` | 88 | 50 | 23 | 4 | 另 6 個 Java 未接線、3 個 Java opcode > 255 永遠不會觸發 |
-| GM 指令 | 59 | 55 | 4 | 0 | Java 另有 `crazy`/`save`/`system` 三個指令類別不存在 |
-| 伺服器封包 `S_*` | 173 | 多數 | 約 10 | 約 12 | 另有 3 個送錯格式、2 個 opcode 數值需實機驗證 |
-| 世界模型與計時器 | 約 100 | 約 56 | 約 25 | 約 19 | 整套缺：UB、屠龍、Boss 循環、村莊；地獄、盟屋稅已實作待實機，數量仍為粗估 |
-| 資料表 | 76 張 SQL | 多數已轉 YAML | 製作/寶箱/升級為測試資料 | 6 張無對應 | 見第五節 |
-| 設定鍵 | 約 140 | 約 60 | — | — | 多數玩法開關寫死或不存在，見第六節 |
+### 現況（2026-10-16，依本表編號逐列計數）
+
+| 節 | 完成 | 待驗證 | 待辦 | 低優先 | 保留差異 | 說明 |
+|---|---|---|---|---|---|---|
+| 一、現有功能缺陷（1-1～1-27） | 11 | 16 | 0 | 0 | 0 | 各列主要範圍已實作；16 項等客戶端實測，備註中的剩餘差異與決策仍保留 |
+| 二、整套系統（2-1～2-24） | 0 | 3 | 19 | 2 | 0 | 待驗證：2-1、2-5、2-7 |
+| 三、部分實作（封包／指令／其他） | 0 | 0 | 27 | 6 | 1 | 列與第二節系統多有重疊（例如 C_Result type 12 即 2-11、村莊稅即 2-6），不可與第二節加總 |
+| 五、內容資料 | 1 | 1 | 9 | 0 | 0 | 完成：料理配方；待驗證：生怪（1-19） |
+| 六、設定鍵 | — | — | 逐鍵比對 | — | — | 不給未核實總數，見第六節 |
+
+待驗證 19 項對應獨立清單 V-1～V-22；至 2026-10-16 尚無任何 V 項目有實機通過紀錄。V-7（登入器）與 V-22（經濟防複製）不對應 audit 編號。
+
+### 2026-10-13 初版粗估（歷史紀錄，未重算）
+
+初版以唯讀交叉閱讀估算：客戶端封包 `C_*` 88 個（完整 50／部分 23／缺少 4，另 6 個 Java 未接線、3 個 opcode > 255 不會觸發）；GM 指令 59 個（完整 55／部分 4）；伺服器封包 `S_*` 173 個（部分約 10／缺少約 12）；世界模型與計時器約 100 項（完整約 56／部分約 25／缺少約 19）；資料表 76 張 SQL。這些數字是當日估計值，之後各批實作並未逐一回填，僅供回顧，現況以上表與各節編號為準。
 
 ---
 
@@ -43,7 +50,7 @@
 
 | # | 項目 | Java 行為 | Go 現況 | 狀態 | 備註 |
 |---|---|---|---|---|---|
-| 1-1 | 攻城守護塔不重生 | `L1WarSpawn.SpawnTower` 於攻城結束與奪城後刪除舊塔並重生（亞丁含 4 座子塔） | 已補 `CastleSystem.SpawnTower`：攻城結束與王冠奪城時刪除戰爭區內所有守護塔（含屍體）後重生；亞丁生成 81189 與 81190-81193。順帶把亞丁主塔的可攻擊條件由「4 座子塔全毀」改為 Java 的「至少 3 座」 | 待驗證 | 2026-10-14 合併，單元測試涵蓋肯特／亞丁；客戶端顯示見第八節 V-1 |
+| 1-1 | 攻城守護塔不重生 | `L1WarSpawn.SpawnTower` 於攻城結束與奪城後刪除舊塔並重生（亞丁含 4 座子塔） | 已補 `CastleSystem.SpawnTower`：攻城結束與王冠奪城時刪除戰爭區內所有守護塔（含屍體）後重生；亞丁生成 81189 與 81190-81193。順帶把亞丁主塔的可攻擊條件由「4 座子塔全毀」改為 Java 的「至少 3 座」 | 待驗證 | 2026-10-14 合併，單元測試涵蓋肯特／亞丁；客戶端顯示見第八節 V-1。奪城後重生由 `HandleCrownClick` 呼叫 `SpawnTower`（`castle_sys.go:788`），原第三節「王冠奪城」重複列已併入本項 |
 | 1-2 | 攻城排程在啟動時停住 | `WarTimeController.checkWarTime`：結束時間已過且不在戰爭中 → 下次攻城 = 現在 + WarInterval | `TickWar` 新增過期分支，推到 `now + WarInterval` 並寫回 DB；結束時間以 WarTime 推算 | 完成 | Java 此分支把結束時間設成與開始相同（實際永遠開不了戰），Go 不照抄。Java 的 `WarUpdate` 在推進時同時重設稅率 10%／寶庫歸零，Go 只推進時間，是否照抄需使用者拍板 |
 | 1-3 | 攻城間隔 | `WarInterval` 預設 4 天、`WarTime` 預設 2 小時 | 新增 `[gameplay] war_interval`（預設 `"96h"`）與 `war_time`（預設 `"2h"`），零值回退 Java 預設 | 完成 | Go 設定以 Duration 字串表示，`4d` 須寫成 `96h` |
 | 1-4 | 攻城結束清理 | 刪王冠、守護塔並重生塔；開戰與奪城趕人用 `getGetBackLoc` 隨機回城點且排除 GM | 攻城結束刪除戰爭區王冠與塔後重生；`castles.yaml` 新增各城 `getback` 清單（抄自 `L1TownLocation` GETBACK_LOC_*，狄亞得用 Java 固定 3 點），趕人隨機取一、heading 5、`IsGM()` 者不趕 | 待驗證 | 2026-10-14 合併；回城點見第八節 V-2 |
@@ -118,7 +125,7 @@
 | `C_EmblemUpload` | `clan_sys.go:783` | Java 允許階級 4 與 10，Go 只允許君主 | 待辦 |
 | `C_PledgeContent` | `handler/clan.go:102` | 設定後無回應封包（`HTML_PLEDGE_REALEASE_ANNOUNCE` 168） | 待辦 |
 | `C_AddBuddy` | `handler/buddy.go:27` | 重複好友訊息 1052 | 低優先 |
-| `C_WarePassword` | `handler/warehouse.go:177` | 密碼變更／取消的系統訊息；血盟倉庫階級只擋階級 2 | 低優先 |
+| `C_WarePassword` | `handler/warehouse.go:177` | 密碼變更／取消的系統訊息。血盟倉庫階級已由 `system/warehouse.go:60` 同時擋一般成員（7）與聯盟一般（2），不再是缺口 | 低優先 |
 | `C_NPCAction` | `handler/npcaction.go:29` | 見第二節各系統；另有萊拉 `contract1*`、各城稅率頁 `pandora6` 等約 28 個動作掉到 `unhandled NPC action`（`npcaction.go:392`） | 待辦 |
 
 ### 伺服器封包
@@ -147,15 +154,14 @@
 | 項目 | Go 現況 | 缺少 | 狀態 |
 |---|---|---|---|
 | 寵物／召喚物戰鬥剩餘對齊 | 1-7 已接手動指定怪物、玩家、寵物與召喚物；保留既有簡化傷害 | 非怪物 NPC 的手動目標、完整命中／傷害公式、召喚物反擊寵物 AI；食物與全域 NonPvP 仍分別見第五／六節 | 待辦 |
-| 釣魚 | `fishing_sys.go:28-126` | 掉落 7 種（Java 23 種、分母 215）；每次 2×RATE_XP 經驗；訊息 1517；閃爍鱗片 47104 停止；負重停止並掉地 | 待辦 |
+| 釣魚 | `fishing_sys.go:28-126` | 掉落 7 種（Java 23 種、分母 215）；每次 2×RATE_XP 經驗；訊息 1517；閃爍鱗片 47104 停止。滿包／超重停止並落地保護 10 秒已於 1-26 實作（`fishing_sys.go:152`） | 待辦 |
 | 地面物品清除 | 每件物品各自 TTL | 全服 10 秒預告與完成廣播（166）；排除精靈之石 | 低優先 |
-| Getback | `scripts/world/respawn.lua:4-129` | 死亡重生僅 6 張地圖、回家約 40 張；Java `getback` 398 筆含區域矩形、職業專屬村莊、3 點隨機；`getback_restart` 215 筆全缺 | 待辦 |
+| Getback | `scripts/world/respawn.lua:4-129` | 死亡重生僅 6 張地圖、回家約 40 張；Java `getback` 398 筆含區域矩形、職業專屬村莊、3 點隨機；`getback_restart` 215 筆中僅七處旅館 14 張室內地圖已內建於 `handler/inn_portal.go:30`（1-14），通用表仍未搬 | 待辦 |
 | 魔法娃娃 | `data/doll.go:82`、`system/doll.go` | `make_itemid`、regist_stone/sleep/sustain/blind | 待辦 |
 | 任務 NPC | `npc_action_list.yaml` 固定 HTML | `L1QuestInstance` 依任務步驟切換 HTML | 待辦 |
 | 稅金 | `shop.go:81-176` | 村莊稅 `_taxRatesTown` | 待辦 |
 | 召喚設定 | `skill_summon.go` 硬編碼 `summonRingTable` | `summon_monster` 資料表 | 低優先 |
 | 血盟推薦 | `clanmatching.go:36` 記憶體 | 持久化 repo（022 已建表） | 待辦 |
-| 王冠奪城 | `castle_sys.go:542-629` | 奪城後刪舊塔生新塔 | 待辦 | 與 1-1 一併處理 |
 
 ## 四、已確認完整的範圍（不必重做）
 
@@ -168,22 +174,26 @@
 | 製作配方 | `data/yaml/item_making_list.yaml` | 6（標「測試資料」） | `ItemMaking.xml` 366 + `SingleItemMaking.xml` 168 | 待辦 |
 | 寶箱 | `data/yaml/item_box.yaml` | 約 3（測試資料） | `TreasureBox.xml` 117 | 待辦 |
 | 物品升級 | `data/yaml/item_upgrade.yaml` | 2（測試資料） | — | 待辦 |
-| 任務 | `data/yaml/quests.yaml` | 13 | `C_NPCAction` 內多條 | 待辦 |
+| 任務 | `data/yaml/quests.yaml` | 10（啟用 quest_id 1、2、3、4、10、11、20、79、80、81） | `C_NPCAction` 內多條 | 待辦 |
 | 料理配方 | `handler/cooking.go` | 24 | 24（Lv1–3） | 完成（製作介面實測見 1-20／V-16） |
 | 回城點 | `scripts/world/respawn.lua` | 約 46 張地圖 | `getback` 398、`getback_restart` 215 | 待辦 |
 | 生怪 | `data/yaml/spawn_list.yaml`＋`spawn_extra_list.yaml` | Java 9,093 筆逐欄對齊，另保留 Go 專屬 54 筆 | `spawnlist`／`spawnlist_npc` | 待驗證（1-19／V-19） |
-| 物品欄位 | `data/item.go:276` | 缺 `delete_day`、`unit_type`、`cant_delete`、`can_seal`、`max_use_time`、`magicdmgmodifier`、`save_at_once`、`grade` | — | 待辦 |
+| 物品欄位 | `data/item.go` | 缺 `delete_day`、`unit_type`、`cant_delete`、`can_seal`、`max_use_time`、`magicdmgmodifier`、`save_at_once`；`grade` 已於 1-9 新增（`data/item.go:198`） | — | 待辦 |
 | NPC 欄位 | `data/npc.go` | 缺 `hpr`、`hprinterval` | — | 待辦 |
 | 寵物欄位 | `migrations/016_pets.sql` | 缺 `food` | — | 待辦 |
-| 無對應資料表 | — | `drop_item`、`spawnlist_boss`、`spawnlist_time`、`ub_*`、`race_ticket`、`letter`、`getback_restart` | — | 待辦 |
+| 無對應資料表 | — | `spawnlist_boss`、`ub_*`、`race_ticket`、`letter`、`getback_restart`（旅館 14 筆除外）。`drop_item` 已轉 `drop_item.yaml`（1-18）、`spawnlist_time` 已轉 `spawn_time_list.yaml`（2-5） | — | 待辦 |
 
 ## 六、設定鍵缺口
 
-Java `altsettings` / `rates` / `charsettings` / `fights` 約 140 鍵，Go `config/server.toml` 約 60 鍵。以下 Java 鍵在 Go 設定與程式碼中都找不到對應，部分可能寫死，需逐一決定是否開放：
+Java `altsettings` / `rates` / `charsettings` / `fights` 與 Go `config/server.toml` 的鍵數不可直接相減當缺口：多個 Java 鍵在 Go 整併為單一陣列或 Duration（如 `Lv50Exp`…`Lv99Exp` → `high_level_exp_divisors`），部分 Java 鍵 Go 本來就分開（金幣與掉落倍率）。剩餘設定需逐鍵比對後才列數字，本表不給未核實總數。
 
-`NonPvP`、`AutoLoot`、`NoviceProtectionIsActive`／`NoviceMaxLevel`／`ProtectionLevelRange`、`MaxClanMember`、`MaxPT`／`MaxChatPT`、`LootingRange`、`GDropItemTime`／`ItemDeletionTime`／`NpcDeletionTime`、`WarTime`／`WarInterval`、`ElixirMaxUses`／`ElixirStatCap`、`RateKarma`、`RateShopPurchasingPrice`／`RateShopSellingPrice`、`RateDropAdena` 與 `RateDropItems` 分離、`Lv50Exp`…`Lv99Exp`、各職業 `MaxHP`／`MaxMP`、`MaxHpMpValue`、`MaxDollCount`、`MaxPersonalInventoryItem`／`MaxPersonalWarehouseItem`／`MaxClanWarehouseItem`、`ClanAlliance`、`ReturnToNature`、`RevivalPotion`、`TalkingScrollQuest`、`GlobalChatLevel`／`WhisperChatLevel`、`WhoCommand`、`SpawnHomePoint*`、`ElementalStoneAmount`、`MagicStoneAttr`／`MagicStoneLevel`、`CreateChance*`、`AttrEnchantChance`、`FightIsActive`、`SimWarPenalty`、`InitBossSpawn`、`ShowDamageGfx`、`EnableHpMp32bit`。
+以下保留為待逐鍵核對清單；名稱不同、寫死值與完整缺少須分別確認，不代表每個功能都不存在。已確認接線的項目移至下段：
 
-`HouseTaxInterval` 已於 1-24 接為 `[gameplay] house_tax_interval_days`（預設 10），第六批 2-7 亦用於繳稅延期與收回後稅期。稅額 2000 與檢查週期 10 分鐘依 Java 固定值。
+`NonPvP`、`AutoLoot`、`NoviceProtectionIsActive`／`NoviceMaxLevel`／`ProtectionLevelRange`、`MaxClanMember`、`MaxPT`／`MaxChatPT`、`LootingRange`、`GDropItemTime`／`ItemDeletionTime`／`NpcDeletionTime`、`ElixirMaxUses`／`ElixirStatCap`、`RateKarma`、`RateShopPurchasingPrice`／`RateShopSellingPrice`、各職業 `MaxHP`／`MaxMP`、`MaxHpMpValue`、`MaxDollCount`、`MaxPersonalInventoryItem`／`MaxPersonalWarehouseItem`／`MaxClanWarehouseItem`、`ClanAlliance`、`ReturnToNature`、`RevivalPotion`、`TalkingScrollQuest`、`GlobalChatLevel`／`WhisperChatLevel`、`WhoCommand`、`SpawnHomePoint*`、`ElementalStoneAmount`、`MagicStoneAttr`／`MagicStoneLevel`、`CreateChance*`、`FightIsActive`、`SimWarPenalty`、`InitBossSpawn`、`ShowDamageGfx`、`EnableHpMp32bit`。
+
+已接線的 Java 鍵（`internal/config/config.go`）：`WarTime`／`WarInterval` → `[gameplay] war_time`／`war_interval`（1-3）；`Lv50Exp`…`Lv99Exp` → `[rates] high_level_exp_divisors`（1-15）；`AttrEnchantChance` → `[enchant] attr_chance`（1-8）；`HouseTaxInterval` → `[gameplay] house_tax_interval_days`（1-24、2-7，預設 10，稅額 2000 與檢查週期 10 分鐘依 Java 固定值）；模擬戰時限 → `[gameplay] sim_war_time`（1-5）。
+
+金幣與道具掉落已分開設定為 `[rates] gold_rate`／`drop_rate`，由 `system/item_use.go` 的 `GiveDrops` 使用，不能再把「倍率未分離」列為缺口；Java 計算細節的後續差異仍須按實際公式核對。生怪的 `MonsterAmount`、Halloween／JpPrivileged／TalkingScrollQuest／GMshop 事件開關與完整群組全滅重生週期，仍見 `JAVA_SPAWN_HANDOFF.md` 的剩餘範圍。
 
 ## 七、尚未逐項比對
 
@@ -200,9 +210,24 @@ Java `altsettings` / `rates` / `charsettings` / `fights` 約 140 鍵，Go `confi
 
 ## 建議順序
 
-1. 第一節缺陷（攻城、盟戰、寵物目標、卷軸、封包格式、旅館鑰匙、經驗公式、掉落倍率）。
-2. 第五節資料轉檔（製作、寶箱、回城點、生怪核對）。
-3. 第二節精靈屬性、盟屋稅已實作待實機；接續村莊、限時道具、業，再做 UB、屠龍、Boss 循環。
+### 現況（2026-10-16）
+
+第一節 27 項的主要範圍與第二節 2-1、2-5、2-7 已實作；實機驗證及備註差異仍需追蹤。本批先校正文件與改善經濟快照效能，玩法接續順序如下：
+
+1. 2-6 村莊系統，連同第三／五節的 Getback 通用表（Java `getback` 398、`getback_restart` 215 筆；旅館 14 張地圖已內建，不重做）與村莊稅一併對齊。
+2. 2-9 限時道具與第五節物品欄位（`delete_day`、`unit_type`、`can_seal`、`max_use_time` 等），為 2-8 裝備觸發魔法先備資料結構。
+3. 2-10 業／友好度與 2-12 經驗回復／贖罪；各自核對 NPC 動作，經驗回復另接 `C_Attr` 738 同意流程。
+4. 小型封包／GM 功能：2-19、2-20、2-21、`.recall all`、`C_Chat` 頻道、`C_Title`、`C_EmblemUpload`、`C_PledgeContent`、`C_RestartMenu`。新增或調整 opcode 仍依高風險流程單獨實測，不能因改動較小而省略驗證。
+5. 第五節資料轉檔：製作配方（366＋168）、寶箱（117）。
+6. 2-2 UB、2-3 屠龍、2-4 Boss 循環最後。
+
+既有待決策：1-2 攻城推進時是否照 Java 重設稅率 10% 與寶庫歸零。`S_Exp` 113 屬協定相容性待確認，設定鍵按逐項比對結果處理；2-17 速度檢查須連同 Login38 互動回歸，這些均不以實機通過代替尚缺的實作。商城點數不搬移、自動練功機器人日後處理的範圍決定維持不變。
+
+### 2026-10-13 初版順序（歷史紀錄）
+
+1. 第一節缺陷（攻城、盟戰、寵物目標、卷軸、封包格式、旅館鑰匙、經驗公式、掉落倍率）。已全部實作。
+2. 第五節資料轉檔（製作、寶箱、回城點、生怪核對）。生怪已對齊（1-19），其餘未開始。
+3. 第二節精靈屬性、盟屋稅；接續村莊、限時道具、業，再做 UB、屠龍、Boss 循環。精靈屬性與盟屋稅已實作待實機，其餘未開始。
 
 ## 經濟安全補充審查（2026-10-16）
 
@@ -226,7 +251,7 @@ Java `altsettings` / `rates` / `charsettings` / `fights` 約 140 鍵，Go `confi
 
 比較安全補充修正前 `a5c27a1` 與修正後 `ace7096`，不是 Java/Go 比較。12／48／96 人混合測試與分項對照確認正常運作資產守恆，但持續無思考時間的交易／存領負載明顯退化：32 格背包、96 人兩輪交易 p95 約 0.52–0.57 秒 → 5.02–5.31 秒，經濟吞吐量約降為一成；純移動 12 人則仍約 2.3 ms。2 格背包的候選版成本明顯縮小，完整快照逐列同步寫入是後續優先調查方向。詳細參數、重複輪次、較長測試、原始證據與限制見 [負載報告](TESTBOT_LOAD_RESULTS_2026-10-16.md)，操作見 [執行說明](TESTBOT_LOAD.md)。
 
-**待辦：** 在保留完整快照、兩方原子性、WAL checkpoint 與不明提交停止保護下，評估批次 SQL 以減少往返，再重跑效能和故障恢復回歸。本輪只新增測試工具和證據，沒有調整 server 安全實作。Docker Desktop 的 DB 路徑與閉環負載限制了外推；尚未量測真人操作頻率、完整世界或 Java 效能，不能宣稱已達正式容量。
+**批次寫入已完成（2026-10-16）：** `cc6211b` 將 `persist/item_repo.go` 的 DELETE 與完整 28 欄位 INSERT 改用同一交易的 `pgx.Batch`，保留完整快照、兩方原子性、WAL checkpoint 與不明提交停止保護。十輪正式對照全部通過；96 人兩輪交易 p95 由 4.36～4.91 秒降至約 0.99 秒，倉庫由 3.31～3.58 秒降至 0.74～0.75 秒；255 格、第一／中間／最後一筆失敗回滾及恢復回歸亦通過。詳細結果及原始證據見 [批次寫入報告](ECONOMY_BATCH_RESULTS_2026-10-16.md)。此為獨立效能改善，不增加 Java 對齊完成數。前一輪負載驗證只新增測試工具，本批才調整保存方式。Docker Desktop 的 DB 路徑與閉環負載限制了外推；尚未量測真人操作頻率、完整世界或 Java 效能，不能宣稱已達正式容量。
 
 V-22 與其他圖形客戶端項目維持待驗證；本輪正常運作的 protocol 壓測不取代客戶端操作、故障注入及重啟恢復驗證。
 
@@ -253,3 +278,5 @@ V-22 與其他圖形客戶端項目維持待驗證；本輪正常運作的 proto
 | 2026-10-15 | 經濟恢復修正：發現既有金幣快照與 WAL 重播之間的跨系統存檔缺口。繳稅／拍賣改存完整背包，WAL 分別確認兩側且保留物品狀態；自動存檔／斷線／切角使用相同確認機制。新增 041、12 組 PostgreSQL 中斷／回滾恢復案例與提交結果不明時的停止保護。客戶端 V-17／V-21 仍待驗證，未部署。 |
 | 2026-10-16 | 與同一 Claude Code session 擴充經濟安全審查：修正 PK 堆疊直接複製、地面轉移中斷窗口、倉庫超領與存檔缺口、城堡寶庫存領、交易雙方快照、數量溢位及退出保存失敗；新增 V-22。程式 `b7fa205`、`55b2e40`、`9a02114`；build／vet／完整 Go 測試與隔離 PostgreSQL 通過，未部署。 |
 | 2026-10-16 | 與同一 Claude Code session 擴充 testbot 多人移動／交易／個人倉庫及混合負載，新增隔離 fixture、執行及資產核對工具；記錄修正前後效能退化與完整快照批次寫入待辦。新增負載報告及可重現參數；V-22 等圖形客戶端驗證維持待驗證，未部署。 |
+| 2026-10-16 | 文件校正（與 Codex 唯讀交叉核對，未改程式）：總覽改為依編號逐列計數的現況表，初版粗估改列歷史；第三節刪除與 1-1 重複的「王冠奪城」列，釣魚負重落地、血盟倉庫階級 7／2、`getback_restart` 旅館 14 筆改記為已實作；第五節 `grade` 欄位、`drop_item`／`spawnlist_time` 改記已轉，quests.yaml 更正為 10 筆；第六節不再給鍵數相減的缺口數，列出已接線的五組設定鍵；建議順序區分現況與初版；經濟批次 SQL 標進行中。所有 V 項目維持待驗證。 |
+| 2026-10-16 | 完成完整背包批次寫入及十輪前後壓測（`cc6211b`），新增 255 格與批次首／中／尾失敗回滾、空背包及重複恢復測試；build／vet／完整 Go 測試與隔離 PostgreSQL 通過。校正設定缺口與後續順序，實機狀態及既有範圍決定維持原狀。詳見批次寫入報告，未部署。 |

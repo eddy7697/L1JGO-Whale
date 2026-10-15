@@ -2,12 +2,14 @@ package persist
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/l1jgo/server/internal/world"
 )
@@ -117,6 +119,18 @@ func TestEconomyRecoveryPostgresRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	fullInventory := func() *world.Inventory {
+		result := inv(101, 300)
+		for i := 1; i < world.MaxInventorySize; i++ {
+			result.Items = append(result.Items, &world.InvItem{
+				ObjectID: 600000000 + int32(i), ItemID: 20000 + int32(i), Count: int32(i),
+				EnchantLvl: int8(i % 12), Identified: i%2 == 0,
+				ChargeCount: int16(i), LastUsedAt: 1700000000 + int64(i),
+				Accessory: world.AccessoryBonus{AddHP: int16(i)},
+			})
+		}
+		return result
+	}
 	payment := func(live *world.Inventory, remaining int32) HouseTaxPayment {
 		return HouseTaxPayment{HouseID: 262145, ClanID: 1, CharID: 101, PreviousDeadline: now, Deadline: now.AddDate(0, 0, 10),
 			Gold: AuctionGold{ObjectID: 500000101, Count: remaining, Inventory: live}}
@@ -130,6 +144,84 @@ func TestEconomyRecoveryPostgresRoundTrip(t *testing.T) {
 			t.Fatalf("second startup: %d, %v", n, err)
 		}
 	}
+	t.Run("full inventory batch preserves distinct rows and copied equipment", func(t *testing.T) {
+		reset()
+		inventory := fullInventory()
+		last := inventory.Items[len(inventory.Items)-1]
+		last.Equipped = true
+		// Save snapshots contain copies, while Equipment still references live items.
+		equippedCopy := *last
+		equip := &world.Equipment{}
+		equip.Set(world.SlotRing1, &equippedCopy)
+		if err := items.SaveInventory(ctx, 101, inventory, equip); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := items.LoadByCharID(ctx, 101)
+		if err != nil || len(rows) != world.MaxInventorySize {
+			t.Fatalf("full inventory: %d rows, %v", len(rows), err)
+		}
+		seen := make(map[int32]bool, len(rows))
+		for _, row := range rows {
+			want := inventory.FindByObjectID(row.ObjID)
+			if seen[row.ObjID] || want == nil || row.ItemID != want.ItemID || row.Count != want.Count ||
+				row.EnchantLvl != int16(want.EnchantLvl) || row.Identified != want.Identified ||
+				row.ChargeCount != want.ChargeCount || row.LastUsedAt != want.LastUsedAt ||
+				row.Accessory != want.Accessory || row.Equipped != want.Equipped {
+				t.Fatalf("batch row changed: %+v, want %+v", row, want)
+			}
+			seen[row.ObjID] = true
+			if row.ObjID == last.ObjectID && row.EquipSlot != int16(world.SlotRing1) {
+				t.Fatalf("copied equipment lost slot: %+v", row)
+			}
+		}
+	})
+	for _, failAt := range []int{0, world.MaxInventorySize / 2, world.MaxInventorySize - 1} {
+		t.Run(fmt.Sprintf("batch insert failure at %d rolls back both inventories and checkpoints", failAt), func(t *testing.T) {
+			reset()
+			save(102, inv(102, 500))
+			save(101, inv(101, 100))
+			transfer(200)
+			inventory := fullInventory()
+			exec(fmt.Sprintf(`ALTER TABLE character_items ADD CONSTRAINT fail_batch CHECK(obj_id<>%d) NOT VALID`, inventory.Items[failAt].ObjectID))
+			defer exec(`ALTER TABLE character_items DROP CONSTRAINT IF EXISTS fail_batch`)
+			err := items.SaveInventoryMutation(ctx,
+				InventorySnapshot{CharID: 102, Inventory: inv(102, 300)},
+				InventorySnapshot{CharID: 101, Inventory: inventory})
+			var constraintError *pgconn.PgError
+			if !errors.As(err, &constraintError) || constraintError.Code != "23514" || constraintError.ConstraintName != "fail_batch" {
+				t.Fatalf("want injected check violation, got %v", err)
+			}
+			var rows, saved int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM character_items`).Scan(&rows); err != nil {
+				t.Fatal(err)
+			}
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM economic_wal WHERE from_saved OR to_saved OR processed`).Scan(&saved); err != nil {
+				t.Fatal(err)
+			}
+			if rows != 2 || gold(102) != 500 || gold(101) != 100 || saved != 0 {
+				t.Fatalf("batch failure leaked rows or checkpoints: rows=%d saved=%d", rows, saved)
+			}
+			exec(`ALTER TABLE character_items DROP CONSTRAINT fail_batch`)
+			recoverTwice()
+			if gold(102) != 300 || gold(101) != 300 {
+				t.Fatal("batch failure prevented exactly-once recovery")
+			}
+		})
+	}
+	t.Run("empty inventory batch deletes old rows and checkpoints debit", func(t *testing.T) {
+		reset()
+		save(102, inv(102, 100))
+		save(101, inv(101, 100))
+		transfer(100)
+		if err := items.SaveInventoryMutation(ctx, InventorySnapshot{CharID: 102, Inventory: world.NewInventory()}); err != nil {
+			t.Fatal(err)
+		}
+		recoverTwice()
+		rows, err := items.LoadByCharID(ctx, 102)
+		if err != nil || len(rows) != 0 || gold(101) != 200 {
+			t.Fatalf("empty inventory not checkpointed: %+v, %v", rows, err)
+		}
+	})
 	t.Run("drop removal commits before another character can save pickup", func(t *testing.T) {
 		reset()
 		item := &world.InvItem{ObjectID: 500000777, ItemID: 1, Count: 1, EnchantLvl: 7, ChargeCount: 5}

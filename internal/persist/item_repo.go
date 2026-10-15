@@ -167,10 +167,11 @@ func (r *ItemRepo) SavePlayerInventoryMutation(ctx context.Context, player *worl
 // The game loop calls this after all preceding WAL operations have been applied
 // to memory. Inventory and acknowledgements commit together, even on disconnect.
 func saveInventoryTx(ctx context.Context, tx pgx.Tx, charID int32, inv *world.Inventory, equip *world.Equipment) error {
-	// Delete all existing items for this character
-	if _, err := tx.Exec(ctx, `DELETE FROM character_items WHERE char_id = $1`, charID); err != nil {
-		return err
-	}
+	// Pipeline the replacement on this transaction's connection. Keeping each
+	// INSERT unchanged preserves its constraints, triggers and generated IDs,
+	// without waiting for a separate network round trip for every item.
+	batch := &pgx.Batch{}
+	batch.Queue(`DELETE FROM character_items WHERE char_id = $1`, charID)
 
 	// Insert current inventory with persisted ObjectID
 	for _, item := range inv.Items {
@@ -184,14 +185,28 @@ func saveInventoryTx(ctx context.Context, tx pgx.Tx, charID int32, inv *world.In
 				}
 			}
 		}
-		if err := insertInventoryItem(ctx, tx, charID, item, equipSlot); err != nil {
-			return err
-		}
+		batch.Queue(insertInventoryItemSQL, inventoryItemArgs(charID, item, equipSlot)...)
+	}
+	// Close consumes every result and reports errors before checkpointing.
+	// The connection stays in this transaction; the caller rolls back all
+	// participants on any failure.
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		return err
 	}
 	return checkpointInventoryWAL(ctx, tx, charID)
 }
 
+const insertInventoryItemSQL = `INSERT INTO character_items (char_id, item_id, count, enchant_lvl, bless, equipped, identified, equip_slot, obj_id, durability, attr_enchant_kind, attr_enchant_level, inn_key_id, inn_npc_id, inn_hall, inn_due_time, charge_count, last_used_at,
+			 acc_add_hp, acc_add_mp, acc_hpr, acc_mpr, acc_add_sp, acc_m_def, acc_earth_mr, acc_fire_mr, acc_water_mr, acc_wind_mr)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+			         $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)`
+
 func insertInventoryItem(ctx context.Context, tx pgx.Tx, charID int32, item *world.InvItem, equipSlot int16) error {
+	_, err := tx.Exec(ctx, insertInventoryItemSQL, inventoryItemArgs(charID, item, equipSlot)...)
+	return err
+}
+
+func inventoryItemArgs(charID int32, item *world.InvItem, equipSlot int16) []any {
 	// 旅館鑰匙到期時間：0 → NULL，非零 → 轉換為 timestamptz
 	var innDueTime interface{}
 	if item.InnDueTime != 0 {
@@ -201,19 +216,12 @@ func insertInventoryItem(ctx context.Context, tx pgx.Tx, charID int32, item *wor
 	if item.LastUsedAt != 0 {
 		lastUsedAt = time.Unix(item.LastUsedAt, 0)
 	}
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO character_items (char_id, item_id, count, enchant_lvl, bless, equipped, identified, equip_slot, obj_id, durability, attr_enchant_kind, attr_enchant_level, inn_key_id, inn_npc_id, inn_hall, inn_due_time, charge_count, last_used_at,
-			 acc_add_hp, acc_add_mp, acc_hpr, acc_mpr, acc_add_sp, acc_m_def, acc_earth_mr, acc_fire_mr, acc_water_mr, acc_wind_mr)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-			         $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)`,
+	return []any{
 		charID, item.ItemID, item.Count, int16(item.EnchantLvl), int16(item.Bless),
 		item.Equipped, item.Identified, equipSlot, item.ObjectID, int16(item.Durability),
 		int16(item.AttrEnchantKind), int16(item.AttrEnchantLevel),
 		item.InnKeyID, item.InnNpcID, item.InnHall, innDueTime,
 		item.ChargeCount, lastUsedAt,
 		item.Accessory.AddHP, item.Accessory.AddMP, item.Accessory.HPR, item.Accessory.MPR, item.Accessory.AddSP, item.Accessory.MDef, item.Accessory.EarthMr, item.Accessory.FireMr, item.Accessory.WaterMr, item.Accessory.WindMr,
-	); err != nil {
-		return err
 	}
-	return nil
 }
