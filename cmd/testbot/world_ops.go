@@ -310,10 +310,16 @@ func (run *worldRun) opAttack(c *worldClient, targetID, tx, ty int32) (int32, er
 		c.cancel(w)
 		return 0, err
 	}
-	rp, err := c.waitOrStop(w, run.cfg.OpTimeout, func() bool { return c.isDead() || c.npcDead(targetID) })
+	sentAt := time.Now()
+	rp, err := c.waitOrStop(w, run.cfg.OpTimeout, func() bool {
+		return c.isDead() || c.npcDead(targetID) || c.overweightSince(sentAt)
+	})
 	if err != nil {
 		if c.isDead() {
 			return 0, fmt.Errorf("%w: 攻擊期間死亡", errInterrupted)
+		}
+		if c.overweightSince(sentAt) {
+			return 0, fmt.Errorf("%w: 攻擊被 msg 110 拒絕（負重 %d%%）", errOverweight, c.weightPercent())
 		}
 		if errors.Is(err, errStopped) {
 			return 0, fmt.Errorf("%w: 目標 %d 已死亡", errTargetLost, targetID)
@@ -353,7 +359,7 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 		return errLowMana
 	}
 	mana := c.expect(predManaBelow(mpBefore))
-	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld))
+	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
 	action := c.expect(predAny(predAttackBy(c.charID, targetID, 18), predEffectOn(targetID)))
 	if err := c.sendUseSpell(skillID, targetID, tx, ty); err != nil {
 		c.cancel(mana)
@@ -388,7 +394,7 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	}
 	observerNear := run.observerInRange(c, obs)
 	mana := c.expect(predManaBelow(mpBefore))
-	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld))
+	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
 	self := c.expect(predEffectOn(c.charID))
 	var seen *pktWaiter
 	if observerNear {
@@ -450,6 +456,7 @@ var errLowMana = errors.New("MP 不足")
 const (
 	msgNotEnoughMPWorld uint16 = 278
 	msgCastFailWorld    uint16 = 280
+	msgOverweightCast   uint16 = 316
 )
 
 func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter) error {
@@ -468,8 +475,11 @@ func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter) erro
 			return errClientClosed
 		}
 		id, _ := parseMessageCode(rp)
-		if id == msgNotEnoughMPWorld {
+		switch id {
+		case msgNotEnoughMPWorld:
 			return errLowMana
+		case msgOverweightCast:
+			return fmt.Errorf("%w: 施法被 msg 316 拒絕（負重 %d%%）", errOverweight, c.weightPercent())
 		}
 		return fmt.Errorf("施法失敗 msg#%d", id)
 	case <-c.dispatchDone:

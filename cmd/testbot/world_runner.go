@@ -46,6 +46,8 @@ type worldRun struct {
 	hits, zeroDamage          atomic.Int64 // 近戰有效命中 / 無傷（MISS 或空揮）
 	destroyed, lowResource    atomic.Int64
 	interrupted               atomic.Int64 // 操作期間死亡被忽略的請求
+	overweight                atomic.Int64 // 超重被 msg 110／316 拒絕
+	detail                    *detailStats // 每 actor／每分鐘統計
 	targetLost                atomic.Int64 // 施法／攻擊受理後目標被他人擊殺
 	observerFallbacks         atomic.Int64 // observer 不在視野而改用自身證據的次數
 	homeReturns               atomic.Int64 // 死亡重生後以卷軸回家次數
@@ -59,10 +61,11 @@ type worldRun struct {
 }
 
 type schedStats struct {
-	Offered  int64 `json:"offered"`  // 理想時間軸上應執行的槽位數
-	Achieved int64 `json:"achieved"` // 實際執行的操作數
-	Missed   int64 `json:"missed"`   // 因前一操作尚未完成而略過（不追趕）
-	Idle     int64 `json:"idle"`     // 執行時沒有可做的事（PvE 無目標、等待回魔）
+	Offered   int64 `json:"offered"`   // 理想時間軸上應執行的槽位數
+	Attempted int64 `json:"attempted"` // 實際執行的操作數（含失敗）
+	Completed int64 `json:"completed"` // 成功完成的操作數
+	Missed    int64 `json:"missed"`    // 因前一操作尚未完成而略過（不追趕）
+	Idle      int64 `json:"idle"`      // 執行時沒有可做的事（PvE 無目標、等待回魔）
 }
 
 // worldLoadConfig 由旗標填入的 world 專屬設定。
@@ -102,6 +105,11 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 		run.targetLost.Add(1)
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "target_lost", Detail: err.Error()})
 		return
+	case errors.Is(err, errOverweight):
+		// 伺服器以 msg 110／316 拒絕：角色超重，立刻分類並在下一槽清理戰利品，不等 5 秒逾時
+		run.overweight.Add(1)
+		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "overweight", Detail: err.Error()})
+		return
 	case errors.Is(err, errTimeout):
 		outcome, kind = outcomeTimeout, "timeout"
 	case errors.Is(err, errSkipped):
@@ -113,6 +121,9 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 		}
 	}
 	run.metric(run.metrics, op).record(outcome, latency, measured, startedAt)
+	if measured {
+		run.detail.recordOp(c, op, outcome, latency, startedAt, run.measure)
+	}
 	groupKey := "spread|" + op
 	if c.actor.Hotspot {
 		groupKey = "hotspot|" + op
@@ -184,7 +195,7 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 		cfg: cfg, m: m, names: names, items: itemIdx,
 		events:  newEventLog(cfg.MaxEvents),
 		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{},
-		sched: map[string]*schedStats{}, actorAchieved: map[int]int64{},
+		sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats(),
 		startInv: map[int]map[int32]int64{}, startWh: map[int]map[int32]int64{}, endWh: map[int]map[int32]int64{},
 	}
 	run.loginMetrics = newOpMetrics(cfg.MaxSamples, 3)
@@ -496,17 +507,25 @@ func (run *worldRun) advance(s *actorSchedule, finished time.Time) {
 	}
 }
 
-func (run *worldRun) recordSlot(c *worldClient, op string, scheduled, started time.Time, executed bool) {
+// recordSlot 登記一個槽位：Attempted=實際執行、Completed=成功、Idle=無事可做；
+// 每 actor 的 attempted/completed/failed/neutral 另記於 detail（僅量測期）。
+func (run *worldRun) recordSlot(c *worldClient, op string, scheduled, started time.Time, executed bool, err error) {
 	stats := run.stats(c.actor.Role)
 	run.schedMu.Lock()
 	stats.Offered++
 	if executed {
-		stats.Achieved++
+		stats.Attempted++
+		if err == nil {
+			stats.Completed++
+		}
 		run.actorAchieved[c.actor.Index]++
 	} else {
 		stats.Idle++
 	}
 	run.schedMu.Unlock()
+	if run.measured(scheduled) {
+		run.detail.recordSlot(c, executed, err)
+	}
 	lag := started.Sub(scheduled)
 	if lag < 0 {
 		lag = 0
@@ -575,13 +594,7 @@ func (run *worldRun) teleportPair(a, b *worldClient) bool {
 // singleLoop 驅動 pve / npc / warehouse / social 單一 actor。
 func (run *worldRun) singleLoop(ctx context.Context, c *worldClient) {
 	s := run.newSchedule(c.actor.Role, int64(c.actor.Index)+1)
-	// 永不銷毀：金幣、藥水、卷軸、換裝武器、交易／倉庫／商店物；其餘物品只保留起始數量。
-	st := &actorState{startSlots: c.slotCount(), reserved: map[int32]bool{}}
-	for _, id := range []int32{run.m.Items.Gold, run.m.Items.HealPotion, run.m.Items.TeleportScroll, run.m.Items.SwapWeaponA, run.m.Items.SwapWeaponB, run.m.Items.ShopBuy, run.m.Items.ShopSell, run.m.Items.TradeItem, run.m.Items.WhItem} {
-		if id != 0 {
-			st.reserved[id] = true
-		}
-	}
+	st := run.newActorState(c)
 	for {
 		scheduled, ok := run.waitSlot(ctx, s)
 		if !ok {
@@ -591,23 +604,37 @@ func (run *worldRun) singleLoop(ctx context.Context, c *worldClient) {
 		var op string
 		var executed bool
 		var err error
-		switch c.actor.Role {
-		case roleWorldPvE:
-			op, executed, err = run.pveStep(ctx, c, st)
-		case roleWorldNpc:
-			op, executed, err = run.npcStep(ctx, c, st)
-		case roleWorldWarehouse:
-			op, executed, err = run.warehouseStep(ctx, c, st)
-		case roleWorldSocial:
-			op, executed, err = run.socialStep(ctx, c, st)
+		if lop, handled, lerr := run.lifecycleStep(ctx, c, st); handled {
+			op, executed, err = lop, true, lerr
+		} else {
+			switch c.actor.Role {
+			case roleWorldPvE:
+				op, executed, err = run.pveStep(ctx, c, st)
+			case roleWorldNpc:
+				op, executed, err = run.npcStep(ctx, c, st)
+			case roleWorldWarehouse:
+				op, executed, err = run.warehouseStep(ctx, c, st)
+			case roleWorldSocial:
+				op, executed, err = run.socialStep(ctx, c, st)
+			}
 		}
 		if errors.Is(err, errClientClosed) {
-			run.finishOp(c, op, started, err)
 			return
 		}
-		run.recordSlot(c, op, scheduled, started, executed)
+		run.recordSlot(c, op, scheduled, started, executed, err)
 		run.advance(s, time.Now())
 	}
+}
+
+// newActorState 建立角色狀態；永不銷毀：金幣、藥水、卷軸、換裝武器、交易／倉庫／商店物，其餘物品只保留起始數量。
+func (run *worldRun) newActorState(c *worldClient) *actorState {
+	st := &actorState{startSlots: c.slotCount(), reserved: map[int32]bool{}}
+	for _, id := range []int32{run.m.Items.Gold, run.m.Items.HealPotion, run.m.Items.TeleportScroll, run.m.Items.SwapWeaponA, run.m.Items.SwapWeaponB, run.m.Items.ShopBuy, run.m.Items.ShopSell, run.m.Items.TradeItem, run.m.Items.WhItem} {
+		if id != 0 {
+			st.reserved[id] = true
+		}
+	}
+	return st
 }
 
 // actorState 跨槽位的角色狀態。
@@ -619,6 +646,9 @@ type actorState struct {
 	fullWarned, potionWarned, scrollWarned     bool
 	homeFailed                                 bool
 	needsHomeRecovery                          bool // 重生成功後且重生點≠出生點時設定，成功回家才清除
+	needsHealRecovery                          bool // 重生後先補到 recoverHPPercent
+	needsPostHome                              bool // 回家後恢復朝向／步數
+	recoverHeals                               int
 	zeroDamage                                 int64
 	cycle                                      int
 	steps                                      int
@@ -639,42 +669,9 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 	pace := run.m.Pace
 	obs := run.clients[c.actor.ObserverIndex]
 
-	if c.isDead() {
-		c.setOp("death_restart")
-		started := time.Now()
-		err := run.opRestart(c)
-		c.setOp("idle")
-		run.finishOp(c, "death_restart", started, err)
-		if err == nil {
-			run.restarts.Add(1)
-			rx, ry := mustPos(c)
-			run.note(c, "death_restart", "death", fmt.Sprintf("重生於 (%d,%d)", rx, ry))
-			// 重生點不是出生點：下一槽以真實卷軸回 home 書籤（追怪走離出生點不算）
-			st.needsHomeRecovery = rx != c.actor.X || ry != c.actor.Y
-			st.homeFailed = false
-		}
-		return "death_restart", true, err
-	}
-	if st.needsHomeRecovery && c.actor.BookmarkHome != 0 && run.m.Items.TeleportScroll != 0 && !st.homeFailed {
-		if c.countOf(run.m.Items.TeleportScroll) == 0 {
-			run.warnResource(c, &st.scrollWarned, "teleport", "傳送卷軸耗盡，死亡後無法回出生點")
-			st.homeFailed = true
-			return "teleport", false, nil
-		}
-		c.setOp("teleport")
-		started := time.Now()
-		err := run.opTeleport(c, c.actor.BookmarkHome, &worldLoc{MapID: c.actor.MapID, X: c.actor.X, Y: c.actor.Y})
-		c.setOp("idle")
-		run.finishOp(c, "teleport", started, err)
-		if err == nil {
-			run.teleports.Add(1)
-			run.homeReturns.Add(1)
-			st.needsHomeRecovery = false // 成功回家才清除
-		} else if !errors.Is(err, errClientClosed) {
-			// 落點不符或逾時：不無限重試，留事件並繼續在原地活動
-			st.homeFailed = true
-		}
-		return "teleport", true, err
+	// 負重達 45% 或格數超過起始＋slack：先以真實 C_DESTROY_ITEM 清理非保留戰利品（在補血／攻擊之前）
+	if op, done, err := run.weightCleanup(c, st); done {
+		return op, true, err
 	}
 
 	hp, maxHP, mp, _ := c.vitals()
@@ -715,24 +712,6 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 		return "potion", true, err
 	}
 
-	// 背包格數超過起始＋slack：銷毀非保留掉落物（真實 C_DESTROY_ITEM），避免 2 小時塞滿而空揮。
-	if c.slotCount() > st.startSlots+run.m.Items.LootCleanupSlack {
-		c.setOp("destroy_loot")
-		started := time.Now()
-		found, err := run.opDestroyLoot(c, st.reserved, run.startInv[c.actor.Index])
-		c.setOp("idle")
-		if found {
-			run.finishOp(c, "destroy_loot", started, err)
-			if err == nil {
-				run.destroyed.Add(1)
-			}
-			return "destroy_loot", true, err
-		}
-		if !st.fullWarned {
-			st.fullWarned = true
-			run.note(c, "destroy_loot", "resource", fmt.Sprintf("背包 %d 格皆為保留物品，無法再清理", c.slotCount()))
-		}
-	}
 	if st.attacks > 0 && st.attacks%10 == 0 {
 		// 每 10 次攻擊做一次自丟自撿（真實 C_DROP / C_GET 路徑）
 		st.attacks++
@@ -877,13 +856,21 @@ func mustPos(c *worldClient) (int32, int32) {
 func (run *worldRun) moveLoopW(ctx context.Context, c *worldClient) {
 	s := run.newSchedule(roleWorldMove, int64(c.actor.Index)+1)
 	obs := run.clients[c.actor.ObserverIndex]
-	st := &actorState{}
+	st := run.newActorState(c)
 	for {
 		scheduled, ok := run.waitSlot(ctx, s)
 		if !ok {
 			return
 		}
 		started := time.Now()
+		if lop, handled, lerr := run.lifecycleStep(ctx, c, st); handled {
+			if errors.Is(lerr, errClientClosed) {
+				return
+			}
+			run.recordSlot(c, lop, scheduled, started, true, lerr)
+			run.advance(s, time.Now())
+			continue
+		}
 		if !paced(ctx, &st.lastMove, time.Duration(run.m.Pace.MoveStepMS)*time.Millisecond) {
 			return
 		}
@@ -896,7 +883,7 @@ func (run *worldRun) moveLoopW(ctx context.Context, c *worldClient) {
 			return
 		}
 		st.steps++
-		run.recordSlot(c, "move", scheduled, started, true)
+		run.recordSlot(c, "move", scheduled, started, true, err)
 		run.advance(s, time.Now())
 	}
 }
@@ -912,12 +899,32 @@ func southNorthHeading(step int) byte {
 func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
 	s := run.newSchedule(roleWorldMove, int64(a.actor.Index)+1)
 	st := &actorState{}
+	states := map[*worldClient]*actorState{a: run.newActorState(a), b: run.newActorState(b)}
 	pacing := map[*worldClient]*time.Time{a: new(time.Time), b: new(time.Time)} // 每人獨立節奏
 	every := run.m.Items.TeleportEvery
 	for {
 		scheduled, ok := run.waitSlot(ctx, s)
 		if !ok {
 			return
+		}
+		// 任一人死亡／需恢復：本槽只做生命週期，兩人回家後同步重置步數與方向
+		lifecycle := false
+		for _, c := range []*worldClient{a, b} {
+			cs := states[c]
+			if lop, handled, lerr := run.lifecycleStep(ctx, c, cs); handled {
+				if errors.Is(lerr, errClientClosed) {
+					return
+				}
+				lifecycle = true
+				run.recordSlot(c, lop, scheduled, time.Now(), true, lerr)
+				if lop == "teleport" && lerr == nil {
+					st.steps, st.away = 0, false
+				}
+			}
+		}
+		if lifecycle {
+			run.advance(s, time.Now())
+			continue
 		}
 		if every > 0 && st.steps > 0 && st.steps%every == 0 {
 			// 兩人依序傳送（出去 / 回家）
@@ -942,7 +949,7 @@ func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
 				if err == nil {
 					run.teleports.Add(1)
 				}
-				run.recordSlot(c, "teleport", scheduled, ts, true)
+				run.recordSlot(c, "teleport", scheduled, ts, true, err)
 			}
 			st.away = !st.away
 			st.steps = 0 // 傳送後重置方向：下一步先往南
@@ -963,7 +970,7 @@ func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
 			if errors.Is(err, errClientClosed) {
 				return
 			}
-			run.recordSlot(mover, "move", scheduled, ms, true)
+			run.recordSlot(mover, "move", scheduled, ms, true, err)
 		}
 		st.steps++
 		run.advance(s, time.Now())
@@ -1108,11 +1115,27 @@ func (run *worldRun) socialStep(_ context.Context, c *worldClient, st *actorStat
 
 func (run *worldRun) tradePairLoop(ctx context.Context, a, b *worldClient) {
 	s := run.newSchedule(roleWorldTrade, int64(a.actor.Index)+1)
+	states := map[*worldClient]*actorState{a: run.newActorState(a), b: run.newActorState(b)}
 	initiatorIsA := true
 	for {
 		scheduled, ok := run.waitSlot(ctx, s)
 		if !ok {
 			return
+		}
+		// 任一人死亡／需恢復（重生 → 補血 → 回家 → 恢復面對面朝向）：本槽不交易
+		lifecycle := false
+		for _, c := range []*worldClient{a, b} {
+			if lop, handled, lerr := run.lifecycleStep(ctx, c, states[c]); handled {
+				if errors.Is(lerr, errClientClosed) {
+					return
+				}
+				lifecycle = true
+				run.recordSlot(c, lop, scheduled, time.Now(), true, lerr)
+			}
+		}
+		if lifecycle {
+			run.advance(s, time.Now())
+			continue
 		}
 		started := time.Now()
 		init, resp := a, b
@@ -1129,8 +1152,8 @@ func (run *worldRun) tradePairLoop(ctx context.Context, a, b *worldClient) {
 			return
 		}
 		// 配對兩人各算一個活躍槽位
-		run.recordSlot(a, "trade", scheduled, started, true)
-		run.recordSlot(b, "trade", scheduled, started, true)
+		run.recordSlot(a, "trade", scheduled, started, true, err)
+		run.recordSlot(b, "trade", scheduled, started, true, err)
 		initiatorIsA = !initiatorIsA
 		run.advance(s, time.Now())
 	}
@@ -1194,8 +1217,10 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		AttackHits: run.hits.Load(), AttackZeroDamage: run.zeroDamage.Load(),
 		LootDestroyed: run.destroyed.Load(), ResourceExhaustedEvents: run.lowResource.Load(),
 		Interrupted: run.interrupted.Load(), ObserverFallbacks: run.observerFallbacks.Load(), HomeReturns: run.homeReturns.Load(),
-		TargetLost: run.targetLost.Load(),
+		TargetLost: run.targetLost.Load(), Overweight: run.overweight.Load(),
 	}
+	r.PerActor = run.detail.actorReports()
+	r.PerMinute = run.detail.minuteReports()
 	if t := r.Totals; t.AttackHits+t.AttackZeroDamage > 0 && t.AttackZeroDamage*2 > t.AttackHits+t.AttackZeroDamage {
 		r.Uncovered = append(r.Uncovered, fmt.Sprintf("attack：無傷攻擊 %d 次佔多數（有效 %d），PvE 可能處於資源耗盡或目標無效，不得視為正常", t.AttackZeroDamage, t.AttackHits))
 	}
@@ -1288,6 +1313,9 @@ func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons
 	}
 	if totalOps > 0 && r.Totals.Interrupted*100 > totalOps {
 		reasons = append(reasons, fmt.Sprintf("死亡中斷 %d 次超過操作數 %d 的 1%%", r.Totals.Interrupted, totalOps))
+	}
+	if r.Totals.Overweight > 0 {
+		reasons = append(reasons, fmt.Sprintf("超重拒絕 %d 次（msg 110／316），戰利品清理不足", r.Totals.Overweight))
 	}
 	if r.Totals.ObserverFallbacks > 0 {
 		reasons = append(reasons, fmt.Sprintf("observer 不在視野改用自身證據 %d 次（死亡／遠離）", r.Totals.ObserverFallbacks))

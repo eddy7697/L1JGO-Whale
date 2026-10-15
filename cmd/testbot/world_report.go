@@ -45,6 +45,11 @@ type worldReport struct {
 	AssetChecks     []assetCheck    `json:"asset_checks"`
 	Holdings        []actorHoldings `json:"holdings"`
 
+	// PerActor：量測期每位 actor 的 attempted/completed/failed/neutral/idle 與各操作延遲摘要。
+	PerActor []actorReport `json:"per_actor"`
+	// PerMinute：量測期每分鐘各操作的成功數與延遲，不能只看整體平均。
+	PerMinute map[string][]minuteSummary `json:"per_minute"`
+
 	Events                []loadEvent `json:"events"`
 	EventsDropped         int64       `json:"events_dropped"`
 	Disconnects           int64       `json:"disconnects"`
@@ -90,6 +95,7 @@ type worldTotals struct {
 	ObserverFallbacks int64 `json:"observer_fallbacks"`
 	HomeReturns       int64 `json:"home_returns"` // 死亡重生後以卷軸回出生點次數
 	TargetLost        int64 `json:"target_lost"`  // 受理後目標已被他人擊殺（不計成功／失敗）
+	Overweight        int64 `json:"overweight"`   // 超重被 msg 110／316 拒絕（不計成功／失敗，需清理）
 }
 
 func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {
@@ -125,7 +131,7 @@ func printWorldSummary(r *worldReport) {
 	sort.Strings(roles)
 	for _, k := range roles {
 		s := r.Schedule[k]
-		fmt.Printf("  role %-9s n=%-4d offered=%d achieved=%d missed=%d idle=%d\n", k, r.Roles[k], s.Offered, s.Achieved, s.Missed, s.Idle)
+		fmt.Printf("  role %-9s n=%-4d offered=%d attempted=%d completed=%d missed=%d idle=%d\n", k, r.Roles[k], s.Offered, s.Attempted, s.Completed, s.Missed, s.Idle)
 	}
 	fmt.Printf("  登入: %d/%d 成功  p95=%.1fms p99=%.1fms\n", r.Login.Success, r.Login.Attempts, r.LoginLatency.P95, r.LoginLatency.P99)
 	for _, name := range sortedOpKeys(r.Ops) {

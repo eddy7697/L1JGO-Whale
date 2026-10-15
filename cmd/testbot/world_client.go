@@ -66,6 +66,8 @@ type worldClient struct {
 	dead                 bool
 	deadNpcs             map[int32]bool
 	equipped             map[int32]bool // 已裝備物件 ID（S_EquipmentSlot）
+	weight242            byte           // 伺服器負重條（0..242），來自 S_OwnCharStatus 與 S_PacketBox(10)
+	lastOverweightAt     time.Time      // 最近收到 msg 110／316／82（超重拒絕）的時間
 	recent               []*ReceivedPacket
 	// objCount 以 objectID 追蹤背包數量，用於計算資產事件 delta。
 	objCount map[int32]invShadow
@@ -208,6 +210,20 @@ func (c *worldClient) handle(rp *ReceivedPacket, recordAssets bool) {
 			}
 			c.hp, c.maxHP = r.ReadD(), r.ReadD()
 			c.mp, c.maxMP = r.ReadD(), r.ReadD()
+			_ = r.ReadD() // AC
+			_ = r.ReadD() // game time
+			_ = r.ReadC() // food
+			c.weight242 = r.ReadC()
+		}
+	case packet.S_OPCODE_EVENT:
+		// S_PacketBox 子碼 10 = 負重條更新 [C 10][C weight242]
+		r := rp.NewReader()
+		if r.ReadC() == 10 && r.Remaining() >= 1 {
+			c.weight242 = r.ReadC()
+		}
+	case opMessageCode:
+		if id, _ := parseMessageCode(rp); id == 110 || id == 316 || id == 82 {
+			c.lastOverweightAt = time.Now()
 		}
 	case opWorldCharSync:
 		// S_EquipmentSlot 0x42：[D obj][C slot][C equipped] — 追蹤已裝備物件
@@ -319,6 +335,20 @@ func (c *worldClient) committedCount(itemID int32) int64 {
 		}
 	}
 	return total
+}
+
+// weightPercent 回傳伺服器負重條百分比（242 = 100%）。
+func (c *worldClient) weightPercent() int {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return int(c.weight242) * 100 / 242
+}
+
+// overweightSince 回傳自 since 之後是否收到超重拒絕訊息。
+func (c *worldClient) overweightSince(since time.Time) bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.lastOverweightAt.After(since)
 }
 
 // isEquipped 回傳物件是否已裝備（依 S_EquipmentSlot 追蹤）。

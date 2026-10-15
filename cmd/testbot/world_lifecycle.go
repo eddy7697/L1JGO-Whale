@@ -1,0 +1,355 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/l1jgo/server/internal/net/packet"
+)
+
+// 本檔處理所有角色共用的生命週期（死亡 → 重生 → 補血 → 回家 → 恢復朝向／步數）、
+// 負重清理，以及每 actor／每分鐘的統計。所有恢復動作都走真實封包並以伺服器回應為證據。
+
+const (
+	recoverHPPercent       = 80 // 回家前至少補到的血量百分比
+	recoverMaxHealsPerSlot = 8  // 單一槽位內最多補血次數（受施法／藥水節奏限制）
+	weightCleanupPercent   = 45 // 負重達此百分比優先銷毀非保留戰利品
+)
+
+// errOverweight：伺服器以 msg 110（攻擊）／316（施法）拒絕，角色超重。
+var errOverweight = errors.New("角色超重")
+
+// lifecycleStep 在每個槽位開頭執行；回傳 handled=true 表示本槽已被生命週期動作占用。
+// 順序：死亡 → C_RESTART；重生後血量 < 80% → 治癒術／藥水；仍在重生點 → 卷軸回 home；
+// 回家後依角色恢復（trade 朝向、move 步數重置）。
+func (run *worldRun) lifecycleStep(ctx context.Context, c *worldClient, st *actorState) (op string, handled bool, err error) {
+	if c.isDead() {
+		c.setOp("death_restart")
+		started := time.Now()
+		err = run.opRestart(c)
+		c.setOp("idle")
+		run.finishOp(c, "death_restart", started, err)
+		if err == nil {
+			run.restarts.Add(1)
+			rx, ry := mustPos(c)
+			run.note(c, "death_restart", "death", fmt.Sprintf("重生於 (%d,%d)", rx, ry))
+			st.needsHomeRecovery = rx != c.actor.X || ry != c.actor.Y
+			st.needsHealRecovery = true
+			st.homeFailed = false
+			st.recoverHeals = 0
+		}
+		return "death_restart", true, err
+	}
+	if st.needsHealRecovery {
+		hp, maxHP, _, _ := c.vitals()
+		if maxHP > 0 && hp*100/maxHP >= recoverHPPercent || st.recoverHeals >= recoverMaxHealsPerSlot*3 {
+			st.needsHealRecovery = false
+		} else {
+			op, err = run.recoverHP(ctx, c, st)
+			return op, true, err
+		}
+	}
+	if st.needsHomeRecovery && !st.homeFailed {
+		if c.actor.BookmarkHome == 0 || run.m.Items.TeleportScroll == 0 {
+			run.warnResource(c, &st.scrollWarned, "teleport", "沒有 home 書籤或傳送卷軸設定，死亡後無法回出生點")
+			st.homeFailed = true
+			return "teleport", true, nil
+		}
+		if c.countOf(run.m.Items.TeleportScroll) == 0 {
+			run.warnResource(c, &st.scrollWarned, "teleport", "傳送卷軸耗盡，死亡後無法回出生點")
+			st.homeFailed = true
+			return "teleport", true, nil
+		}
+		c.setOp("teleport")
+		started := time.Now()
+		err = run.opTeleport(c, c.actor.BookmarkHome, &worldLoc{MapID: c.actor.MapID, X: c.actor.X, Y: c.actor.Y})
+		c.setOp("idle")
+		run.finishOp(c, "teleport", started, err)
+		if err == nil {
+			run.teleports.Add(1)
+			run.homeReturns.Add(1)
+			st.needsHomeRecovery = false
+			st.needsPostHome = true
+		} else if !errors.Is(err, errClientClosed) {
+			st.homeFailed = true
+		}
+		return "teleport", true, err
+	}
+	if st.needsPostHome {
+		st.needsPostHome = false
+		st.steps = 0 // move：回家後從南開始
+		if c.actor.Role == roleWorldTrade || c.actor.Role == roleWorldSocial {
+			// 交易須面對面：以真實 C_CHANGE_DIRECTION 恢復 manifest 朝向，由 partner 收到 S_CHANGEHEADING 為證據
+			partner := run.clients[c.actor.ObserverIndex]
+			if c.actor.PartnerIndex != nil {
+				partner = run.clients[*c.actor.PartnerIndex]
+			}
+			c.setOp("heading")
+			started := time.Now()
+			err = run.opChangeHeading(c, partner, c.actor.Heading)
+			c.setOp("idle")
+			run.finishOp(c, "heading", started, err)
+			return "heading", true, err
+		}
+	}
+	return "", false, nil
+}
+
+// recoverHP 在重生點補血：有 MP 先用治癒術（observer 多半不在視野，改用自身證據），否則喝藥水。
+func (run *worldRun) recoverHP(ctx context.Context, c *worldClient, st *actorState) (string, error) {
+	obs := run.clients[c.actor.ObserverIndex]
+	pace := run.m.Pace
+	var lastErr error
+	for n := 0; n < recoverMaxHealsPerSlot; n++ {
+		hp, maxHP, mp, _ := c.vitals()
+		if maxHP > 0 && hp*100/maxHP >= recoverHPPercent {
+			st.needsHealRecovery = false
+			return "cast_heal", lastErr
+		}
+		st.recoverHeals++
+		if run.m.Skills.Heal != 0 && mp >= 4 && time.Now().After(st.lowManaUntil) {
+			if !paced(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
+				return "cast_heal", lastErr
+			}
+			c.setOp("cast_heal")
+			started := time.Now()
+			err := run.opCastHeal(c, obs, run.m.Skills.Heal)
+			c.setOp("idle")
+			if errors.Is(err, errLowMana) {
+				run.markLowMana(c, st, "cast_heal", mp)
+				continue
+			}
+			run.finishOp(c, "cast_heal", started, err)
+			if err != nil {
+				lastErr = err
+				if errors.Is(err, errClientClosed) {
+					return "cast_heal", err
+				}
+			}
+			continue
+		}
+		if c.countOf(run.m.Items.HealPotion) == 0 {
+			run.warnResource(c, &st.potionWarned, "potion", "治癒藥水耗盡，重生後無法補血")
+			st.needsHealRecovery = false
+			return "potion", lastErr
+		}
+		if !paced(ctx, &st.lastPotion, time.Duration(pace.PotionIntervalMS)*time.Millisecond) {
+			return "potion", lastErr
+		}
+		c.setOp("potion")
+		started := time.Now()
+		err := run.opPotion(c)
+		c.setOp("idle")
+		run.finishOp(c, "potion", started, err)
+		if err == nil {
+			run.potions.Add(1)
+		} else {
+			lastErr = err
+			if errors.Is(err, errClientClosed) {
+				return "potion", err
+			}
+		}
+	}
+	return "cast_heal", lastErr
+}
+
+// opChangeHeading 送 C_CHANGE_DIRECTION [C heading]；observer 收到 S_CHANGEHEADING [D id][C heading]。
+func (run *worldRun) opChangeHeading(c, obs *worldClient, heading byte) error {
+	var seen *pktWaiter
+	if run.observerInRange(c, obs) {
+		seen = obs.expect(func(rp *ReceivedPacket) bool {
+			if rp.Opcode() != packet.S_OPCODE_CHANGEHEADING {
+				return false
+			}
+			r := rp.NewReader()
+			return r.ReadD() == c.charID && r.ReadC() == heading
+		})
+	} else {
+		run.observerFallbacks.Add(1)
+	}
+	w := packet.NewWriterWithOpcode(packet.C_OPCODE_CHANGE_DIRECTION)
+	w.WriteC(heading)
+	if err := c.sendPkt(w); err != nil {
+		if seen != nil {
+			obs.cancel(seen)
+		}
+		return err
+	}
+	x, y, _ := c.position()
+	c.setPosition(x, y, heading)
+	if seen != nil {
+		if _, err := obs.wait(seen, run.cfg.OpTimeout); err != nil {
+			return fmt.Errorf("partner 未收到朝向變更: %w", err)
+		}
+	}
+	return nil
+}
+
+// weightCleanup 負重達門檻時銷毀一筆非保留戰利品；回傳是否執行了銷毀。
+func (run *worldRun) weightCleanup(c *worldClient, st *actorState) (string, bool, error) {
+	if c.weightPercent() < weightCleanupPercent && c.slotCount() <= st.startSlots+run.m.Items.LootCleanupSlack {
+		return "", false, nil
+	}
+	c.setOp("destroy_loot")
+	started := time.Now()
+	found, err := run.opDestroyLoot(c, st.reserved, run.startInv[c.actor.Index])
+	c.setOp("idle")
+	if found {
+		run.finishOp(c, "destroy_loot", started, err)
+		if err == nil {
+			run.destroyed.Add(1)
+		}
+		return "destroy_loot", true, err
+	}
+	if c.weightPercent() >= weightCleanupPercent {
+		run.warnResource(c, &st.fullWarned, "destroy_loot", fmt.Sprintf("負重 %d%% 但沒有可銷毀的非保留物品", c.weightPercent()))
+	}
+	return "", false, nil
+}
+
+// ---------------------------------------------------------------
+// 每 actor／每分鐘統計
+// ---------------------------------------------------------------
+
+type actorStat struct {
+	Actor     int    `json:"actor"`
+	Role      string `json:"role"`
+	Hotspot   bool   `json:"hotspot"`
+	Attempted int64  `json:"attempted"` // 量測期執行的操作槽位
+	Completed int64  `json:"completed"` // 成功
+	Failed    int64  `json:"failed"`    // 錯誤／逾時
+	Neutral   int64  `json:"neutral"`   // 死亡中斷／目標失效／超重等不計成敗
+	Idle      int64  `json:"idle"`      // 無事可做
+	ops       map[string]*opMetrics
+}
+
+type actorOpSummary struct {
+	Success  int64   `json:"success"`
+	Errors   int64   `json:"errors"`
+	Timeouts int64   `json:"timeouts"`
+	P50      float64 `json:"p50_ms"`
+	P95      float64 `json:"p95_ms"`
+	Max      float64 `json:"max_ms"`
+}
+
+type actorReport struct {
+	actorStat
+	Ops map[string]actorOpSummary `json:"ops"`
+}
+
+type minuteSummary struct {
+	Minute   int     `json:"minute"` // 自量測開始的第幾分鐘（0 起）
+	Success  int64   `json:"success"`
+	Errors   int64   `json:"errors"`
+	Timeouts int64   `json:"timeouts"`
+	P50      float64 `json:"p50_ms"`
+	P95      float64 `json:"p95_ms"`
+	P99      float64 `json:"p99_ms"`
+}
+
+const (
+	perActorSamples  = 256
+	perMinuteSamples = 2000
+)
+
+type detailStats struct {
+	mu      sync.Mutex
+	actors  map[int]*actorStat
+	minutes map[string]map[int]*opMetrics // op → minute → metrics
+}
+
+func newDetailStats() *detailStats {
+	return &detailStats{actors: map[int]*actorStat{}, minutes: map[string]map[int]*opMetrics{}}
+}
+
+func (d *detailStats) actor(c *worldClient) *actorStat {
+	a := d.actors[c.actor.Index]
+	if a == nil {
+		a = &actorStat{Actor: c.actor.Index, Role: c.actor.Role, Hotspot: c.actor.Hotspot, ops: map[string]*opMetrics{}}
+		d.actors[c.actor.Index] = a
+	}
+	return a
+}
+
+// recordOp 登記量測期的單筆操作結果到 actor 與分鐘桶。
+func (d *detailStats) recordOp(c *worldClient, op string, outcome opOutcome, latency time.Duration, at time.Time, measureStart time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	a := d.actor(c)
+	m := a.ops[op]
+	if m == nil {
+		m = newOpMetrics(perActorSamples, int64(c.actor.Index*31+len(a.ops)))
+		a.ops[op] = m
+	}
+	m.record(outcome, latency, true, at)
+	minute := int(at.Sub(measureStart) / time.Minute)
+	if minute < 0 {
+		minute = 0
+	}
+	byMinute := d.minutes[op]
+	if byMinute == nil {
+		byMinute = map[int]*opMetrics{}
+		d.minutes[op] = byMinute
+	}
+	mm := byMinute[minute]
+	if mm == nil {
+		mm = newOpMetrics(perMinuteSamples, int64(minute*17+len(op)))
+		byMinute[minute] = mm
+	}
+	mm.record(outcome, latency, true, at)
+}
+
+func (d *detailStats) recordSlot(c *worldClient, executed bool, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	a := d.actor(c)
+	switch {
+	case !executed:
+		a.Idle++
+	case err == nil:
+		a.Attempted++
+		a.Completed++
+	case errors.Is(err, errInterrupted), errors.Is(err, errTargetLost), errors.Is(err, errOverweight):
+		a.Attempted++
+		a.Neutral++
+	default:
+		a.Attempted++
+		a.Failed++
+	}
+}
+
+func (d *detailStats) actorReports() []actorReport {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]actorReport, 0, len(d.actors))
+	for _, a := range d.actors {
+		r := actorReport{actorStat: *a, Ops: map[string]actorOpSummary{}}
+		for op, m := range a.ops {
+			rep := m.report(0)
+			r.Ops[op] = actorOpSummary{Success: rep.Success, Errors: rep.Errors, Timeouts: rep.Timeouts, P50: rep.Latency.P50, P95: rep.Latency.P95, Max: rep.Latency.Max}
+		}
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Actor < out[j].Actor })
+	return out
+}
+
+func (d *detailStats) minuteReports() map[string][]minuteSummary {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := map[string][]minuteSummary{}
+	for op, byMinute := range d.minutes {
+		var list []minuteSummary
+		for minute, m := range byMinute {
+			rep := m.report(time.Minute)
+			list = append(list, minuteSummary{Minute: minute, Success: rep.Success, Errors: rep.Errors, Timeouts: rep.Timeouts, P50: rep.Latency.P50, P95: rep.Latency.P95, P99: rep.Latency.P99})
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].Minute < list[j].Minute })
+		out[op] = list
+	}
+	return out
+}

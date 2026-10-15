@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -357,12 +358,12 @@ func TestWorldCapacityFailsOnSLOAndIdle(t *testing.T) {
 		ops[name] = opReport{opCounts: opCounts{Success: 50}}
 	}
 	r := &worldReport{OK: true, MeasuredS: capacityMinMeasured.Seconds(), WarmupS: 300, Ops: ops,
-		SLO: map[string]sloResult{"move": {OK: true}}, Schedule: map[string]schedStats{"pve": {Offered: 100, Achieved: 100}}}
+		SLO: map[string]sloResult{"move": {OK: true}}, Schedule: map[string]schedStats{"pve": {Offered: 100, Attempted: 100, Completed: 100}}}
 	if status, pass, reasons := run.capacity(r); status != "pass" || !pass || len(reasons) != 0 {
 		t.Fatalf("全部達標應 pass，得 %s %v %v", status, pass, reasons)
 	}
 	r.SLO["trade_confirm"] = sloResult{P95: 900, P99: 1500, P95Target: 200, P99Target: 500}
-	r.Schedule["pve"] = schedStats{Offered: 100, Achieved: 60, Idle: 40}
+	r.Schedule["pve"] = schedStats{Offered: 100, Attempted: 60, Completed: 60, Idle: 40}
 	status, pass, reasons := run.capacity(r)
 	if status != "fail" || pass {
 		t.Fatalf("SLO 超標與閒置過高應 fail，得 %s/%v", status, pass)
@@ -622,5 +623,75 @@ func TestWorldTradeAddPredicatesDistinguishGoldAndItem(t *testing.T) {
 	}
 	if _, err := c.wait(wi, 50*time.Millisecond); err != errTimeout {
 		t.Fatalf("藥水等待者不得被金幣封包滿足: %v", err)
+	}
+}
+
+func TestWorldWeightTrackingAndOverweightFlag(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	c.packets <- buildRaw(opWorldStatus, func(w *packet.Writer) {
+		w.WriteD(1001)
+		w.WriteC(50)
+		w.WriteD(0)
+		for i := 0; i < 6; i++ {
+			w.WriteC(12)
+		}
+		w.WriteD(800)
+		w.WriteD(800)
+		w.WriteD(500)
+		w.WriteD(500)
+		w.WriteD(10)  // AC
+		w.WriteD(0)   // game time
+		w.WriteC(40)  // food
+		w.WriteC(121) // weight242 = 50%
+	})
+	time.Sleep(20 * time.Millisecond)
+	if got := c.weightPercent(); got != 50 {
+		t.Fatalf("S_OwnCharStatus 負重應為 50%%，得 %d", got)
+	}
+	c.packets <- buildRaw(packet.S_OPCODE_EVENT, func(w *packet.Writer) { w.WriteC(10); w.WriteC(24) })
+	time.Sleep(20 * time.Millisecond)
+	if got := c.weightPercent(); got != 9 {
+		t.Fatalf("S_PacketBox(10) 負重應為 9%%，得 %d", got)
+	}
+	before := time.Now()
+	time.Sleep(2 * time.Millisecond)
+	c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(316); w.WriteC(0) })
+	time.Sleep(20 * time.Millisecond)
+	if !c.overweightSince(before) {
+		t.Fatal("msg 316 應標記超重拒絕")
+	}
+	if c.overweightSince(time.Now()) {
+		t.Fatal("之後的時間點不應視為超重")
+	}
+}
+
+func TestWorldDetailStatsSplitAttemptedCompleted(t *testing.T) {
+	d := newDetailStats()
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	d.recordSlot(c, true, nil)
+	d.recordSlot(c, true, errTimeout)
+	d.recordSlot(c, true, fmt.Errorf("%w: x", errTargetLost))
+	d.recordSlot(c, true, fmt.Errorf("%w: y", errOverweight))
+	d.recordSlot(c, false, nil)
+	start := time.Now()
+	d.recordOp(c, "attack", outcomeSuccess, 30*time.Millisecond, start.Add(10*time.Second), start)
+	d.recordOp(c, "attack", outcomeSuccess, 50*time.Millisecond, start.Add(70*time.Second), start)
+	d.recordOp(c, "attack", outcomeTimeout, 5*time.Second, start.Add(71*time.Second), start)
+	reps := d.actorReports()
+	if len(reps) != 1 {
+		t.Fatalf("應有 1 位 actor: %d", len(reps))
+	}
+	a := reps[0]
+	if a.Attempted != 4 || a.Completed != 1 || a.Failed != 1 || a.Neutral != 2 || a.Idle != 1 {
+		t.Fatalf("attempted/completed/failed/neutral/idle 分類錯誤: %+v", a.actorStat)
+	}
+	if a.Ops["attack"].Success != 2 || a.Ops["attack"].Timeouts != 1 {
+		t.Fatalf("actor 操作摘要錯誤: %+v", a.Ops["attack"])
+	}
+	mins := d.minuteReports()["attack"]
+	if len(mins) != 2 || mins[0].Minute != 0 || mins[0].Success != 1 || mins[1].Minute != 1 || mins[1].Success != 1 || mins[1].Timeouts != 1 {
+		t.Fatalf("每分鐘摘要錯誤: %+v", mins)
 	}
 }
