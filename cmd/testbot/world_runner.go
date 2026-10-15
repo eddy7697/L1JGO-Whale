@@ -56,7 +56,8 @@ type worldRun struct {
 	restockPaid               atomic.Int64              // 補給實際扣款（含稅）
 	detail                    *detailStats              // 每 actor／每分鐘統計
 	targetLost                atomic.Int64              // 施法／攻擊受理後目標被他人擊殺
-	observerFallbacks         atomic.Int64              // observer 不在視野而改用自身證據的次數
+	observerFallbacks         atomic.Int64              // observer 不在視野而改用自身證據的次數（施法／朝向）
+	alternateObservers        atomic.Int64              // 固定 observer 不可用、改由其他同圖 bot 收到廣播確認的次數
 	homeReturns               atomic.Int64              // 死亡重生後以卷軸回家次數
 	shopPaid                  atomic.Int64              // 購買累計實際扣款
 	shopEarned                atomic.Int64
@@ -758,7 +759,9 @@ func (run *worldRun) pickObserver(c *worldClient) *worldClient {
 		}
 	}
 	if best != nil {
-		run.observerFallbacks.Add(1)
+		// 替代 observer 仍以收到 S_MOVE_OBJECT 為證據，與固定 observer 相同；另計 alternate_observer，
+		// 不混入 observer_fallbacks（後者是沒有旁觀者、只剩自身證據的情況）。
+		run.alternateObservers.Add(1)
 	}
 	return best
 }
@@ -1438,7 +1441,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		AttackHits: run.hits.Load(), AttackZeroDamage: run.zeroDamage.Load(),
 		LootDestroyed: run.destroyed.Load(), ResourceExhaustedEvents: run.lowResource.Load(),
 		Interrupted: run.interrupted.Load(), ObserverFallbacks: run.observerFallbacks.Load(), HomeReturns: run.homeReturns.Load(),
-		TargetLost: run.targetLost.Load(), Overweight: run.overweight.Load(),
+		TargetLost: run.targetLost.Load(), Overweight: run.overweight.Load(), AlternateObservers: run.alternateObservers.Load(),
 		Restocks: run.restocks.Load(), RestockQty: run.restockQty.Load(), RestockPaid: run.restockPaid.Load(),
 		Rejected: run.rejected.Load(),
 	}

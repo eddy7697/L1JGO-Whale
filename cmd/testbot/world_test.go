@@ -926,8 +926,8 @@ func TestWorldPickObserverFallsBackToNearbyAliveBot(t *testing.T) {
 	if got := run.pickObserver(a); got != near {
 		t.Fatalf("應改選同圖 15 格內的存活 bot，得 %v", got)
 	}
-	if run.observerFallbacks.Load() != 1 {
-		t.Fatalf("改選應計 fallback，得 %d", run.observerFallbacks.Load())
+	if run.alternateObservers.Load() != 1 || run.observerFallbacks.Load() != 0 {
+		t.Fatalf("改選應計 alternate_observer 而非 fallback：alt=%d fb=%d", run.alternateObservers.Load(), run.observerFallbacks.Load())
 	}
 	near.setPosition(130, 100, 0)
 	if got := run.pickObserver(a); got != nil {

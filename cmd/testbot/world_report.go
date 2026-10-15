@@ -97,15 +97,17 @@ type worldTotals struct {
 	ResourceExhaustedEvents int64 `json:"resource_exhausted_events"`
 	// Interrupted：操作期間死亡、伺服器依規則忽略的請求（不計成功也不計失敗）。
 	Interrupted int64 `json:"interrupted"`
-	// ObserverFallbacks：observer 死亡／遠離時改以自身封包為證據的施法次數。
+	// ObserverFallbacks：沒有任何旁觀者可用、改以自身權威封包（MP/HP/特效）為證據的施法／朝向次數；計入容量門檻。
 	ObserverFallbacks int64 `json:"observer_fallbacks"`
-	HomeReturns       int64 `json:"home_returns"` // 死亡重生後以卷軸回出生點次數
-	TargetLost        int64 `json:"target_lost"`  // 受理後目標已被他人擊殺（不計成功／失敗）
-	Overweight        int64 `json:"overweight"`   // 超重被 msg 110／316 拒絕（不計成功／失敗，需清理）
-	Restocks          int64 `json:"restocks"`     // 補給購買次數
-	RestockQty        int64 `json:"restock_qty"`  // 補給瓶數
-	RestockPaid       int64 `json:"restock_paid_gold"`
-	Rejected          int64 `json:"rejected"` // 受理後被系統訊息明確拒絕（msg 280 LOS 等；不計成功／失敗，計入容量門檻）
+	// AlternateObservers：固定 observer 不可用，改由其他同圖視野內 bot 收到廣播確認的次數；證據等同固定 observer，不影響容量門檻。
+	AlternateObservers int64 `json:"alternate_observers"`
+	HomeReturns        int64 `json:"home_returns"` // 死亡重生後以卷軸回出生點次數
+	TargetLost         int64 `json:"target_lost"`  // 受理後目標已被他人擊殺（不計成功／失敗）
+	Overweight         int64 `json:"overweight"`   // 超重被 msg 110／316 拒絕（不計成功／失敗，需清理）
+	Restocks           int64 `json:"restocks"`     // 補給購買次數
+	RestockQty         int64 `json:"restock_qty"`  // 補給瓶數
+	RestockPaid        int64 `json:"restock_paid_gold"`
+	Rejected           int64 `json:"rejected"` // 受理後被系統訊息明確拒絕（msg 280 LOS 等；不計成功／失敗，計入容量門檻）
 }
 
 func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {
