@@ -470,6 +470,9 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	self := c.expect(predEffectOn(c.charID))
 	var seen *pktWaiter
 	if observerNear {
+		// 同一 actor 只允許一個在途的旁觀者觀察：先終止上一次尚未完成者（記 superseded），
+		// 再註冊新的等待，避免上一筆漏廣播被下一筆施法的 S_ACTION 命中而假 confirmed。
+		run.supersedeHealTrack(c)
 		seen = obs.expect(predActionOf(c.charID))
 	}
 	cancelAll := func() {
@@ -499,32 +502,67 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	if seen != nil {
 		// 旁觀者證據只是覆蓋診斷，不在操作關鍵路徑：三項自身證據齊全即返回；
 		// 旁觀者等待交給有界的背景追蹤（仍以原操作時間窗為限），報告前統一收尾。
-		run.trackHealBroadcast(c, obs, seen, sentAt.Add(run.cfg.OpTimeout))
+		run.trackHealBroadcast(c, obs, seen, sentAt, sentAt.Add(run.cfg.OpTimeout))
 	} else {
 		run.selfConfirmedHeals.Add(1)
 	}
 	return nil
 }
 
-// trackHealBroadcast 在原操作的 deadline 內等待 observer 的施法動作廣播：收到計 confirmed，
-// 逾期計 missing 並記錄 observer 當時是否已死亡／換圖／離開視野，供漏廣播診斷。
-func (run *worldRun) trackHealBroadcast(c, obs *worldClient, seen *pktWaiter, deadline time.Time) {
+// healTrack 單一在途的旁觀者觀察（每個 actor 最多一個）。
+type healTrack struct {
+	supersede chan struct{}
+	done      chan struct{}
+}
+
+// supersedeHealTrack 終止該 actor 上一次尚未完成的旁觀者觀察並等它收尾（waiter 已 cancel 後才回）。
+func (run *worldRun) supersedeHealTrack(c *worldClient) {
+	c.healTrackMu.Lock()
+	t := c.healTrack
+	c.healTrack = nil
+	c.healTrackMu.Unlock()
+	if t == nil {
+		return
+	}
+	select {
+	case <-t.done:
+		return
+	default:
+	}
+	close(t.supersede)
+	<-t.done
+}
+
+// trackHealBroadcast 在原操作的時間窗內等待 observer 的施法動作廣播：收到計 confirmed；
+// 逾期計 missing 並記錄 observer 當時是否已死亡／換圖／離開視野；被下一次施法取代則記 superseded（不假稱任一方）。
+// 事件的 At／Phase 一律用原 sentAt，另附診斷完成時間。
+func (run *worldRun) trackHealBroadcast(c, obs *worldClient, seen *pktWaiter, sentAt, deadline time.Time) {
+	t := &healTrack{supersede: make(chan struct{}), done: make(chan struct{})}
+	c.healTrackMu.Lock()
+	c.healTrack = t
+	c.healTrackMu.Unlock()
 	run.diagWG.Add(1)
 	go func() {
 		defer run.diagWG.Done()
+		defer close(t.done)
 		timer := time.NewTimer(time.Until(deadline))
 		defer timer.Stop()
+		outcome := "missing"
 		select {
 		case _, ok := <-seen.ch:
 			if ok {
 				run.healObserverConfirmed.Add(1)
+				run.clearHealTrack(c, t)
 				return
 			}
+		case <-t.supersede:
+			outcome = "superseded"
 		case <-timer.C:
 		case <-obs.dispatchDone:
 		}
 		obs.cancel(seen)
-		run.healBroadcastMissing.Add(1)
+		run.clearHealTrack(c, t)
+		finishedAt := time.Now()
 		ox, oy, _ := obs.position()
 		cx, cy, _ := c.position()
 		obs.stateMu.Lock()
@@ -533,8 +571,23 @@ func (run *worldRun) trackHealBroadcast(c, obs *worldClient, seen *pktWaiter, de
 		c.stateMu.Lock()
 		cm := c.mapID
 		c.stateMu.Unlock()
-		run.note(c, "cast_heal", "broadcast_missing", fmt.Sprintf("自身三項證據齊全，但 observer %s 在操作時間窗內未收到施法動作；observer dead=%v map=%d→%d 距離=%d", obs.label, obs.isDead(), cm, om, chebyshev(cx, cy, ox, oy)))
+		state := fmt.Sprintf("observer %s dead=%v map=%d→%d 距離=%d；診斷完成於 %s", obs.label, obs.isDead(), cm, om, chebyshev(cx, cy, ox, oy), finishedAt.Format(time.RFC3339Nano))
+		if outcome == "superseded" {
+			run.healBroadcastSuperseded.Add(1)
+			run.noteAt(c, "cast_heal", "broadcast_superseded", sentAt, "旁觀者觀察尚未完成即被下一次施法取代（不計 confirmed／missing）；"+state)
+			return
+		}
+		run.healBroadcastMissing.Add(1)
+		run.noteAt(c, "cast_heal", "broadcast_missing", sentAt, "自身三項證據齊全，但 observer 在操作時間窗內未收到施法動作；"+state)
 	}()
+}
+
+func (run *worldRun) clearHealTrack(c *worldClient, t *healTrack) {
+	c.healTrackMu.Lock()
+	if c.healTrack == t {
+		c.healTrack = nil
+	}
+	c.healTrackMu.Unlock()
 }
 
 // waitHealEvidence 在單一 deadline 內同時監看 MP 扣除、自身特效、HP 上升事件、明確拒絕與死亡。

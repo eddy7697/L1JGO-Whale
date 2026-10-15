@@ -85,6 +85,8 @@ type worldClient struct {
 	// objCount 以 objectID 追蹤背包數量，用於計算資產事件 delta。
 	objCount map[int32]invShadow
 
+	healTrackMu    sync.Mutex
+	healTrack      *healTrack   // 單一在途的旁觀者觀察
 	currentOp      atomic.Value // string
 	opThrottleMark atomic.Int64 // 目前操作開始時的節流累計，供 slow 事件計算本次節流時間
 	ledger         *assetLedgerWorld

@@ -69,6 +69,7 @@ type worldRun struct {
 	selfConfirmedHeals        atomic.Int64              // 無旁觀者、以 MP 扣除＋自身特效＋HP 上升／滿血三項權威證據確認的治療
 	healObserverConfirmed     atomic.Int64              // 三項自身證據之外，旁觀者也收到施法動作的治療
 	healBroadcastMissing      atomic.Int64              // 自身證據齊全但起始在視野的 observer 未收到廣播（漏廣播診斷，非失敗）
+	healBroadcastSuperseded   atomic.Int64              // 旁觀者觀察未完成即被同 actor 下一次施法取代（censored，不計 confirmed／missing）
 	diagWG                    sync.WaitGroup            // 背景診斷（旁觀者覆蓋追蹤）收尾，報告前等待
 	homeReturns               atomic.Int64              // 死亡重生後以卷軸回家次數
 	shopPaid                  atomic.Int64              // 購買累計實際扣款
@@ -401,8 +402,12 @@ func (run *worldRun) phase(at time.Time) string {
 }
 
 func (run *worldRun) note(c *worldClient, op, kind, detail string) {
-	now := time.Now()
-	run.events.add(loadEvent{At: now.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(now), Kind: kind, Detail: detail})
+	run.noteAt(c, op, kind, time.Now(), detail)
+}
+
+// noteAt 以指定時間（例如原操作送出時間）決定事件的 At 與分期，供背景診斷不跨暖機分界。
+func (run *worldRun) noteAt(c *worldClient, op, kind string, at time.Time, detail string) {
+	run.events.add(loadEvent{At: at.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(at), Kind: kind, Detail: detail})
 }
 
 // stats 回傳量測期的排程統計；statsAt 依槽位時間分到量測期或暖機（schedule 只含正式期）。
@@ -1765,7 +1770,8 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		Interrupted: run.interrupted.Load(), ObserverFallbacks: run.observerFallbacks.Load(), HomeReturns: run.homeReturns.Load(),
 		TargetLost: run.targetLost.Load(), Overweight: run.overweight.Load(), AlternateObservers: run.alternateObservers.Load(),
 		SelfConfirmedHeals: run.selfConfirmedHeals.Load(), HealObserverConfirmed: run.healObserverConfirmed.Load(), HealBroadcastMissing: run.healBroadcastMissing.Load(),
-		Restocks: run.restocks.Load(), RestockQty: run.restockQty.Load(), RestockPaid: run.restockPaid.Load(),
+		HealBroadcastSuperseded: run.healBroadcastSuperseded.Load(),
+		Restocks:                run.restocks.Load(), RestockQty: run.restockQty.Load(), RestockPaid: run.restockPaid.Load(),
 		Rejected: run.rejected.Load(),
 	}
 	run.metricsMu.Lock()

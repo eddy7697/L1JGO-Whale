@@ -117,14 +117,16 @@ type worldTotals struct {
 	// HealObserverConfirmed／HealBroadcastMissing：有旁觀者時的廣播覆蓋統計與漏廣播診斷（自身證據齊全才會計入，非失敗）。
 	HealObserverConfirmed int64 `json:"heal_observer_confirmed"`
 	HealBroadcastMissing  int64 `json:"heal_broadcast_missing"`
-	HomeReturns           int64 `json:"home_returns"`            // 死亡重生後以卷軸回出生點次數
-	TargetLost            int64 `json:"target_lost"`             // 受理後目標已被他人擊殺（不計成功／失敗）
-	UnmatchedLootMessages int64 `json:"unmatched_loot_messages"` // 有 msg 143／813 但無對應背包變動（資訊）
-	Overweight            int64 `json:"overweight"`              // 超重被 msg 110／316 拒絕（不計成功／失敗，需清理）
-	Restocks              int64 `json:"restocks"`                // 補給購買次數
-	RestockQty            int64 `json:"restock_qty"`             // 補給瓶數
-	RestockPaid           int64 `json:"restock_paid_gold"`
-	Rejected              int64 `json:"rejected"` // 受理後被系統訊息明確拒絕（msg 280 LOS 等；不計成功／失敗，計入容量門檻）
+	// HealBroadcastSuperseded：旁觀者觀察尚未完成即被同一 actor 的下一次施法取代（censored），不計 confirmed／missing。
+	HealBroadcastSuperseded int64 `json:"heal_broadcast_superseded"`
+	HomeReturns             int64 `json:"home_returns"`            // 死亡重生後以卷軸回出生點次數
+	TargetLost              int64 `json:"target_lost"`             // 受理後目標已被他人擊殺（不計成功／失敗）
+	UnmatchedLootMessages   int64 `json:"unmatched_loot_messages"` // 有 msg 143／813 但無對應背包變動（資訊）
+	Overweight              int64 `json:"overweight"`              // 超重被 msg 110／316 拒絕（不計成功／失敗，需清理）
+	Restocks                int64 `json:"restocks"`                // 補給購買次數
+	RestockQty              int64 `json:"restock_qty"`             // 補給瓶數
+	RestockPaid             int64 `json:"restock_paid_gold"`
+	Rejected                int64 `json:"rejected"` // 受理後被系統訊息明確拒絕（msg 280 LOS 等；不計成功／失敗，計入容量門檻）
 }
 
 func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {

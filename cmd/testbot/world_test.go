@@ -1754,7 +1754,7 @@ func TestWorldHealSucceedsOnSelfEvidenceWhenObserverLeaves(t *testing.T) {
 		t.Fatalf("收尾後應記漏廣播診斷: missing=%d confirmed=%d", run.healBroadcastMissing.Load(), run.healObserverConfirmed.Load())
 	}
 	evs, _ := run.events.snapshot()
-	if len(evs) != 1 || evs[0].Kind != "broadcast_missing" || !strings.Contains(evs[0].Detail, "observer dead=") {
+	if len(evs) != 1 || evs[0].Kind != "broadcast_missing" || !strings.Contains(evs[0].Detail, "dead=") || !strings.Contains(evs[0].Detail, "診斷完成於") {
 		t.Fatalf("應留下含 observer 狀態的診斷事件: %+v", evs)
 	}
 }
@@ -1821,5 +1821,70 @@ func TestWorldHealFailsWithoutHPEvidenceAndRecordsObserverConfirmation(t *testin
 	}()
 	if err := run3.opCastHeal(c3, obs3, 1); !errors.Is(err, errRejected) {
 		t.Fatalf("msg 280 應為 rejected: %v", err)
+	}
+}
+
+func TestWorldHealObserverTrackIsSupersededByNextCast(t *testing.T) {
+	run, c, obs := healTestRun(t)
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.measure = time.Now().Add(-time.Minute)
+	evidence := func(mp int32) {
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(mp); w.WriteD(500) })
+		c.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(744) })
+		c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(306 + (100 - mp)); w.WriteD(800) })
+	}
+	// 第一次施法：三證據到齊、observer 沒有廣播
+	go func() { time.Sleep(30 * time.Millisecond); evidence(96) }()
+	firstSent := time.Now()
+	if err := run.opCastHeal(c, obs, 1); err != nil {
+		t.Fatalf("第一次施法應成功: %v", err)
+	}
+	// 第二次施法：observer 這次有廣播（在第二次送出之後到達）
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		evidence(92)
+		obs.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(19) })
+	}()
+	if err := run.opCastHeal(c, obs, 1); err != nil {
+		t.Fatalf("第二次施法應成功: %v", err)
+	}
+	run.diagWG.Wait()
+	if run.healObserverConfirmed.Load() != 1 || run.healBroadcastSuperseded.Load() != 1 || run.healBroadcastMissing.Load() != 0 {
+		t.Fatalf("第一次應 superseded、第二次才 confirmed：confirmed=%d superseded=%d missing=%d",
+			run.healObserverConfirmed.Load(), run.healBroadcastSuperseded.Load(), run.healBroadcastMissing.Load())
+	}
+	evs, _ := run.events.snapshot()
+	if len(evs) != 1 || evs[0].Kind != "broadcast_superseded" {
+		t.Fatalf("應留下 superseded 事件: %+v", evs)
+	}
+	at, err := time.Parse(time.RFC3339Nano, evs[0].At)
+	if err != nil || at.Before(firstSent.Add(-time.Second)) || at.After(firstSent.Add(time.Second)) {
+		t.Fatalf("事件 At 應為第一次施法的送出時間，得 %s", evs[0].At)
+	}
+	if evs[0].Phase != "measured" || !strings.Contains(evs[0].Detail, "診斷完成於") {
+		t.Fatalf("事件應依原送出時間分期並附診斷完成時間: %+v", evs[0])
+	}
+}
+
+func TestWorldHealBroadcastMissingEventUsesSentTimePhase(t *testing.T) {
+	run, c, obs := healTestRun(t)
+	defer close(c.packets)
+	defer close(obs.packets)
+	// 送出時仍在暖機（量測從 300ms 後開始），診斷在 600ms 後完成：事件必須分到暖機
+	run.measure = time.Now().Add(300 * time.Millisecond)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(96); w.WriteD(500) })
+		c.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(744) })
+		c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(306); w.WriteD(800) })
+	}()
+	if err := run.opCastHeal(c, obs, 1); err != nil {
+		t.Fatalf("應成功: %v", err)
+	}
+	run.diagWG.Wait()
+	evs, _ := run.events.snapshot()
+	if len(evs) != 1 || evs[0].Kind != "broadcast_missing" || evs[0].Phase != "warmup" {
+		t.Fatalf("missing 事件應依原送出時間分到暖機: %+v", evs)
 	}
 }
