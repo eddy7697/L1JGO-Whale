@@ -612,6 +612,7 @@ type actorState struct {
 	reserved                                   map[int32]bool // 起始庫存物品 ID（不可銷毀）
 	fullWarned, potionWarned, scrollWarned     bool
 	homeFailed                                 bool
+	needsHomeRecovery                          bool // 重生成功後且重生點≠出生點時設定，成功回家才清除
 	zeroDamage                                 int64
 	cycle                                      int
 	steps                                      int
@@ -642,11 +643,13 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 			run.restarts.Add(1)
 			rx, ry := mustPos(c)
 			run.note(c, "death_restart", "death", fmt.Sprintf("重生於 (%d,%d)", rx, ry))
+			// 重生點不是出生點：下一槽以真實卷軸回 home 書籤（追怪走離出生點不算）
+			st.needsHomeRecovery = rx != c.actor.X || ry != c.actor.Y
+			st.homeFailed = false
 		}
 		return "death_restart", true, err
 	}
-	// 重生點不是出生點：以真實卷軸傳回 home 書籤，恢復 observer／怪點假設後再活動。
-	if px, py, _ := c.position(); (px != c.actor.X || py != c.actor.Y) && c.actor.BookmarkHome != 0 && run.m.Items.TeleportScroll != 0 && !st.homeFailed {
+	if st.needsHomeRecovery && c.actor.BookmarkHome != 0 && run.m.Items.TeleportScroll != 0 && !st.homeFailed {
 		if c.countOf(run.m.Items.TeleportScroll) == 0 {
 			run.warnResource(c, &st.scrollWarned, "teleport", "傳送卷軸耗盡，死亡後無法回出生點")
 			st.homeFailed = true
@@ -660,6 +663,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 		if err == nil {
 			run.teleports.Add(1)
 			run.homeReturns.Add(1)
+			st.needsHomeRecovery = false // 成功回家才清除
 		} else if !errors.Is(err, errClientClosed) {
 			// 落點不符或逾時：不無限重試，留事件並繼續在原地活動
 			st.homeFailed = true
