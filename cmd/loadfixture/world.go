@@ -80,11 +80,12 @@ func fixtureRole(i int) string {
 
 // Six real tiles per pair: two starting positions, two walking positions and
 // two NPC positions. No map tiles or movement flags are rewritten for load tests.
-func pairPatch(m *data.MapDataTable, p fixturePoint) bool {
+func pairPatch(m *data.MapDataTable, p fixturePoint) bool { return movementPatch(m, p, false) }
+func movementPatch(m *data.MapDataTable, p fixturePoint, allowSafety bool) bool {
 	for dx := int32(0); dx < 3; dx++ {
 		for dy := int32(0); dy < 2; dy++ {
 			x, y := p.X+dx, p.Y+dy
-			if !m.IsInMap(p.MapID, x, y) || !m.IsPassablePoint(p.MapID, x, y) || m.IsSafetyZone(p.MapID, x, y) {
+			if !m.IsInMap(p.MapID, x, y) || !m.IsPassablePoint(p.MapID, x, y) || (!allowSafety && m.IsSafetyZone(p.MapID, x, y)) {
 				return false
 			}
 			if dx < 2 && (!m.IsPassable(p.MapID, x, y, 2) || !m.IsPassable(p.MapID, x+1, y, 6)) {
@@ -98,7 +99,7 @@ func pairPatch(m *data.MapDataTable, p fixturePoint) bool {
 	return true
 }
 
-func worldPositions(m *data.MapDataTable, pairs int, layout string) ([]fixturePoint, map[int]bool, error) {
+func worldPositions(m *data.MapDataTable, pairs int, layout string, regions []worldHostileRegion) ([]fixturePoint, map[int]bool, error) {
 	points := make([]fixturePoint, pairs)
 	hot := map[int]bool{}
 	var hotspot []fixturePoint
@@ -117,7 +118,7 @@ func worldPositions(m *data.MapDataTable, pairs int, layout string) ([]fixturePo
 					for dy := int32(0); dy < 38; dy += 2 {
 						for dx := int32(0); dx < 38; dx += 3 {
 							p := fixturePoint{id, x + dx, y + dy}
-							if pairPatch(m, p) {
+							if outsideHostileRegions(p, regions) && pairPatch(m, p) {
 								candidates = append(candidates, p)
 							}
 						}
@@ -159,8 +160,8 @@ func worldPositions(m *data.MapDataTable, pairs int, layout string) ([]fixturePo
 		if info == nil {
 			continue
 		}
-		for y := info.StartY + 4; y+4 < info.EndY; y += 32 {
-			for x := info.StartX + 4; x+4 < info.EndX; x += 32 {
+		for y := info.StartY + 4; y+4 < info.EndY; y += 8 {
+			for x := info.StartX + 4; x+4 < info.EndX; x += 8 {
 				p := fixturePoint{id, x, y}
 				blocked := false
 				for _, h := range hotspot {
@@ -169,7 +170,13 @@ func worldPositions(m *data.MapDataTable, pairs int, layout string) ([]fixturePo
 						break
 					}
 				}
-				if !blocked && pairPatch(m, p) {
+				for _, prior := range spread {
+					if prior.MapID == id && absCoord(x-prior.X) < 24 && absCoord(y-prior.Y) < 24 {
+						blocked = true
+						break
+					}
+				}
+				if !blocked && outsideHostileRegions(p, regions) && pairPatch(m, p) {
 					spread = append(spread, p)
 				}
 			}
@@ -185,6 +192,19 @@ func worldPositions(m *data.MapDataTable, pairs int, layout string) ([]fixturePo
 		kb := int64(b.X)*31 + int64(b.Y)*131 + int64(b.MapID)*997
 		return ka%104729 < kb%104729
 	})
+	// Guarantee both real maps participate when each has suitable terrain.
+	byMap := map[int16][]fixturePoint{}
+	for _, p := range spread {
+		byMap[p.MapID] = append(byMap[p.MapID], p)
+	}
+	spread = nil
+	for index := 0; index < len(byMap[0]) || index < len(byMap[4]); index++ {
+		for _, id := range []int16{0, 4} {
+			if index < len(byMap[id]) {
+				spread = append(spread, byMap[id][index])
+			}
+		}
+	}
 	j := 0
 	for i := range points {
 		if !hot[i] {
@@ -210,7 +230,11 @@ func makeWorldManifest(o options) (fixtureManifest, []data.SpawnEntry, error) {
 	if err != nil {
 		return fixtureManifest{}, nil, err
 	}
-	points, hot, err := worldPositions(m, o.clients/2, o.worldLayout)
+	regions, err := originalHostileRegions(o.source, npcs)
+	if err != nil {
+		return fixtureManifest{}, nil, err
+	}
+	points, hot, err := worldPositions(m, o.clients/2, o.worldLayout, regions)
 	if err != nil {
 		return fixtureManifest{}, nil, err
 	}
@@ -252,9 +276,9 @@ func makeWorldManifest(o options) (fixtureManifest, []data.SpawnEntry, error) {
 				tax = 10
 			}
 			f.NPCs = append(f.NPCs, fixtureNPC{np, role, id, t.GfxID, tax})
-			// Only commerce cohorts require fixture merchants. PvE uses those
-			// two adjacent cells for monsters, other pairs keep an open path.
-			if fixtureRole(pair*2) == "npc" || fixtureRole(pair*2) == "warehouse" {
+			// Commerce uses both services; PvE can replenish ordinary potions
+			// from the original merchant through the normal purchase protocol.
+			if fixtureRole(pair*2) == "npc" || fixtureRole(pair*2) == "warehouse" || (fixtureRole(pair*2) == "pve" && n == 0) {
 				spawns = append(spawns, data.SpawnEntry{ID: 1000000 + int32(len(spawns)), Source: "npc", NpcID: id, MapID: np.MapID, X: np.X, Y: np.Y, Count: 1, Heading: 6})
 			}
 		}
@@ -302,7 +326,7 @@ func makeWorldManifest(o options) (fixtureManifest, []data.SpawnEntry, error) {
 		for y := info.StartY + 4; y < info.EndY-4 && !found; y += 3 {
 			for x := info.StartX + 4; x < info.EndX-4; x += 3 {
 				p := fixturePoint{id, x, y}
-				if used[p] || !pairPatch(m, p) {
+				if used[p] || !movementPatch(m, p, true) || (!outsideHostileRegions(p, regions) && !entirePatchSafety(m, p)) {
 					continue
 				}
 				// Paired observers travel together and stay adjacent after transfer.
@@ -538,7 +562,7 @@ func writeWorldTopology(o options, f fixtureManifest, spawns []data.SpawnEntry) 
 	for _, s := range spawns {
 		added += s.Count
 	}
-	raw, err := json.MarshalIndent(map[string]any{"layout": o.worldLayout, "clients": o.clients, "inventory_slots": o.slots, "added_npc_instances": added, "original_world_preserved": true, "nearby_players_chebyshev_20": summary, "character": map[string]any{"class": "wizard", "level": 50, "str": 8, "dex": 7, "con": 16, "wis": 18, "cha": 8, "int": 18, "hp": 500, "mp": 500, "gm": false}, "limitations": []string{"PvE uses original orc45009 templates; this does not represent every boss or large spell interaction.", "Hotspot covers a 40x40 area; edge actors see fewer neighbors than central actors.", "One machine hosts server, PostgreSQL container and bots; network delay is excluded."}}, "", "  ")
+	raw, err := json.MarshalIndent(map[string]any{"layout": o.worldLayout, "clients": o.clients, "inventory_slots": o.slots, "added_npc_instances": added, "original_world_preserved": true, "placement_excludes_original_hostile_spawn_envelopes": true, "nearby_players_chebyshev_20": summary, "character": map[string]any{"class": "wizard", "level": 50, "str": 8, "dex": 7, "con": 16, "wis": 18, "cha": 8, "int": 18, "hp": 500, "mp": 500, "gm": false}, "limitations": []string{"PvE uses original orc45009 templates; this does not represent every boss or large spell interaction.", "Hotspot covers a 40x40 area; edge actors see fewer neighbors than central actors.", "One machine hosts server, PostgreSQL container and bots; network delay is excluded."}}, "", "  ")
 	if err != nil {
 		return err
 	}

@@ -19,6 +19,14 @@ func TestWorldManifestRealMaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	npcs, err := data.LoadNpcTable(filepath.Join(root, "data/yaml/npc_list.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	regions, err := originalHostileRegions(root, npcs)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, n := range []int{100, 300, 500, 1000} {
 		for _, layout := range []string{"spread", "hotspot"} {
 			t.Run(layout+"-"+strconv.Itoa(n), func(t *testing.T) {
@@ -31,6 +39,16 @@ func TestWorldManifestRealMaps(t *testing.T) {
 				hot := 0
 				maps := map[int16]bool{}
 				for _, a := range f.Actors {
+					patch := a.fixturePoint
+					patch.X -= int32(a.Index % 2)
+					if !outsideHostileRegions(patch, regions) {
+						t.Fatalf("actor %d overlaps original hostile spawn territory", a.Index)
+					}
+					outPatch := a.Teleport
+					outPatch.X -= int32(a.Index % 2)
+					if a.Role == "move" && !outsideHostileRegions(outPatch, regions) && !entirePatchSafety(m, outPatch) {
+						t.Fatalf("actor %d unsafe teleport destination", a.Index)
+					}
 					if seen[a.fixturePoint] {
 						t.Fatalf("duplicate position %v", a.fixturePoint)
 					}
@@ -129,7 +147,7 @@ func TestWorldFixturePostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(augmented) != len(base)+70 {
+	if len(augmented) != len(base)+95 {
 		t.Fatalf("original world replaced: %d -> %d", len(base), len(augmented))
 	}
 	for i := range base {
