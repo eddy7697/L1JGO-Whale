@@ -1630,3 +1630,41 @@ func TestWorldCheckKillDoesNotBlock(t *testing.T) {
 		t.Fatalf("下一槽應結算擊殺: %+v kills=%d", st, run.kills.Load())
 	}
 }
+
+func TestWorldPairScheduleCountsSkippedSlotsPerActor(t *testing.T) {
+	run := &worldRun{m: &worldManifest{ThinkTimeMS: map[string][2]int{roleWorldTrade: {5000, 5000}}}, sched: map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}}
+	run.start = time.Now().Add(-time.Hour)
+	run.measure = run.start
+	s := run.newPairSchedule(roleWorldTrade, 1)
+	slot := s.next
+	// 配對一次交易延遲到 slot+7s：略過 1 個槽位 → 兩位 actor 各算一次 → missed 2 / offered 2（raw 相同）
+	run.advance(s, slot.Add(7*time.Second), &actorState{}, &actorState{})
+	st := run.stats(roleWorldTrade)
+	if st.Missed != 2 || st.Offered != 2 || st.MissedRaw != 2 || st.OfferedRaw != 2 {
+		t.Fatalf("配對略過槽位應以 actor-slot 計（2）：%+v", st)
+	}
+	// 單人排程同樣延遲只算 1
+	single := run.newSchedule(roleWorldPvE, 2)
+	run.m.ThinkTimeMS[roleWorldPvE] = [2]int{5000, 5000}
+	single = run.newSchedule(roleWorldPvE, 2)
+	run.advance(single, single.next.Add(7*time.Second), &actorState{})
+	if ps := run.stats(roleWorldPvE); ps.Missed != 1 || ps.Offered != 1 {
+		t.Fatalf("單人略過槽位應算 1：%+v", ps)
+	}
+}
+
+func TestWorldSkippedSlotsAreAttributedByTheirOwnTime(t *testing.T) {
+	run := &worldRun{m: &worldManifest{ThinkTimeMS: map[string][2]int{roleWorldPvE: {1000, 1000}}}, sched: map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}}
+	run.start = time.Now().Add(-time.Hour)
+	run.measure = run.start.Add(3500 * time.Millisecond) // 量測從第 3.5 秒起
+	s := run.newSchedule(roleWorldPvE, 1)
+	// 槽位 t=1s 的操作卡到 t=6.2s：略過 2s、3s（暖機）與 4s、5s、6s（量測），不能全算暖機
+	run.advance(s, run.start.Add(6200*time.Millisecond), &actorState{})
+	warm, meas := run.schedWarmup[roleWorldPvE], run.sched[roleWorldPvE]
+	if warm == nil || meas == nil || warm.Missed != 2 || meas.Missed != 3 {
+		t.Fatalf("略過槽位應依各自時間分期：warm=%+v measured=%+v", warm, meas)
+	}
+	if s.next.Sub(run.start) != 7*time.Second {
+		t.Fatalf("下一槽應為 7s，得 %v", s.next.Sub(run.start))
+	}
+}

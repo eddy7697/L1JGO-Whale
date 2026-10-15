@@ -710,17 +710,25 @@ func (run *worldRun) collectEndWarehouse() error {
 // ---------------------------------------------------------------
 
 type actorSchedule struct {
-	role    string
-	rng     *rand.Rand
-	think   [2]int
-	next    time.Time // 尊重合法冷卻的理想時間軸（容量判定用）
-	rawNext time.Time // 原始理想時間軸（不扣冷卻，僅供核對）
+	role         string
+	rng          *rand.Rand
+	think        [2]int
+	next         time.Time // 尊重合法冷卻的理想時間軸（容量判定用）
+	rawNext      time.Time // 原始理想時間軸（不扣冷卻，僅供核對）
+	participants int64     // 每個槽位代表的 actor 數：單人 1、配對 2；略過的槽位以 actor-slot 為單位計入
 }
 
 func (run *worldRun) newSchedule(role string, seed int64) *actorSchedule {
-	s := &actorSchedule{role: role, rng: rand.New(rand.NewSource(seed)), think: run.m.thinkRange(role)}
+	s := &actorSchedule{role: role, rng: rand.New(rand.NewSource(seed)), think: run.m.thinkRange(role), participants: 1}
 	s.next = run.start.Add(s.interval())
 	s.rawNext = s.next
+	return s
+}
+
+// newPairSchedule 配對（move／trade）共用一條時間軸，每個槽位記兩位 actor。
+func (run *worldRun) newPairSchedule(role string, seed int64) *actorSchedule {
+	s := run.newSchedule(role, seed)
+	s.participants = 2
 	return s
 }
 
@@ -766,29 +774,40 @@ func (run *worldRun) advance(s *actorSchedule, finished time.Time, states ...*ac
 		}
 	}
 	interval := s.interval()
+	weight := max(1, s.participants)
 	run.schedMu.Lock()
-	defer run.schedMu.Unlock()
-	// 原始時間軸：不扣冷卻，完整保留原本的 offered／missed 計法
-	s.rawNext = s.rawNext.Add(interval)
-	if s.rawNext.Before(finished) {
-		missedRaw := int64(finished.Sub(s.rawNext)/interval) + 1
-		s.rawNext = s.rawNext.Add(time.Duration(missedRaw) * interval)
-		stats.MissedRaw += missedRaw
-		stats.OfferedRaw += missedRaw
-	}
-	// 尊重冷卻的時間軸：合法 not-before 讓整條時間軸往後移 blocked，而不是只放過本槽，
-	// 這樣下一槽不會落在過去而補跑；扣除後仍晚於下一槽的部分才是服務落後 → missed。
 	if blocked > 0 {
 		stats.CooldownBlocked++
 		stats.CooldownBlockedMS += int64(blocked / time.Millisecond)
 	}
-	s.next = s.next.Add(interval + blocked)
-	if s.next.Before(finished) {
-		missed := int64(finished.Sub(s.next)/interval) + 1
-		s.next = s.next.Add(time.Duration(missed) * interval)
-		stats.Missed += missed
-		stats.Offered += missed
+	run.schedMu.Unlock()
+	// 原始時間軸：不扣冷卻，完整保留原本的 offered／missed 計法；每個略過的槽位依自身時間分期（暖機／量測）
+	s.rawNext = s.rawNext.Add(interval)
+	for s.rawNext.Before(finished) {
+		run.countSkipped(s.role, s.rawNext, weight, true)
+		s.rawNext = s.rawNext.Add(interval)
 	}
+	// 尊重冷卻的時間軸：合法 not-before 讓整條時間軸往後移 blocked，而不是只放過本槽，
+	// 這樣下一槽不會落在過去而補跑；扣除後仍晚於下一槽的部分才是服務落後 → missed（以 actor-slot 計）。
+	s.next = s.next.Add(interval + blocked)
+	for s.next.Before(finished) {
+		run.countSkipped(s.role, s.next, weight, false)
+		s.next = s.next.Add(interval)
+	}
+}
+
+// countSkipped 把一個被略過的槽位記到該槽位時間所屬的分期（暖機或量測），以 participants 為權重。
+func (run *worldRun) countSkipped(role string, slotAt time.Time, weight int64, raw bool) {
+	stats := run.statsAt(role, slotAt)
+	run.schedMu.Lock()
+	defer run.schedMu.Unlock()
+	if raw {
+		stats.MissedRaw += weight
+		stats.OfferedRaw += weight
+		return
+	}
+	stats.Missed += weight
+	stats.Offered += weight
 }
 
 // recordSlot 登記一個槽位：Attempted=實際執行、Completed=成功、Idle=無事可做；
@@ -1386,7 +1405,7 @@ func southNorthHeading(step int) byte {
 }
 
 func (run *worldRun) movePairLoop(ctx context.Context, a, b *worldClient) {
-	s := run.newSchedule(roleWorldMove, int64(a.actor.Index)+1)
+	s := run.newPairSchedule(roleWorldMove, int64(a.actor.Index)+1)
 	st := &actorState{}
 	states := map[*worldClient]*actorState{a: run.newActorState(a), b: run.newActorState(b)} // 每人獨立節奏與冷卻
 	every := run.m.Items.TeleportEvery
@@ -1621,7 +1640,7 @@ func (run *worldRun) socialStep(_ context.Context, c *worldClient, st *actorStat
 // ---------------------------------------------------------------
 
 func (run *worldRun) tradePairLoop(ctx context.Context, a, b *worldClient) {
-	s := run.newSchedule(roleWorldTrade, int64(a.actor.Index)+1)
+	s := run.newPairSchedule(roleWorldTrade, int64(a.actor.Index)+1)
 	states := map[*worldClient]*actorState{a: run.newActorState(a), b: run.newActorState(b)}
 	initiatorIsA := true
 	for {
