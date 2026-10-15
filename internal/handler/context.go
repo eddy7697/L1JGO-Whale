@@ -840,6 +840,7 @@ type Deps struct {
 	Auction          AuctionManager                       // filled after AuctionSystem is created
 	Houses           *data.HouseTable                     // 住宅靜態座標資料
 	HouseRepo        *persist.HouseRepo                   // 住宅動態狀態持久化
+	HouseTax         HouseTaxManager                      // 盟屋稅服務（filled after HouseTaxSystem is created）
 	InnRepo          *persist.InnRepo                     // 旅館房間持久化
 	InnRooms         map[int32]map[int32]*persist.InnRoom // 旅館房間運行時狀態（npcID → roomNum → room）
 	Alliances        *AllianceManager                     // 聯盟管理器（啟動時從 DB 載入）

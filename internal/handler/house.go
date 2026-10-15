@@ -92,6 +92,14 @@ func handleHousekeeperAction(sess *net.Session, player *world.PlayerInfo, npcObj
 		return handleHouseHall(sess, player, npcID, deps)
 	case "agsell":
 		return handleHouseSell(sess, player, npcObjID, npcID, deps)
+	case "pay":
+		return handleHousePay(sess, player, npcObjID, npcID, deps)
+	case "payfee":
+		return handleHousePayFee(sess, player, npcObjID, npcID, deps)
+	case "expel":
+		return handleHouseExpel(player, npcID, deps)
+	case "rem":
+		return handleHouseRem()
 	default:
 		return false
 	}
