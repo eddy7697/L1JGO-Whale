@@ -645,6 +645,14 @@ func run() error {
 	eventBus := event.NewBus()
 	sessStore := gonet.NewSessionStore()
 	runner := coresys.NewRunner()
+	diagnostics, err := newLoopDiagnostics(os.Getenv("L1JGO_LOOP_DIAGNOSTICS"))
+	if err != nil {
+		return fmt.Errorf("loop diagnostics: %w", err)
+	}
+	defer diagnostics.close()
+	if diagnostics != nil {
+		runner.Observe = diagnostics.observe
+	}
 	// Phase 0: Input — 註冊到 Runner，並由 inputPoll 以 2ms 頻率高頻驅動
 	// （透過 Runner.TickPhase 在系統 tick 之間只跑 Phase 0，消除 0~200ms 的輸入延遲）
 	inputSys := system.NewInputSystem(netServer, pktReg, sessStore, cfg.Network.MaxPacketsPerTick, accountRepo, charRepo, itemRepo, buffRepo, worldState, mapDataTable, petRepo, log)
@@ -830,9 +838,9 @@ func run() error {
 
 	// 雙頻率遊戲迴圈（架構合規）：
 	// - systemTicker (200ms)：runner.Tick() 執行全 Phase 0-6
-	// - inputPoll (2ms)：runner.TickPhase(PhaseInput) 只執行 Phase 0
-	// Phase 0 高頻運行讓封包處理延遲從 0~200ms 降至 0~2ms（超越 Java 的 ~10ms）。
-	// Phase 1-6 維持 200ms 頻率，所有 tick 計數邏輯（Buff、回血、AI）不受影響。
+	// - inputPoll (2ms)：輸入、已排隊的攻擊/技能，以及輸出 flush。
+	// 同一 goroutine 保持世界狀態序列化；僅顯式 PendingSystem 處理請求。
+	// Buff、回血、AI 和所有其他時間更新仍保持 200ms。
 	systemTicker := time.NewTicker(cfg.Network.TickRate)
 	inputPoll := time.NewTicker(2 * time.Millisecond)
 	defer systemTicker.Stop()
@@ -846,13 +854,19 @@ func run() error {
 
 	for {
 		select {
-		case <-systemTicker.C:
+		case scheduled := <-systemTicker.C:
+			started := time.Now()
+			diagnostics.record("world_schedule_lag", started.Sub(scheduled))
 			// 完整 tick：Phase 0-6 按順序執行（Phase 0 可能是空操作，因 inputPoll 已排空）
 			runner.Tick(cfg.Network.TickRate)
 			handler.GMAdminTick(time.Now(), deps)
-		case <-inputPoll.C:
-			// 高頻輸入輪詢：只跑 Phase 0（透過 Runner.TickPhase 維持架構合規）
-			runner.TickPhase(coresys.PhaseInput, 0)
+			diagnostics.record("world_tick", time.Since(started))
+		case scheduled := <-inputPoll.C:
+			started := time.Now()
+			diagnostics.record("input_schedule_lag", started.Sub(scheduled))
+			// 處理輸入衍生的即時動作，不推進世界計時器。
+			runner.PollInput()
+			diagnostics.record("input_tick", time.Since(started))
 		case err := <-leaseFailures:
 			// Fail closed: a different core could now own the database. Do not
 			// clear its online flags or overwrite it with old character saves.
@@ -883,6 +897,15 @@ func run() error {
 			}
 			log.Info("伺服器已停止")
 			return nil
+		}
+		if diagnostics != nil {
+			if err := diagnostics.flush(time.Now(), db.Pool, worldState.PlayerCount(), worldState.NpcCount()); err != nil {
+				// Optional diagnostics must never turn a disk error into lost players.
+				log.Error("loop diagnostics disabled after write failure", zap.Error(err))
+				diagnostics.close()
+				diagnostics = nil
+				runner.Observe = nil
+			}
 		}
 	}
 }
