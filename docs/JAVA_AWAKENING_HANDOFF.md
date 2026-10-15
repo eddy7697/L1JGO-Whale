@@ -47,6 +47,7 @@ Java 可證實的瑕疵，未照搬：
 - `internal/system/skill_awake_test.go`：三覺醒數值與還原、6894 變身與再施放解除（含不播放效果、解除仍消耗）、已是 6894 且帶 67 計時時啟動覺醒會清 67 且不送 1384、1385（其他覺醒／一般技能，資源不扣）、巴拉卡斯 184/189/194 放行、MP 每 20 tick 扣 8 與耗盡解除、死亡保留並暫停扣 MP、相消術不解除、GM 清除還原、1384（DoPoly／UndoPoly／卷軸不消耗）、覺醒清除既有變形術、不寫入 buff 存檔列、YAML 6894 cause/武器/可施法條件。
 - `internal/handler/enterworld_awake_legacy_test.go`：舊 185/190/195 列不還原、不被誤判為覺醒，一般列照常還原。
 - 執行：`go build ./...`、`go vet ./...`、`go test ./internal/system/ ./internal/handler/ ./internal/world/ ./internal/scripting/ ./internal/data/`（結果見提交回報）。
+- Claude 回報上述 build、vet 與受影響套件測試通過；另將 `TestSkillClanShockStunNpcCasterExistingBuffSendsJavaPacketsOnly` 在未套用覺醒的 `f95af7d` 與本分支各執行 8 次，兩者各失敗 3 次。失敗斷言為收到 `S_SkillSound(4434)`，受既有隨機成功率影響；本批未修改該震暈測試或實作，後續需獨立修正其測試穩定性。
 
 ## 四、待實機驗證
 
