@@ -2,7 +2,11 @@ package persist
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"math"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/l1jgo/server/internal/world"
 )
 
@@ -71,8 +75,138 @@ func (r *WarehouseRepo) Load(ctx context.Context, accountName string, whType int
 
 // Deposit inserts a new item into the warehouse.
 func (r *WarehouseRepo) Deposit(ctx context.Context, item WarehouseItem) (int32, error) {
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	id, err := insertWarehouseItemTx(ctx, tx, item)
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit(ctx)
+}
+
+// AddToStack increases the count of a stackable warehouse item.
+func (r *WarehouseRepo) AddToStack(ctx context.Context, whItemID int32, addCount int32) error {
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := addToWarehouseStackTx(ctx, tx, WarehouseStackChange{ID: whItemID, Count: addCount}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// Withdraw removes a warehouse item or decrements count for stackable.
+// Returns true if fully removed.
+func (r *WarehouseRepo) Withdraw(ctx context.Context, whItemID int32, count int32) (bool, error) {
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	fullyRemoved, err := withdrawFromWarehouseTx(ctx, tx, WarehouseStackChange{ID: whItemID, Count: count})
+	if err != nil {
+		return false, err
+	}
+	return fullyRemoved, tx.Commit(ctx)
+}
+
+// ErrWarehouseCountMismatch means the live warehouse rows no longer match the
+// caller's cached view (another clan member moved the stack, or the row is gone).
+// The whole transfer is rolled back; the caller must reload its cache.
+var ErrWarehouseCountMismatch = errors.New("warehouse row count does not match cached view")
+
+// WarehouseStackChange adds to or removes from one warehouse_items row.
+type WarehouseStackChange struct {
+	ID    int32
+	Count int32
+}
+
+// WarehouseTransfer is one deposit or withdraw packet applied as a single
+// transaction together with the player's COMPLETE post-transfer inventory.
+// Java saves the inventory right after a deposit for the same reason
+// (C_Result: 強制儲存一次身上道具, 避免物品複製); without it a crash leaves
+// the item both in warehouse_items and in the last character_items save.
+type WarehouseTransfer struct {
+	CharID      int32
+	Inventory   *world.Inventory // post-transfer snapshot, including trade escrow (InventoryForSave)
+	Equipment   *world.Equipment
+	Deposits    []WarehouseItem
+	StackAdds   []WarehouseStackChange
+	Withdrawals []WarehouseStackChange
+}
+
+// WarehouseTransferResult reports generated row IDs and which withdrawals emptied their row.
+type WarehouseTransferResult struct {
+	DepositIDs   []int32
+	FullyRemoved []bool
+}
+
+// ApplyTransfer commits warehouse row changes, the inventory snapshot and the
+// player's WAL acknowledgement atomically. Withdrawals that exceed the stored
+// count fail with ErrWarehouseCountMismatch and nothing is written.
+func (r *WarehouseRepo) ApplyTransfer(ctx context.Context, req WarehouseTransfer) (WarehouseTransferResult, error) {
+	var result WarehouseTransferResult
+	if req.CharID <= 0 || req.Inventory == nil {
+		return result, errors.New("warehouse transfer requires a character and its complete inventory")
+	}
+	if len(req.Deposits)+len(req.StackAdds)+len(req.Withdrawals) == 0 {
+		return result, errors.New("empty warehouse transfer")
+	}
+	for _, d := range req.Deposits {
+		if d.Count <= 0 {
+			return result, fmt.Errorf("invalid warehouse deposit count %d", d.Count)
+		}
+	}
+	for _, c := range append(append([]WarehouseStackChange{}, req.StackAdds...), req.Withdrawals...) {
+		if c.ID <= 0 || c.Count <= 0 {
+			return result, fmt.Errorf("invalid warehouse stack change %+v", c)
+		}
+	}
+
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer tx.Rollback(ctx)
+
+	result.DepositIDs = make([]int32, 0, len(req.Deposits))
+	for _, d := range req.Deposits {
+		id, err := insertWarehouseItemTx(ctx, tx, d)
+		if err != nil {
+			return WarehouseTransferResult{}, err
+		}
+		result.DepositIDs = append(result.DepositIDs, id)
+	}
+	for _, c := range req.StackAdds {
+		if err := addToWarehouseStackTx(ctx, tx, c); err != nil {
+			return WarehouseTransferResult{}, err
+		}
+	}
+	result.FullyRemoved = make([]bool, 0, len(req.Withdrawals))
+	for _, c := range req.Withdrawals {
+		removed, err := withdrawFromWarehouseTx(ctx, tx, c)
+		if err != nil {
+			return WarehouseTransferResult{}, err
+		}
+		result.FullyRemoved = append(result.FullyRemoved, removed)
+	}
+	if err := saveInventoryTx(ctx, tx, req.CharID, req.Inventory, req.Equipment); err != nil {
+		return WarehouseTransferResult{}, err
+	}
+	if err := commitEconomyTx(ctx, tx); err != nil {
+		return WarehouseTransferResult{}, err
+	}
+	return result, nil
+}
+
+func insertWarehouseItemTx(ctx context.Context, tx pgx.Tx, item WarehouseItem) (int32, error) {
 	var id int32
-	err := r.db.Pool.QueryRow(ctx,
+	err := tx.QueryRow(ctx,
 		`INSERT INTO warehouse_items (
 			account_name, char_name, wh_type, item_id, count, enchant_lvl, bless, identified,
 			item_obj_id, charge_count, durability, attr_enchant_kind, attr_enchant_level,
@@ -90,29 +224,37 @@ func (r *WarehouseRepo) Deposit(ctx context.Context, item WarehouseItem) (int32,
 	return id, err
 }
 
-// AddToStack increases the count of a stackable warehouse item.
-func (r *WarehouseRepo) AddToStack(ctx context.Context, whItemID int32, addCount int32) error {
-	_, err := r.db.Pool.Exec(ctx,
-		`UPDATE warehouse_items SET count = count + $1 WHERE id = $2`,
-		addCount, whItemID,
+// addToWarehouseStackTx refuses to overflow the INT column or touch a missing row.
+func addToWarehouseStackTx(ctx context.Context, tx pgx.Tx, c WarehouseStackChange) error {
+	tag, err := tx.Exec(ctx,
+		`UPDATE warehouse_items SET count = count + $1 WHERE id = $2 AND count <= $3::int4 - $1::int4`,
+		c.Count, c.ID, int32(math.MaxInt32),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrWarehouseCountMismatch
+	}
+	return nil
 }
 
-// Withdraw removes a warehouse item or decrements count for stackable.
-// Returns true if fully removed.
-func (r *WarehouseRepo) Withdraw(ctx context.Context, whItemID int32, count int32) (bool, error) {
+// withdrawFromWarehouseTx only decrements rows that still hold the requested
+// count; a stale cache can therefore never mint items from a negative balance.
+func withdrawFromWarehouseTx(ctx context.Context, tx pgx.Tx, c WarehouseStackChange) (bool, error) {
 	var remaining int32
-	err := r.db.Pool.QueryRow(ctx,
-		`UPDATE warehouse_items SET count = count - $1 WHERE id = $2 RETURNING count`,
-		count, whItemID,
+	err := tx.QueryRow(ctx,
+		`UPDATE warehouse_items SET count = count - $1 WHERE id = $2 AND count >= $1 RETURNING count`,
+		c.Count, c.ID,
 	).Scan(&remaining)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrWarehouseCountMismatch
+	}
 	if err != nil {
 		return false, err
 	}
-
 	if remaining <= 0 {
-		_, err = r.db.Pool.Exec(ctx, `DELETE FROM warehouse_items WHERE id = $1`, whItemID)
+		_, err = tx.Exec(ctx, `DELETE FROM warehouse_items WHERE id = $1`, c.ID)
 		return true, err
 	}
 	return false, nil
