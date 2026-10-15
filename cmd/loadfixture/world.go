@@ -498,7 +498,7 @@ func runWorldFixture(ctx context.Context, pool *pgxpool.Pool, o options) error {
 			case 0:
 				item, count = 40308, 1000000
 			case 1:
-				item, count = 40010, 100
+				item, count = 40010, 60
 			case 2:
 				item = 1
 			case 3:
