@@ -256,6 +256,19 @@ func (s *PrivateShopSystem) ExecuteSell(seller *world.PlayerInfo, shopPlayer *wo
 }
 
 func (s *PrivateShopSystem) writePrivateShopWAL(itemFrom, itemTo, goldFrom, goldTo *world.PlayerInfo, item *world.InvItem, count int32, price int32) bool {
+	info := s.deps.Items.Get(item.ItemID)
+	if info == nil || !info.Tradeable || !canReceiveItem(itemTo, item.ItemID, count, item.Stackable) || !canReceiveItem(goldTo, world.AdenaItemID, price, true) {
+		return false
+	}
+	from, to, ok := privateShopResult(itemFrom, itemTo, item, count, price)
+	if !ok {
+		return false
+	}
+	if s.deps.ItemRepo != nil {
+		return persistInventoryMutation(s.deps,
+			persist.InventorySnapshot{CharID: itemFrom.CharID, Inventory: from, Equipment: &itemFrom.Equip},
+			persist.InventorySnapshot{CharID: itemTo.CharID, Inventory: to, Equipment: &itemTo.Equip})
+	}
 	if s.deps.WALRepo == nil {
 		return true
 	}

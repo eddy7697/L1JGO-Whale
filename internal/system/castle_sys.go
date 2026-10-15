@@ -2,6 +2,7 @@ package system
 
 import (
 	"context"
+	"math"
 	"math/rand"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/l1jgo/server/internal/handler"
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
+	"github.com/l1jgo/server/internal/persist"
 	"github.com/l1jgo/server/internal/world"
 	"go.uber.org/zap"
 )
@@ -21,6 +23,9 @@ type CastleSystem struct {
 	deps    *handler.Deps
 	castles map[int32]*handler.CastleInfo // castle_id → 運行時狀態
 	warEnd  map[int32]time.Time           // castle_id → 攻城戰結束時間
+	// moneyDirty 記錄稅收已入記憶體但尚未落盤的城堡；TickWar 重試寫入，
+	// 絕不會以舊值覆蓋已交易的餘額（記憶體永遠是單一遊戲迴圈的最新值）。
+	moneyDirty map[int32]bool
 
 	// now 與 teleport 可由測試替換；nil 時使用 time.Now 與 handler.TeleportPlayer。
 	now      func() time.Time
@@ -169,6 +174,9 @@ func (s *CastleSystem) SetTaxRate(sess *net.Session, player *world.PlayerInfo, c
 }
 
 // Deposit 存入金幣到城堡寶庫。
+//
+// 寶庫餘額與玩家完整背包（含交易暫扣）在同一 DB 交易提交；否則異常中斷後
+// DB 背包仍保有已存入的金幣，而寶庫也已加值。
 func (s *CastleSystem) Deposit(sess *net.Session, player *world.PlayerInfo, castleID int32, amount int32) {
 	ci := s.castles[castleID]
 	if ci == nil || !s.isOwner(player, castleID) || amount <= 0 {
@@ -180,19 +188,38 @@ func (s *CastleSystem) Deposit(sess *net.Session, player *world.PlayerInfo, cast
 		handler.SendServerMessage(sess, 189)
 		return
 	}
+	newMoney := ci.PublicMoney + int64(amount)
 
-	// 扣金幣
-	adena.Count -= amount
-	player.Dirty = true
-	handler.SendItemCountUpdate(sess, adena)
-
-	// 加寶庫
-	ci.PublicMoney += int64(amount)
 	if s.deps.CastleRepo != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		snapshot, err := player.InventoryForSave()
+		if err != nil {
+			s.deps.Log.Error("城堡寶庫存入快照失敗", zap.Error(err))
+			return
+		}
+		if snapAdena := snapshot.FindByItemID(world.AdenaItemID); snapAdena == nil || snapAdena.Count < amount {
+			return
+		} else {
+			snapshot.RemoveItem(snapAdena.ObjectID, amount)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = s.deps.CastleRepo.UpdatePublicMoney(ctx, castleID, ci.PublicMoney)
+		if err := s.deps.CastleRepo.ApplyTreasury(ctx, persist.CastleTreasuryTransfer{
+			CastleID: castleID, PublicMoney: newMoney, CharID: player.CharID, Inventory: snapshot, Equipment: &player.Equip,
+		}); err != nil {
+			s.deps.Log.Error("城堡寶庫存入失敗", zap.Int32("castle_id", castleID), zap.String("player", player.Name), zap.Error(err))
+			return
+		}
+		delete(s.moneyDirty, castleID)
 	}
+
+	// DB 已提交（或無 DB），套用到記憶體
+	if player.Inv.RemoveItem(adena.ObjectID, amount) {
+		handler.SendRemoveInventoryItem(sess, adena.ObjectID)
+	} else {
+		handler.SendItemCountUpdate(sess, adena)
+	}
+	player.Dirty = true
+	ci.PublicMoney = newMoney
 
 	handler.SendServerMessageArgs(sess, 143, handler.Itoa(amount))
 }
@@ -210,16 +237,47 @@ func (s *CastleSystem) Withdraw(sess *net.Session, player *world.PlayerInfo, cas
 	if amount <= 0 {
 		return
 	}
+	// 背包金幣 int32 上限（以含交易暫扣的快照計，較記憶體保守）
+	existing := player.Inv.FindByItemID(world.AdenaItemID)
+	newMoney := ci.PublicMoney - int64(amount)
 
-	// 扣寶庫
-	ci.PublicMoney -= int64(amount)
 	if s.deps.CastleRepo != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		snapshot, err := player.InventoryForSave()
+		if err != nil {
+			s.deps.Log.Error("城堡寶庫領出快照失敗", zap.Error(err))
+			return
+		}
+		var current int64
+		if snapAdena := snapshot.FindByItemID(world.AdenaItemID); snapAdena != nil {
+			current = int64(snapAdena.Count)
+		}
+		if current+int64(amount) > math.MaxInt32 {
+			handler.SendServerMessage(sess, 189)
+			return
+		}
+		if existing == nil && player.Inv.IsFull() {
+			handler.SendServerMessage(sess, 263)
+			return
+		}
+		objID := world.NextItemObjID()
+		if existing != nil {
+			objID = existing.ObjectID
+		}
+		snapshot.AddItemWithID(objID, world.AdenaItemID, amount, "金幣", 0, 0, true, 0)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = s.deps.CastleRepo.UpdatePublicMoney(ctx, castleID, ci.PublicMoney)
+		if err := s.deps.CastleRepo.ApplyTreasury(ctx, persist.CastleTreasuryTransfer{
+			CastleID: castleID, PublicMoney: newMoney, CharID: player.CharID, Inventory: snapshot, Equipment: &player.Equip,
+		}); err != nil {
+			s.deps.Log.Error("城堡寶庫領出失敗", zap.Int32("castle_id", castleID), zap.String("player", player.Name), zap.Error(err))
+			return
+		}
+		delete(s.moneyDirty, castleID)
 	}
 
-	// 加金幣
+	// DB 已提交（或無 DB），套用到記憶體
+	ci.PublicMoney = newMoney
+
 	if s.deps.ItemCreate != nil {
 		if _, ok := s.deps.ItemCreate.GiveItem(sess, player, world.AdenaItemID, amount); ok {
 			player.Dirty = true
@@ -282,12 +340,46 @@ func (s *CastleSystem) CheckInWarArea(castleID int32, x, y int32, mapID int16) b
 }
 
 // AddPublicMoney 增加城堡寶庫金額（用於稅收自動存入）。
+//
+// 呼叫端（NPC 商店）已先原子保存買家完整背包；稅收只能在那之後入帳。
+// 立即落盤記憶體餘額，失敗則標記 dirty 由 TickWar 重試。
 func (s *CastleSystem) AddPublicMoney(castleID int32, amount int64) {
 	ci := s.castles[castleID]
 	if ci == nil || amount <= 0 {
 		return
 	}
 	ci.PublicMoney += amount
+	s.flushPublicMoney(castleID, ci)
+}
+
+// flushPublicMoney 將記憶體中的寶庫餘額寫入 DB。記憶體值是單一遊戲迴圈的最新
+// 結果（存領交易成功後才更新），因此此絕對寫入不會蓋回舊餘額。
+func (s *CastleSystem) flushPublicMoney(castleID int32, ci *handler.CastleInfo) {
+	if s.deps.CastleRepo == nil {
+		return
+	}
+	if s.moneyDirty == nil {
+		s.moneyDirty = map[int32]bool{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := s.deps.CastleRepo.UpdatePublicMoney(ctx, castleID, ci.PublicMoney); err != nil {
+		s.moneyDirty[castleID] = true
+		if s.deps.Log != nil {
+			s.deps.Log.Error("城堡寶庫餘額落盤失敗，稍後重試", zap.Int32("castle_id", castleID), zap.Error(err))
+		}
+		return
+	}
+	delete(s.moneyDirty, castleID)
+}
+
+// retryDirtyPublicMoney 重試先前落盤失敗的寶庫餘額。
+func (s *CastleSystem) retryDirtyPublicMoney() {
+	for castleID := range s.moneyDirty {
+		if ci := s.castles[castleID]; ci != nil {
+			s.flushPublicMoney(castleID, ci)
+		}
+	}
 }
 
 // TransferCastle 轉移城堡主權。
@@ -328,6 +420,7 @@ func (s *CastleSystem) TransferCastle(castleID int32, newClanID int32) {
 // TickWar 攻城戰排程 tick（Java: WarTimeController.checkWarTime）。
 func (s *CastleSystem) TickWar() {
 	now := s.clock()
+	s.retryDirtyPublicMoney()
 
 	for i := int32(1); i <= 8; i++ {
 		ci := s.castles[i]

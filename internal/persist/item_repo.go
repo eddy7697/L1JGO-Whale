@@ -2,6 +2,7 @@ package persist
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -89,17 +90,60 @@ func (r *ItemRepo) MaxObjID(ctx context.Context) (int32, error) {
 // SaveInventory replaces all items for a character (delete + bulk insert).
 // Persists item.ObjectID as obj_id for shortcut bar reference stability.
 func (r *ItemRepo) SaveInventory(ctx context.Context, charID int32, inv *world.Inventory, equip *world.Equipment) error {
+	return r.saveInventories(ctx, false, InventorySnapshot{charID, inv, equip})
+}
+
+// InventorySnapshot is a complete proposed inventory, including trade escrow
+// when the trade has not completed. All participants commit together.
+type InventorySnapshot struct {
+	CharID    int32
+	Inventory *world.Inventory
+	Equipment *world.Equipment
+}
+
+// SaveInventoryMutation commits proposed economic state before making it
+// visible in the world. An uncertain COMMIT must stop the process, not refund
+// an operation which the database might already have accepted.
+func (r *ItemRepo) SaveInventoryMutation(ctx context.Context, snapshots ...InventorySnapshot) error {
+	return r.saveInventories(ctx, true, snapshots...)
+}
+
+func (r *ItemRepo) saveInventories(ctx context.Context, mutation bool, snapshots ...InventorySnapshot) error {
 	tx, err := r.db.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 
-	if err := saveInventoryTx(ctx, tx, charID, inv, equip); err != nil {
-		return err
+	for _, snapshot := range snapshots {
+		if err := saveInventoryTx(ctx, tx, snapshot.CharID, snapshot.Inventory, snapshot.Equipment); err != nil {
+			return err
+		}
+	}
+	if mutation {
+		return commitEconomyTx(ctx, tx)
 	}
 	return tx.Commit(ctx)
 }
+
+// SavePlayerInventoryOnExit must succeed before a character can be loaded
+// again. Logging an error and discarding live state would allow stale items
+// to be spent again while the receiver retains the completed transfer.
+func (r *ItemRepo) SavePlayerInventoryOnExit(ctx context.Context, player *world.PlayerInfo) {
+	if err := r.SavePlayerInventory(ctx, player); err != nil {
+		panic(&InventoryExitError{CharID: player.CharID, Cause: err})
+	}
+}
+
+type InventoryExitError struct {
+	CharID int32
+	Cause  error
+}
+
+func (e *InventoryExitError) Error() string {
+	return fmt.Sprintf("inventory save failed for exiting character %d; stop before stale reload: %v", e.CharID, e.Cause)
+}
+func (e *InventoryExitError) UnrecoverableState() bool { return true }
 
 // SavePlayerInventory preserves items held in an unfinished trade as well.
 func (r *ItemRepo) SavePlayerInventory(ctx context.Context, player *world.PlayerInfo) error {
@@ -108,6 +152,16 @@ func (r *ItemRepo) SavePlayerInventory(ctx context.Context, player *world.Player
 		return err
 	}
 	return r.SaveInventory(ctx, player.CharID, inv, &player.Equip)
+}
+
+// SavePlayerInventoryMutation checkpoints consumed materials before a reward
+// is published outside this player's inventory (for example, a ground drop).
+func (r *ItemRepo) SavePlayerInventoryMutation(ctx context.Context, player *world.PlayerInfo) error {
+	inv, err := player.InventoryForSave()
+	if err != nil {
+		return err
+	}
+	return r.SaveInventoryMutation(ctx, InventorySnapshot{CharID: player.CharID, Inventory: inv, Equipment: &player.Equip})
 }
 
 // The game loop calls this after all preceding WAL operations have been applied

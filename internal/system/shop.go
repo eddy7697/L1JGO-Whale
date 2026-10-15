@@ -2,11 +2,13 @@ package system
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/l1jgo/server/internal/data"
 	"github.com/l1jgo/server/internal/handler"
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
+	"github.com/l1jgo/server/internal/persist"
 	"github.com/l1jgo/server/internal/world"
 )
 
@@ -51,6 +53,11 @@ func (s *ShopSystem) BuyFromNpc(sess *net.Session, r *packet.Reader, count int, 
 		stack  bool
 	}
 	resolved := make([]resolvedItem, 0, len(orders))
+	owned, err := player.InventoryForSave()
+	if err != nil {
+		return
+	}
+	quantities := make(map[int32]int64)
 
 	for _, o := range orders {
 		if int(o.orderIdx) < 0 || int(o.orderIdx) >= len(shop.SellingItems) {
@@ -62,9 +69,25 @@ func (s *ShopSystem) BuyFromNpc(sess *net.Session, r *packet.Reader, count int, 
 			continue
 		}
 
-		qty := o.qty * si.PackCount
+		packed := int64(o.qty) * int64(si.PackCount)
+		if packed <= 0 || packed > math.MaxInt32 || si.SellingPrice < 0 {
+			return
+		}
+		qty := int32(packed)
 		price := int64(si.SellingPrice) * int64(o.qty)
+		if price > math.MaxInt32-totalCost {
+			return
+		}
 		totalCost += price
+		quantities[si.ItemID] += packed
+		if quantities[si.ItemID] > math.MaxInt32 {
+			return
+		}
+		if itemInfo.Stackable || si.ItemID == world.AdenaItemID {
+			if existing := owned.FindByItemID(si.ItemID); existing != nil && int64(existing.Count)+quantities[si.ItemID] > math.MaxInt32 {
+				return
+			}
+		}
 
 		resolved = append(resolved, resolvedItem{
 			itemID: si.ItemID,
@@ -89,6 +112,9 @@ func (s *ShopSystem) BuyFromNpc(sess *net.Session, r *packet.Reader, count int, 
 	}
 
 	// 稅金計算（整數除法，匹配 Java）
+	if taxRate < 0 || taxRate > 100 {
+		return
+	}
 	// 城堡稅 = totalCost × taxRate / 100
 	// 國稅 = 城堡稅 × 10 / 100（即城堡稅的 10%，歸阿頓城堡 #7）
 	// 戰爭稅 = totalCost × 15 / 100（固定 15%）
@@ -101,6 +127,9 @@ func (s *ShopSystem) BuyFromNpc(sess *net.Session, r *packet.Reader, count int, 
 
 	// 玩家需支付 = 原價 + 總稅金
 	totalPayment := totalCost + totalTax
+	if totalPayment < 0 || totalPayment > math.MaxInt32 {
+		return
+	}
 
 	// 檢查金幣
 	currentGold := int64(player.Inv.GetAdena())
@@ -145,6 +174,29 @@ func (s *ShopSystem) BuyFromNpc(sess *net.Session, r *packet.Reader, count int, 
 	}
 
 	adenaItem := player.Inv.FindByItemID(world.AdenaItemID)
+	// Commit the full purchase before tax can leave through the treasury.
+	if totalPayment > 0 && adenaItem != nil {
+		owned.RemoveItem(adenaItem.ObjectID, int32(totalPayment))
+	}
+	for _, ri := range resolved {
+		info := s.deps.Items.Get(ri.itemID)
+		item := &world.InvItem{ItemID: ri.itemID, Count: ri.qty, Stackable: ri.stack, Bless: byte(info.Bless), Identified: true}
+		applyItemTemplate(item, info)
+		if ri.stack {
+			if !snapshotAdd(owned, item, ri.qty) {
+				return
+			}
+		} else {
+			for i := int32(0); i < ri.qty; i++ {
+				if !snapshotAdd(owned, item, 1) {
+					return
+				}
+			}
+		}
+	}
+	if !persistInventoryMutation(s.deps, persist.InventorySnapshot{CharID: player.CharID, Inventory: owned, Equipment: &player.Equip}) {
+		return
+	}
 	if adenaItem != nil {
 		adenaItem.Count -= int32(totalPayment)
 		if adenaItem.Count <= 0 {
@@ -215,10 +267,19 @@ func (s *ShopSystem) SellToNpc(sess *net.Session, r *packet.Reader, count int, p
 	}
 
 	var totalEarned int64
+	planned, err := player.InventoryForSave()
+	if err != nil {
+		return
+	}
+	remaining := make(map[int32]int32)
+	for _, item := range player.Inv.Items {
+		remaining[item.ObjectID] = item.Count
+	}
+	resolved := make([]sellOrder, 0, len(orders))
 
 	for _, o := range orders {
 		invItem := player.Inv.FindByObjectID(o.objectID)
-		if invItem == nil {
+		if invItem == nil || invItem.Equipped || invItem.Bless >= 128 {
 			continue
 		}
 
@@ -231,19 +292,37 @@ func (s *ShopSystem) SellToNpc(sess *net.Session, r *packet.Reader, count int, p
 				break
 			}
 		}
-		if !found {
+		if !found || purchPrice < 0 {
 			continue
 		}
 
 		sellQty := o.qty
-		if sellQty > invItem.Count {
-			sellQty = invItem.Count
+		if sellQty > remaining[o.objectID] {
+			sellQty = remaining[o.objectID]
 		}
+		if sellQty <= 0 {
+			continue
+		}
+		remaining[o.objectID] -= sellQty
 
 		earned := int64(purchPrice) * int64(sellQty)
+		if earned > math.MaxInt32-totalEarned {
+			return
+		}
 		totalEarned += earned
+		planned.RemoveItem(o.objectID, sellQty)
+		resolved = append(resolved, sellOrder{o.objectID, sellQty})
+	}
+	if totalEarned > 0 && !inventoryCanReceive(planned, world.AdenaItemID, int32(totalEarned), true) {
+		return
+	}
+	for _, o := range resolved {
+		invItem := player.Inv.FindByObjectID(o.objectID)
+		if invItem == nil {
+			continue
+		}
 
-		removed := player.Inv.RemoveItem(invItem.ObjectID, sellQty)
+		removed := player.Inv.RemoveItem(invItem.ObjectID, o.qty)
 		if removed {
 			handler.SendRemoveInventoryItem(sess, invItem.ObjectID)
 		} else {

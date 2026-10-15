@@ -66,6 +66,9 @@ func (s *CraftSystem) ExecuteCraft(sess *net.Session, player *world.PlayerInfo, 
 	if amount <= 0 {
 		return
 	}
+	if !validCraftQuantities(recipe, amount) {
+		return
+	}
 
 	npcObjID := int32(0)
 	npcName := ""
@@ -124,6 +127,29 @@ func (s *CraftSystem) ExecuteCraft(sess *net.Session, player *world.PlayerInfo, 
 	}
 
 	// 背包空間檢查
+	// Check overlapping material rows against one disposable inventory, so the
+	// same stack cannot satisfy two requirements and be consumed only once.
+	materialPlayer := *player
+	materialPlayer.TradeItems, materialPlayer.TradeGold = nil, 0
+	materials, err := materialPlayer.InventoryForSave()
+	if err != nil {
+		return
+	}
+	for _, mat := range recipe.Materials {
+		remaining := mat.Amount * amount // bounded above before any multiplication
+		for remaining > 0 {
+			item := findUnequippedByIDEnchant(materials, mat.ItemID, mat.EnchantLvl)
+			if item == nil || item.Count <= 0 {
+				return
+			}
+			take := remaining
+			if take > item.Count {
+				take = item.Count
+			}
+			materials.RemoveItem(item.ObjectID, take)
+			remaining -= take
+		}
+	}
 	newSlots := 0
 	for _, out := range recipe.Items {
 		outInfo := s.deps.Items.Get(out.ItemID)
@@ -320,6 +346,27 @@ func (s *CraftSystem) produceResidueItems(sess *net.Session, player *world.Playe
 }
 
 // === 私有輔助函式 ===
+
+func validCraftQuantities(recipe *data.CraftRecipe, amount int32) bool {
+	valid := func(n int32) bool { return n > 0 && int64(n)*int64(amount) <= math.MaxInt32 }
+	for _, mat := range recipe.Materials {
+		if !valid(mat.Amount) {
+			return false
+		}
+	}
+	for _, out := range recipe.Items {
+		if !valid(out.Amount) {
+			return false
+		}
+	}
+	if recipe.BonusItemID > 0 && !valid(recipe.BonusItemCount) {
+		return false
+	}
+	if recipe.ResidueItemID > 0 && !valid(recipe.ResidueItemCount) {
+		return false
+	}
+	return true
+}
 
 type craftItemCreatorWithOptions interface {
 	GiveItemWithOptions(sess *net.Session, player *world.PlayerInfo, itemID, count int32, opts ItemCreateOptions) (*world.InvItem, bool)

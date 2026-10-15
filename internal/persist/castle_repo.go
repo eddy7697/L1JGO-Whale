@@ -2,7 +2,10 @@ package persist
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"github.com/l1jgo/server/internal/world"
 )
 
 // CastleState 城堡動態狀態（從 DB 載入）。
@@ -75,4 +78,43 @@ func (r *CastleRepo) ResetForWar(ctx context.Context, castleID int32) error {
 		`UPDATE castles SET tax_rate = 10, public_money = 0 WHERE castle_id = $1`,
 		castleID)
 	return err
+}
+
+// CastleTreasuryTransfer is one treasury deposit or withdrawal committed with
+// the player's COMPLETE post-transfer inventory. PublicMoney is the new absolute
+// balance from the single game loop (it also carries tax income that has not
+// been flushed yet); the player's adena change is only durable together with it.
+type CastleTreasuryTransfer struct {
+	CastleID    int32
+	PublicMoney int64
+	CharID      int32
+	Inventory   *world.Inventory
+	Equipment   *world.Equipment
+}
+
+// ErrCastleNotFound means the castle row does not exist; nothing is written.
+var ErrCastleNotFound = errors.New("castle row not found")
+
+// ApplyTreasury commits the treasury balance, the inventory snapshot and the
+// player's WAL acknowledgement in one transaction.
+func (r *CastleRepo) ApplyTreasury(ctx context.Context, req CastleTreasuryTransfer) error {
+	if req.CastleID <= 0 || req.CharID <= 0 || req.Inventory == nil || req.PublicMoney < 0 {
+		return errors.New("castle treasury transfer requires a castle, a character, its complete inventory and a non-negative balance")
+	}
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `UPDATE castles SET public_money = $1 WHERE castle_id = $2`, req.PublicMoney, req.CastleID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrCastleNotFound
+	}
+	if err := saveInventoryTx(ctx, tx, req.CharID, req.Inventory, req.Equipment); err != nil {
+		return err
+	}
+	return commitEconomyTx(ctx, tx)
 }

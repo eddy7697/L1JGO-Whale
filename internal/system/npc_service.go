@@ -331,7 +331,7 @@ func (s *NpcServiceSystem) RepairWeapon(sess *net.Session, player *world.PlayerI
 // ConsumeItem 消耗背包物品（移除 + 發送更新 + 標記 dirty）。
 func (s *NpcServiceSystem) ConsumeItem(sess *net.Session, player *world.PlayerInfo, objectID int32, count int32) bool {
 	item := player.Inv.FindByObjectID(objectID)
-	if item == nil {
+	if item == nil || count <= 0 || count > item.Count {
 		return false
 	}
 	removed := player.Inv.RemoveItem(objectID, count)

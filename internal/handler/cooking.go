@@ -1,12 +1,14 @@
 package handler
 
 import (
+	"context"
 	"math/rand"
 	"time"
 
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
 	"github.com/l1jgo/server/internal/world"
+	"go.uber.org/zap"
 )
 
 // --- 料理系統 ---
@@ -151,6 +153,14 @@ func giveCookingResult(sess *net.Session, player *world.PlayerInfo, resultID int
 	info := deps.Items.Get(resultID)
 	if _, ok := deps.ItemCreate.GiveItem(sess, player, resultID, 1); !ok {
 		// Java createNewItem drops a result that cannot fit; ingredients stay consumed.
+		if deps.ItemRepo != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := deps.ItemRepo.SavePlayerInventoryMutation(ctx, player); err != nil {
+				deps.Log.Error("料理材料存檔失敗，取消地面獎勵", zap.Error(err))
+				return
+			}
+		}
 		ground := &world.GroundItem{
 			ID: world.NextGroundItemID(), ItemID: resultID, Count: 1, Name: info.Name, GrdGfx: info.GrdGfx,
 			X: player.X, Y: player.Y, MapID: player.MapID, ShowID: player.ShowID, TTL: 5 * 60 * 5,

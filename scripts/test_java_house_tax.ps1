@@ -16,13 +16,17 @@ try {
         Start-Sleep -Milliseconds 500
     }
     if (-not $taskReady) { throw 'Isolated PostgreSQL did not become ready' }
-    $taskPort = docker inspect --format '{{(index (index .NetworkSettings.Ports "5432/tcp") 0).HostPort}}' $taskContainerName
-    if ($LASTEXITCODE -ne 0 -or -not $taskPort) { throw 'Could not resolve the isolated PostgreSQL port' }
+    # Avoid embedded native-command quotes, which Windows PowerShell 5.1 strips.
+    $taskEndpoint = docker port $taskContainerName '5432/tcp'
+    if ($LASTEXITCODE -ne 0 -or $taskEndpoint -notmatch '^127\.0\.0\.1:(\d+)$') { throw 'Could not resolve the isolated PostgreSQL port' }
+    $taskPort = $Matches[1]
     $env:L1JGO_TEST_POINTS_DSN = "postgres://fixture:${taskPassword}@127.0.0.1:${taskPort}/fixture?sslmode=disable"
     Push-Location (Split-Path -Parent $PSScriptRoot)
     try {
-        go test ./internal/persist -run '^Test(Auction|HouseTax|EconomyRecovery|EnchantItems)PostgresRoundTrip$' -count=1 -timeout 120s -v
+        go test ./internal/persist -run '^Test(Auction|HouseTax|EconomyRecovery|EnchantItems|Warehouse|Castle)PostgresRoundTrip$' -count=1 -timeout 120s -v
         if ($LASTEXITCODE -ne 0) { throw 'Java house tax and auction persistence round-trip tests failed' }
+        go test ./internal/system -run '^TestEconomyTransfersPostgresRoundTrip$' -count=1 -timeout 120s -v
+        if ($LASTEXITCODE -ne 0) { throw 'Economic transfer system round-trip tests failed' }
     } finally { Pop-Location }
 } finally {
     $env:L1JGO_TEST_POINTS_DSN = $taskPreviousDSN
