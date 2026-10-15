@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/l1jgo/server/internal/world"
 )
 
 func TestHouseTaxPostgresRoundTrip(t *testing.T) {
@@ -50,7 +51,7 @@ func TestHouseTaxPostgresRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, file := range []string{"001_phase1.sql", "002_items.sql", "007_clans.sql", "008_item_objid.sql", "023_auction.sql", "024_houses_extend.sql"} {
+	for _, file := range economyTestMigrations {
 		migration, err := migrations.ReadFile("migrations/" + file)
 		if err != nil {
 			t.Fatal(err)
@@ -100,7 +101,7 @@ func TestHouseTaxPostgresRoundTrip(t *testing.T) {
 		}
 		return n
 	}
-	payment := HouseTaxPayment{HouseID: 262145, ClanID: 1, CharID: 101, PreviousDeadline: now, Deadline: time.Date(2026, 10, 25, 19, 0, 0, 0, time.UTC), Gold: AuctionGold{ObjectID: 777, Count: 1000}}
+	payment := HouseTaxPayment{HouseID: 262145, ClanID: 1, CharID: 101, PreviousDeadline: now, Deadline: time.Date(2026, 10, 25, 19, 0, 0, 0, time.UTC), Gold: AuctionGold{ObjectID: 777, Count: 1000, Inventory: world.NewInventory()}}
 	foreclosure := HouseTaxForeclosure{HouseID: 262145, Now: now.Add(time.Second), AuctionDeadline: time.Date(2026, 10, 20, 19, 0, 0, 0, time.UTC), TaxDeadline: time.Date(2026, 10, 30, 19, 0, 0, 0, time.UTC)}
 	t.Run("payment uses live balance and survives reload without duplicate charge", func(t *testing.T) {
 		reset()

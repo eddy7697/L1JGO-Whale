@@ -307,6 +307,7 @@ func buildTradeWALEntries(p1, p2 *world.PlayerInfo) []persist.WALEntry {
 			ItemID:     tradeWALItemID(item),
 			Count:      item.Count,
 			EnchantLvl: int16(item.EnchantLvl),
+			Item:       item,
 		})
 	}
 
@@ -318,6 +319,7 @@ func buildTradeWALEntries(p1, p2 *world.PlayerInfo) []persist.WALEntry {
 			ItemID:     tradeWALItemID(item),
 			Count:      item.Count,
 			EnchantLvl: int16(item.EnchantLvl),
+			Item:       item,
 		})
 	}
 

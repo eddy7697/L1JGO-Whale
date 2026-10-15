@@ -279,6 +279,7 @@ func buildPrivateShopWALEntries(itemFrom, itemTo, goldFrom, goldTo *world.Player
 			ItemID:     tradeWALItemID(item),
 			Count:      count,
 			EnchantLvl: int16(item.EnchantLvl),
+			Item:       item,
 		},
 		{
 			TxType:     "private_shop",

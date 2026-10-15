@@ -118,6 +118,12 @@ func (reg *Registry) Dispatch(sess any, state SessionState, data []byte) error {
 func (reg *Registry) safeCall(fn HandlerFunc, sess any, r *Reader, opcode byte) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
+			// A persistence layer can no longer safely distinguish committed DB
+			// state from live memory. Never turn this into a recoverable packet
+			// error: later autosaves could undo a debit while retaining its payout.
+			if fatal, ok := rec.(interface{ UnrecoverableState() bool }); ok && fatal.UnrecoverableState() {
+				panic(rec)
+			}
 			reg.log.Error("處理器 panic 已恢復",
 				zap.Uint8("opcode", opcode),
 				zap.Any("panic", rec),

@@ -16,6 +16,11 @@ import (
 type AuctionGold struct {
 	ObjectID int32
 	Count    int32
+	// Online gold changes must save the entire owned inventory, including trade
+	// reservations, and checkpoint its WAL sides in the same transaction.
+	Inventory    *world.Inventory
+	Equipment    *world.Equipment
+	ReservedGold int32
 }
 
 type AuctionSettlement struct {
@@ -56,12 +61,12 @@ func (r *AuctionRepo) Bid(ctx context.Context, req AuctionBid) error {
 	if price != req.Entry.Price || bidder != req.Entry.BidderID || !deadline.Equal(req.Entry.Deadline) || req.Now.After(deadline) || req.BidderID == bidder || req.Amount < price || (bidder != 0 && req.Amount == price) || req.Amount <= 0 || req.Amount > 2_000_000_000 {
 		return errors.New("invalid or stale auction bid")
 	}
-	if err = replaceAuctionGold(ctx, tx, req.BidderID, req.BidderGold); err != nil {
+	if err = saveAuctionInventory(ctx, tx, req.BidderID, req.BidderGold); err != nil {
 		return err
 	}
 	if bidder != 0 {
 		if req.PreviousGold != nil {
-			err = replaceAuctionGold(ctx, tx, bidder, *req.PreviousGold)
+			err = saveAuctionInventory(ctx, tx, bidder, *req.PreviousGold)
 		} else {
 			err = creditAuctionGold(ctx, tx, bidder, price)
 		}
@@ -72,7 +77,7 @@ func (r *AuctionRepo) Bid(ctx context.Context, req AuctionBid) error {
 	if _, err = tx.Exec(ctx, `UPDATE auction_board SET price=$1,bidder=$2,bidder_id=$3 WHERE house_id=$4`, req.Amount, req.BidderName, req.BidderID, req.Entry.HouseID); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	return commitEconomyTx(ctx, tx)
 }
 
 // Settle 把結標的金幣、血盟所有權、稅期和公告刪除放在同一交易。
@@ -103,11 +108,11 @@ func (r *AuctionRepo) Settle(ctx context.Context, req AuctionSettlement) (Auctio
 		if err != nil {
 			return result, err
 		}
-		return result, tx.Commit(ctx)
+		return result, commitEconomyTx(ctx, tx)
 	}
 	if owner != 0 && bidder != 0 {
 		if req.SellerGold != nil {
-			if err = replaceAuctionGold(ctx, tx, owner, *req.SellerGold); err != nil {
+			if err = saveAuctionInventory(ctx, tx, owner, *req.SellerGold); err != nil {
 				return result, err
 			}
 		} else if err = creditAuctionGold(ctx, tx, owner, price*9/10); err != nil {
@@ -150,9 +155,21 @@ func (r *AuctionRepo) Settle(ctx context.Context, req AuctionSettlement) (Auctio
 	if _, err = tx.Exec(ctx, `DELETE FROM auction_board WHERE house_id=$1`, e.HouseID); err != nil {
 		return result, err
 	}
-	return result, tx.Commit(ctx)
+	return result, commitEconomyTx(ctx, tx)
 }
 
+func saveAuctionInventory(ctx context.Context, tx pgx.Tx, charID int32, gold AuctionGold) error {
+	if gold.Inventory == nil || gold.ReservedGold < 0 || gold.Count < 0 || int64(gold.Count)+int64(gold.ReservedGold) > math.MaxInt32 {
+		return errors.New("missing or invalid complete auction inventory")
+	}
+	if err := saveInventoryTx(ctx, tx, charID, gold.Inventory, gold.Equipment); err != nil {
+		return err
+	}
+	gold.Count += gold.ReservedGold
+	return replaceAuctionGold(ctx, tx, charID, gold)
+}
+
+// Only offline credits may update gold without a complete online inventory.
 func replaceAuctionGold(ctx context.Context, tx pgx.Tx, charID int32, gold AuctionGold) error {
 	if gold.ObjectID <= 0 || gold.Count < 0 {
 		return errors.New("invalid auction gold snapshot")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/l1jgo/server/internal/world"
 )
 
@@ -94,6 +95,24 @@ func (r *ItemRepo) SaveInventory(ctx context.Context, charID int32, inv *world.I
 	}
 	defer tx.Rollback(ctx)
 
+	if err := saveInventoryTx(ctx, tx, charID, inv, equip); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// SavePlayerInventory preserves items held in an unfinished trade as well.
+func (r *ItemRepo) SavePlayerInventory(ctx context.Context, player *world.PlayerInfo) error {
+	inv, err := player.InventoryForSave()
+	if err != nil {
+		return err
+	}
+	return r.SaveInventory(ctx, player.CharID, inv, &player.Equip)
+}
+
+// The game loop calls this after all preceding WAL operations have been applied
+// to memory. Inventory and acknowledgements commit together, even on disconnect.
+func saveInventoryTx(ctx context.Context, tx pgx.Tx, charID int32, inv *world.Inventory, equip *world.Equipment) error {
 	// Delete all existing items for this character
 	if _, err := tx.Exec(ctx, `DELETE FROM character_items WHERE char_id = $1`, charID); err != nil {
 		return err
@@ -102,39 +121,45 @@ func (r *ItemRepo) SaveInventory(ctx context.Context, charID int32, inv *world.I
 	// Insert current inventory with persisted ObjectID
 	for _, item := range inv.Items {
 		equipSlot := int16(0)
-		if item.Equipped {
+		if item.Equipped && equip != nil {
 			// Find which slot this item is in
 			for s := world.EquipSlot(1); s < world.SlotMax; s++ {
-				if equip.Get(s) == item {
+				if equipped := equip.Get(s); equipped != nil && equipped.ObjectID == item.ObjectID {
 					equipSlot = int16(s)
 					break
 				}
 			}
 		}
-		// 旅館鑰匙到期時間：0 → NULL，非零 → 轉換為 timestamptz
-		var innDueTime interface{}
-		if item.InnDueTime != 0 {
-			innDueTime = time.Unix(item.InnDueTime, 0)
-		}
-		var lastUsedAt interface{}
-		if item.LastUsedAt != 0 {
-			lastUsedAt = time.Unix(item.LastUsedAt, 0)
-		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO character_items (char_id, item_id, count, enchant_lvl, bless, equipped, identified, equip_slot, obj_id, durability, attr_enchant_kind, attr_enchant_level, inn_key_id, inn_npc_id, inn_hall, inn_due_time, charge_count, last_used_at,
-			 acc_add_hp, acc_add_mp, acc_hpr, acc_mpr, acc_add_sp, acc_m_def, acc_earth_mr, acc_fire_mr, acc_water_mr, acc_wind_mr)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-			         $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)`,
-			charID, item.ItemID, item.Count, int16(item.EnchantLvl), int16(item.Bless),
-			item.Equipped, item.Identified, equipSlot, item.ObjectID, int16(item.Durability),
-			int16(item.AttrEnchantKind), int16(item.AttrEnchantLevel),
-			item.InnKeyID, item.InnNpcID, item.InnHall, innDueTime,
-			item.ChargeCount, lastUsedAt,
-			item.Accessory.AddHP, item.Accessory.AddMP, item.Accessory.HPR, item.Accessory.MPR, item.Accessory.AddSP, item.Accessory.MDef, item.Accessory.EarthMr, item.Accessory.FireMr, item.Accessory.WaterMr, item.Accessory.WindMr,
-		); err != nil {
+		if err := insertInventoryItem(ctx, tx, charID, item, equipSlot); err != nil {
 			return err
 		}
 	}
+	return checkpointInventoryWAL(ctx, tx, charID)
+}
 
-	return tx.Commit(ctx)
+func insertInventoryItem(ctx context.Context, tx pgx.Tx, charID int32, item *world.InvItem, equipSlot int16) error {
+	// 旅館鑰匙到期時間：0 → NULL，非零 → 轉換為 timestamptz
+	var innDueTime interface{}
+	if item.InnDueTime != 0 {
+		innDueTime = time.Unix(item.InnDueTime, 0)
+	}
+	var lastUsedAt interface{}
+	if item.LastUsedAt != 0 {
+		lastUsedAt = time.Unix(item.LastUsedAt, 0)
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO character_items (char_id, item_id, count, enchant_lvl, bless, equipped, identified, equip_slot, obj_id, durability, attr_enchant_kind, attr_enchant_level, inn_key_id, inn_npc_id, inn_hall, inn_due_time, charge_count, last_used_at,
+			 acc_add_hp, acc_add_mp, acc_hpr, acc_mpr, acc_add_sp, acc_m_def, acc_earth_mr, acc_fire_mr, acc_water_mr, acc_wind_mr)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+			         $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)`,
+		charID, item.ItemID, item.Count, int16(item.EnchantLvl), int16(item.Bless),
+		item.Equipped, item.Identified, equipSlot, item.ObjectID, int16(item.Durability),
+		int16(item.AttrEnchantKind), int16(item.AttrEnchantLevel),
+		item.InnKeyID, item.InnNpcID, item.InnHall, innDueTime,
+		item.ChargeCount, lastUsedAt,
+		item.Accessory.AddHP, item.Accessory.AddMP, item.Accessory.HPR, item.Accessory.MPR, item.Accessory.AddSP, item.Accessory.MDef, item.Accessory.EarthMr, item.Accessory.FireMr, item.Accessory.WaterMr, item.Accessory.WindMr,
+	); err != nil {
+		return err
+	}
+	return nil
 }
