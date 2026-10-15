@@ -88,6 +88,10 @@ type spawnEntryYAML struct {
 	Rest          bool   `yaml:"rest"`
 	AvoidPC       bool   `yaml:"avoid_pc"`
 	Spread        string `yaml:"spread,omitempty"`
+
+	MinRespawnDelay int `yaml:"min_respawn_delay,omitempty"`
+	MaxRespawnDelay int `yaml:"max_respawn_delay,omitempty"`
+	NearSpawn       int `yaml:"near_spawn,omitempty"`
 }
 
 // --- Drop ---
@@ -2349,6 +2353,7 @@ func printUsage() {
 	fmt.Println("Commands:")
 	fmt.Println("  npc       Convert npc.sql -> npc_list.yaml")
 	fmt.Println("  spawn     Convert spawnlist.sql + spawnlist_npc.sql -> spawn_list.yaml")
+	fmt.Println("  spawnjava Import authoritative L1JTW spawn tables (split SQL or l1jtw_InnoDB.sql)")
 	fmt.Println("  drop      Convert droplist.sql -> drop_list.yaml")
 	fmt.Println("  dropitem  Convert drop_item.sql -> drop_item.yaml")
 	fmt.Println("  shop      Convert shop.sql -> shop_list.yaml")
@@ -2385,6 +2390,7 @@ func main() {
 	converters := map[string]func(string, string) error{
 		"npc":        convertNpc,
 		"spawn":      convertSpawn,
+		"spawnjava":  convertJavaSpawn,
 		"drop":       convertDrop,
 		"dropitem":   convertDropItem,
 		"shop":       convertShop,

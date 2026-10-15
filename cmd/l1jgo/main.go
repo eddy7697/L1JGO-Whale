@@ -185,7 +185,7 @@ func run() error {
 	}
 	printStat("NPC 模板", npcTable.Count())
 
-	spawnList, err := data.LoadSpawnList("data/yaml/spawn_list.yaml")
+	spawnList, err := data.LoadStaticSpawnLists("data/yaml/spawn_list.yaml", "data/yaml/spawn_extra_list.yaml")
 	if err != nil {
 		return fmt.Errorf("load spawn list: %w", err)
 	}

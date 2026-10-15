@@ -67,7 +67,7 @@ func (n *NpcTemplate) EffectiveTurnUndeadable() bool {
 // SpawnEntry defines where and how many NPCs to spawn.
 type SpawnEntry struct {
 	ID            int32  `yaml:"id,omitempty"`     // Java spawnlist / spawnlist_npc 原始 ID
-	Source        string `yaml:"source,omitempty"` // mob 或 npc；同 ID 時 npc 優先
+	Source        string `yaml:"source,omitempty"` // mob、npc 或 extra；同 ID 時 npc 優先
 	NpcID         int32  `yaml:"npc_id"`
 	MapID         int16  `yaml:"map_id"`
 	X             int32  `yaml:"x"`
@@ -87,6 +87,11 @@ type SpawnEntry struct {
 	Rest          bool   `yaml:"rest"`
 	AvoidPC       bool   `yaml:"avoid_pc"`
 	Spread        string `yaml:"spread"` // "point"=固定座標 "area"=散佈（預設 area）
+
+	// Original Java values retained for audit 2-5; runtime still uses RespawnDelay.
+	MinRespawnDelay int `yaml:"min_respawn_delay,omitempty"`
+	MaxRespawnDelay int `yaml:"max_respawn_delay,omitempty"`
+	NearSpawn       int `yaml:"near_spawn,omitempty"`
 }
 
 type npcListFile struct {
@@ -152,6 +157,34 @@ func LoadSpawnList(path string) ([]SpawnEntry, error) {
 		return nil, fmt.Errorf("parse spawn_list: %w", err)
 	}
 	return f.Spawns, nil
+}
+
+// LoadStaticSpawnLists keeps Java data reproducible while retaining separately
+// maintained Go-only content. Runtime GM inserts are loaded after this layer.
+func LoadStaticSpawnLists(basePath, extraPath string) ([]SpawnEntry, error) {
+	base, err := LoadSpawnList(basePath)
+	if err != nil {
+		return nil, err
+	}
+	extra, err := LoadSpawnList(extraPath)
+	if err != nil {
+		return nil, err
+	}
+	baseNPCs := make(map[int32]bool)
+	for _, e := range base {
+		baseNPCs[e.NpcID] = true
+	}
+	seen := make(map[int32]bool)
+	for _, e := range extra {
+		if e.Source != "extra" || e.ID <= 0 || e.NpcID <= 0 || e.Count <= 0 || seen[e.ID] {
+			return nil, fmt.Errorf("invalid or duplicate extra spawn %d", e.ID)
+		}
+		if baseNPCs[e.NpcID] {
+			return nil, fmt.Errorf("extra spawn %d: NPC %d now exists in Java base; reconcile extra data", e.ID, e.NpcID)
+		}
+		seen[e.ID] = true
+	}
+	return append(base, extra...), nil
 }
 
 // LightSpawnEntry 路燈生成點位（夜晚生成光源 NPC）。
