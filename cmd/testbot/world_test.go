@@ -1668,3 +1668,131 @@ func TestWorldSkippedSlotsAreAttributedByTheirOwnTime(t *testing.T) {
 		t.Fatalf("下一槽應為 7s，得 %v", s.next.Sub(run.start))
 	}
 }
+
+func TestWorldCapacityRejectedRatioUsesMeasuredWindowOnly(t *testing.T) {
+	m := exampleWorldManifest()
+	run := &worldRun{cfg: &loadConfig{Warmup: capacityMinWarmup}, m: m, sched: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats()}
+	r := &worldReport{OK: true, MeasuredS: capacityMinMeasured.Seconds(), WarmupS: 300, SLO: map[string]sloResult{}, Schedule: map[string]schedStats{},
+		Ops:     map[string]opReport{"cast_attack": {opCounts: opCounts{Success: 398}, Warmup: opCounts{Success: 12}}},
+		Neutral: map[string]neutralCounts{}, NeutralWarmup: map[string]neutralCounts{"cast_attack": {Rejected: 500}}}
+	// 大量暖機拒絕 ＋ 正式成功：暖機拒絕不得污染正式比例
+	_, _, reasons := run.capacity(r)
+	if strings.Contains(strings.Join(reasons, "\n"), "cast_attack 明確拒絕") {
+		t.Fatalf("暖機拒絕不應計入量測期門檻: %v", reasons)
+	}
+	// 正式拒絕 2 / 400 = 0.5%：通過
+	r.Neutral = map[string]neutralCounts{"cast_attack": {Rejected: 2}}
+	_, _, reasons = run.capacity(r)
+	if strings.Contains(strings.Join(reasons, "\n"), "cast_attack 明確拒絕") {
+		t.Fatalf("0.5%% 不應觸發: %v", reasons)
+	}
+	// 正式拒絕 5 / 403 = 1.2%：仍 fail（分子分母同窗）
+	r.Neutral = map[string]neutralCounts{"cast_attack": {Rejected: 5}}
+	_, _, reasons = run.capacity(r)
+	if !strings.Contains(strings.Join(reasons, "\n"), "cast_attack 明確拒絕 5 / 403 超過 1%") {
+		t.Fatalf("正式拒絕 1.2%% 仍須 fail: %v", reasons)
+	}
+}
+
+func TestWorldNeutralSplitsWarmupFromMeasured(t *testing.T) {
+	run := &worldRun{cfg: &loadConfig{}, m: exampleWorldManifest(), metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{},
+		events: newEventLog(10), detail: newDetailStats(), neutralByOp: map[string]*neutralCounts{}, neutralWarmupByOp: map[string]*neutralCounts{},
+		rejectedLag: map[string]*opMetrics{}}
+	run.measure = time.Now()
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	c.actor = &run.m.Actors[0]
+	for i := 0; i < 10; i++ {
+		run.finishOp(c, "cast_attack", run.measure.Add(-time.Minute), fmt.Errorf("%w: msg 280", errRejected)) // 暖機
+	}
+	run.finishOp(c, "cast_attack", run.measure.Add(time.Minute), fmt.Errorf("%w: msg 280", errRejected)) // 量測
+	measured, warmup := run.neutralSnapshot()
+	if measured["cast_attack"].Rejected != 1 || warmup["cast_attack"].Rejected != 10 {
+		t.Fatalf("中性結果應分期: measured=%+v warmup=%+v", measured, warmup)
+	}
+}
+
+func healTestRun(t *testing.T) (*worldRun, *worldClient, *worldClient) {
+	m := exampleWorldManifest()
+	run := &worldRun{cfg: &loadConfig{OpTimeout: 600 * time.Millisecond}, m: m, events: newEventLog(20), sched: map[string]*schedStats{}, actorAchieved: map[int]int64{},
+		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, detail: newDetailStats(), neutralByOp: map[string]*neutralCounts{}, neutralWarmupByOp: map[string]*neutralCounts{}}
+	c := newPipedWorldClient(t, run, &m.Actors[0])
+	obs := newPipedWorldClient(t, run, &m.Actors[1])
+	obs.charID = 1002
+	run.clients = []*worldClient{c, obs}
+	// 施法前 HP 300/800、MP 100/500
+	c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(300); w.WriteD(800) })
+	c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(100); w.WriteD(500) })
+	time.Sleep(20 * time.Millisecond)
+	return run, c, obs
+}
+
+func TestWorldHealSucceedsOnSelfEvidenceWhenObserverLeaves(t *testing.T) {
+	run, c, obs := healTestRun(t)
+	defer close(c.packets)
+	defer close(obs.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		// 伺服器：MP 扣除、HP 上升（之後立刻被打回）、自身特效；observer 已離開，永遠收不到 S_ACTION
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(96); w.WriteD(500) })
+		c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(306); w.WriteD(800) })
+		c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(290); w.WriteD(800) })
+		c.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(744) })
+	}()
+	started := time.Now()
+	if err := run.opCastHeal(c, obs, 1); err != nil {
+		t.Fatalf("三項自身證據齊全不應因 observer 離開而逾時: %v", err)
+	}
+	if time.Since(started) > run.cfg.OpTimeout+200*time.Millisecond {
+		t.Fatal("不得超過單一 deadline")
+	}
+	if run.healBroadcastMissing.Load() != 1 || run.healObserverConfirmed.Load() != 0 {
+		t.Fatalf("應記漏廣播診斷: missing=%d confirmed=%d", run.healBroadcastMissing.Load(), run.healObserverConfirmed.Load())
+	}
+}
+
+func TestWorldHealFailsWithoutHPEvidenceAndRecordsObserverConfirmation(t *testing.T) {
+	run, c, obs := healTestRun(t)
+	defer close(c.packets)
+	defer close(obs.packets)
+	// 只有 MP 扣除與特效、沒有 HP 上升：缺一項即失敗（不可只靠 MP／特效）
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(96); w.WriteD(500) })
+		c.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(744) })
+		obs.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(19) })
+	}()
+	err := run.opCastHeal(c, obs, 1)
+	if err == nil || !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "HP 上升=false") {
+		t.Fatalf("缺 HP 證據應逾時並標明缺項: %v", err)
+	}
+	// 三項齊全且 observer 收到：confirmed
+	run2, c2, obs2 := healTestRun(t)
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c2.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(96); w.WriteD(500) })
+		c2.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(744) })
+		c2.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(306); w.WriteD(800) })
+		obs2.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(19) })
+	}()
+	if err := run2.opCastHeal(c2, obs2, 1); err != nil {
+		t.Fatalf("三項證據＋旁觀者應成功: %v", err)
+	}
+	if run2.healObserverConfirmed.Load() != 1 || run2.healBroadcastMissing.Load() != 0 {
+		t.Fatalf("應記旁觀者確認: confirmed=%d missing=%d", run2.healObserverConfirmed.Load(), run2.healBroadcastMissing.Load())
+	}
+	// 明確拒絕仍為 rejected
+	run3, c3, obs3 := healTestRun(t)
+	defer close(c3.packets)
+	defer close(obs3.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c3.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(96); w.WriteD(500) })
+		c3.packets <- buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(msgCastFailWorld); w.WriteC(0) })
+	}()
+	if err := run3.opCastHeal(c3, obs3, 1); !errors.Is(err, errRejected) {
+		t.Fatalf("msg 280 應為 rejected: %v", err)
+	}
+}

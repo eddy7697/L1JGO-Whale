@@ -34,7 +34,8 @@ type worldReport struct {
 	Ops map[string]opReport      `json:"ops"`
 	Lag map[string]latencyReport `json:"lag"`
 	// Neutral：各操作不計成功／失敗的結果（rejected／interrupted／target_lost／overweight），逐操作列出。
-	Neutral map[string]neutralCounts `json:"neutral"`
+	Neutral       map[string]neutralCounts `json:"neutral"`
+	NeutralWarmup map[string]neutralCounts `json:"neutral_warmup"` // 暖機期對照，不進容量門檻
 	// RejectedLatency：各操作從送出到收到明確拒絕的耗時（毫秒）。
 	RejectedLatency map[string]latencyReport       `json:"rejected_latency"`
 	ByPlacement     map[string]map[string]opReport `json:"by_placement"` // hotspot / spread → op
@@ -112,7 +113,10 @@ type worldTotals struct {
 	// AlternateObservers：固定 observer 不可用，改由其他同圖視野內 bot 收到廣播確認的次數；證據等同固定 observer，不影響容量門檻。
 	AlternateObservers int64 `json:"alternate_observers"`
 	// SelfConfirmedHeals：無旁觀者時以 MP 扣除＋自身 S_EFFECT＋HP 上升／已滿 HP 三項權威證據確認的自我治療；不影響容量門檻。
-	SelfConfirmedHeals    int64 `json:"self_confirmed_heals"`
+	SelfConfirmedHeals int64 `json:"self_confirmed_heals"`
+	// HealObserverConfirmed／HealBroadcastMissing：有旁觀者時的廣播覆蓋統計與漏廣播診斷（自身證據齊全才會計入，非失敗）。
+	HealObserverConfirmed int64 `json:"heal_observer_confirmed"`
+	HealBroadcastMissing  int64 `json:"heal_broadcast_missing"`
 	HomeReturns           int64 `json:"home_returns"`            // 死亡重生後以卷軸回出生點次數
 	TargetLost            int64 `json:"target_lost"`             // 受理後目標已被他人擊殺（不計成功／失敗）
 	UnmatchedLootMessages int64 `json:"unmatched_loot_messages"` // 有 msg 143／813 但無對應背包變動（資訊）

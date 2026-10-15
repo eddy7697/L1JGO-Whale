@@ -57,7 +57,8 @@ type worldRun struct {
 	recentMu                  sync.Mutex
 	recentTimeoutRing         []string // 最近 3 筆逾時（進度列用）
 	neutralMu                 sync.Mutex
-	neutralByOp               map[string]*neutralCounts // op → 不計成敗的結果分類
+	neutralByOp               map[string]*neutralCounts // op → 量測期不計成敗的結果分類
+	neutralWarmupByOp         map[string]*neutralCounts // op → 暖機期（只供對照）
 	rejectedLag               map[string]*opMetrics     // op → 拒絕耗時
 	restocks, restockQty      atomic.Int64              // 補給購買次數／瓶數
 	restockPaid               atomic.Int64              // 補給實際扣款（含稅）
@@ -66,6 +67,8 @@ type worldRun struct {
 	observerFallbacks         atomic.Int64              // observer 不在視野而改用自身證據的次數（施法／朝向）
 	alternateObservers        atomic.Int64              // 固定 observer 不可用、改由其他同圖 bot 收到廣播確認的次數
 	selfConfirmedHeals        atomic.Int64              // 無旁觀者、以 MP 扣除＋自身特效＋HP 上升／滿血三項權威證據確認的治療
+	healObserverConfirmed     atomic.Int64              // 三項自身證據之外，旁觀者也收到施法動作的治療
+	healBroadcastMissing      atomic.Int64              // 自身證據齊全但起始在視野的 observer 未收到廣播（漏廣播診斷，非失敗）
 	homeReturns               atomic.Int64              // 死亡重生後以卷軸回家次數
 	shopPaid                  atomic.Int64              // 購買累計實際扣款
 	shopEarned                atomic.Int64
@@ -121,26 +124,26 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 	case errors.Is(err, errInterrupted):
 		// 角色在操作期間死亡，伺服器依規則忽略請求：不計成功／失敗，另計 interrupted 並留事件
 		run.interrupted.Add(1)
-		run.addNeutral(op, func(n *neutralCounts) { n.Interrupted++ })
+		run.addNeutral(op, measured, func(n *neutralCounts) { n.Interrupted++ })
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "interrupted", Detail: err.Error()})
 		return
 	case errors.Is(err, errTargetLost):
 		// 目標被同伴先殺死：不計成功／失敗，另計 target_lost，下一槽立刻換目標
 		run.targetLost.Add(1)
-		run.addNeutral(op, func(n *neutralCounts) { n.TargetLost++ })
+		run.addNeutral(op, measured, func(n *neutralCounts) { n.TargetLost++ })
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "target_lost", Detail: err.Error()})
 		return
 	case errors.Is(err, errRejected):
 		// 伺服器明確拒絕（msg 280 等）：不是成功也不是逾時，另計 rejected 並留事件（含訊息號與耗時）
 		run.rejected.Add(1)
-		run.addNeutral(op, func(n *neutralCounts) { n.Rejected++ })
+		run.addNeutral(op, measured, func(n *neutralCounts) { n.Rejected++ })
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "rejected", Detail: err.Error()})
 		run.metric(run.rejectedLag, op).record(outcomeSuccess, latency, measured, startedAt)
 		return
 	case errors.Is(err, errOverweight):
 		// 伺服器以 msg 110／316 拒絕：角色超重，立刻分類並在下一槽清理戰利品，不等 5 秒逾時
 		run.overweight.Add(1)
-		run.addNeutral(op, func(n *neutralCounts) { n.Overweight++ })
+		run.addNeutral(op, measured, func(n *neutralCounts) { n.Overweight++ })
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "overweight", Detail: err.Error()})
 		return
 	case errors.Is(err, errTimeout):
@@ -179,25 +182,34 @@ type neutralCounts struct {
 	Overweight  int64 `json:"overweight"`
 }
 
-func (run *worldRun) addNeutral(op string, f func(*neutralCounts)) {
+// addNeutral 依操作開始時間分期（量測／暖機）累計中性結果，容量門檻只用量測期、分子分母同窗。
+func (run *worldRun) addNeutral(op string, measured bool, f func(*neutralCounts)) {
 	run.neutralMu.Lock()
 	defer run.neutralMu.Unlock()
-	n := run.neutralByOp[op]
+	table := run.neutralByOp
+	if !measured {
+		table = run.neutralWarmupByOp
+	}
+	n := table[op]
 	if n == nil {
 		n = &neutralCounts{}
-		run.neutralByOp[op] = n
+		table[op] = n
 	}
 	f(n)
 }
 
-func (run *worldRun) neutralSnapshot() map[string]neutralCounts {
+func (run *worldRun) neutralSnapshot() (measured, warmup map[string]neutralCounts) {
 	run.neutralMu.Lock()
 	defer run.neutralMu.Unlock()
-	out := make(map[string]neutralCounts, len(run.neutralByOp))
+	measured = make(map[string]neutralCounts, len(run.neutralByOp))
 	for op, n := range run.neutralByOp {
-		out[op] = *n
+		measured[op] = *n
 	}
-	return out
+	warmup = make(map[string]neutralCounts, len(run.neutralWarmupByOp))
+	for op, n := range run.neutralWarmupByOp {
+		warmup[op] = *n
+	}
+	return measured, warmup
 }
 
 // acquisitionSet 列出不需掉落證據的正向變動：購買／補給得商品、撿回藥水、倉庫領出、賣出得金幣、交易（對稱）。
@@ -448,8 +460,8 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 		cfg: cfg, m: m, names: names, items: itemIdx,
 		events:  newEventLog(cfg.MaxEvents),
 		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, rejectedLag: map[string]*opMetrics{},
-		neutralByOp: map[string]*neutralCounts{},
-		sched:       map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats(),
+		neutralByOp: map[string]*neutralCounts{}, neutralWarmupByOp: map[string]*neutralCounts{},
+		sched: map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats(),
 		startInv: map[int]map[int32]int64{}, startWh: map[int]map[int32]int64{}, endWh: map[int]map[int32]int64{},
 	}
 	run.loginMetrics = newOpMetrics(cfg.MaxSamples, 3)
@@ -1748,8 +1760,8 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		LootDestroyed: run.destroyed.Load(), ResourceExhaustedEvents: run.lowResource.Load(),
 		Interrupted: run.interrupted.Load(), ObserverFallbacks: run.observerFallbacks.Load(), HomeReturns: run.homeReturns.Load(),
 		TargetLost: run.targetLost.Load(), Overweight: run.overweight.Load(), AlternateObservers: run.alternateObservers.Load(),
-		SelfConfirmedHeals: run.selfConfirmedHeals.Load(),
-		Restocks:           run.restocks.Load(), RestockQty: run.restockQty.Load(), RestockPaid: run.restockPaid.Load(),
+		SelfConfirmedHeals: run.selfConfirmedHeals.Load(), HealObserverConfirmed: run.healObserverConfirmed.Load(), HealBroadcastMissing: run.healBroadcastMissing.Load(),
+		Restocks: run.restocks.Load(), RestockQty: run.restockQty.Load(), RestockPaid: run.restockPaid.Load(),
 		Rejected: run.rejected.Load(),
 	}
 	run.metricsMu.Lock()
@@ -1757,7 +1769,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		r.RejectedLatency[name] = m.report(window).Latency
 	}
 	run.metricsMu.Unlock()
-	r.Neutral = run.neutralSnapshot()
+	r.Neutral, r.NeutralWarmup = run.neutralSnapshot()
 	run.schedMu.Lock()
 	for n, count := range run.deathAttackers {
 		r.DeathAttackers[fmt.Sprint(n)] = count
@@ -1862,8 +1874,12 @@ func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons
 	for _, op := range r.Ops {
 		totalOps += op.Attempts
 	}
-	if totalOps > 0 && r.Totals.Interrupted*100 > totalOps {
-		reasons = append(reasons, fmt.Sprintf("死亡中斷 %d 次超過操作數 %d 的 1%%", r.Totals.Interrupted, totalOps))
+	var interruptedMeasured int64
+	for _, n := range r.Neutral {
+		interruptedMeasured += n.Interrupted
+	}
+	if totalOps > 0 && interruptedMeasured*100 > totalOps {
+		reasons = append(reasons, fmt.Sprintf("量測期死亡中斷 %d 次超過量測期操作數 %d 的 1%%", interruptedMeasured, totalOps))
 	}
 	// 拒絕比例逐操作判定：分母 = 該操作 success + errors + timeouts + rejected，不以全體移動量稀釋施法拒絕
 	for _, name := range sortedNeutralKeys(r.Neutral) {

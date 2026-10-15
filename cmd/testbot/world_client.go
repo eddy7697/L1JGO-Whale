@@ -714,6 +714,25 @@ func putObjectStatus(rp *ReceivedPacket) byte {
 	return r.ReadC()
 }
 
+// firedWithin 在最多 wait 時間內等待另一個 client 上的等待者命中；逾時回 nil（並取消）。
+func (c *worldClient) firedWithin(owner *worldClient, w *pktWaiter, wait time.Duration) *ReceivedPacket {
+	if wait <= 0 {
+		return c.fired(w)
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case rp, ok := <-w.ch:
+		if !ok {
+			return nil
+		}
+		return rp
+	case <-timer.C:
+		owner.cancel(w)
+		return nil
+	}
+}
+
 // fired 非阻塞檢查等待是否已命中（用於「拒絕回彈」類負面證據）。
 func (c *worldClient) fired(w *pktWaiter) *ReceivedPacket {
 	select {

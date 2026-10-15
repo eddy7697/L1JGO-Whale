@@ -485,46 +485,87 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 		return err
 	}
 	sentAt := time.Now()
-	if err := run.waitCastOutcome(c, mana, fail); err != nil {
-		c.cancel(self)
+	// 單一 deadline 並行等待三項自身權威證據：MP 扣除、自身 S_EFFECT、HP 上升事件（或施法前已滿血）。
+	// 三項齊全即成功，不因 observer 中途離開／重生而假逾時；observer 廣播只作覆蓋統計與漏廣播診斷。
+	// 明確拒絕（msg 280／316）或死亡仍分別判為 rejected／interrupted；缺任一自身證據即逾時失敗。
+	hpFullBefore := maxHPBefore > 0 && hpBefore >= maxHPBefore
+	err := run.waitHealEvidence(c, mana, fail, self, sentAt, hpSeqBefore, hpFullBefore)
+	if err != nil {
 		if seen != nil {
 			obs.cancel(seen)
 		}
 		return err
 	}
-	if _, err := run.waitActionOrReject(c, self, fail, sentAt, func() bool { return c.isDead() }); err != nil {
-		if seen != nil {
-			obs.cancel(seen)
-		}
-		if errors.Is(err, errStopped) {
-			return fmt.Errorf("%w: 施法期間死亡", errInterrupted)
-		}
-		if errors.Is(err, errRejected) {
-			return err
-		}
-		return fmt.Errorf("MP 已扣但未收到自身施法特效: %w", err)
-	}
 	if seen != nil {
-		if _, err := obs.wait(seen, run.cfg.OpTimeout); err != nil {
-			return fmt.Errorf("observer 未收到施法動作: %w", err)
+		// 旁觀者證據為額外覆蓋：在同一 deadline 剩餘時間內非阻塞檢查，收到計 confirmed，否則記漏廣播診斷
+		if rp := c.firedWithin(obs, seen, run.cfg.OpTimeout-time.Since(sentAt)); rp != nil {
+			run.healObserverConfirmed.Add(1)
+		} else {
+			run.healBroadcastMissing.Add(1)
+			run.note(c, "cast_heal", "broadcast_missing", fmt.Sprintf("自身三項證據齊全，但 observer %s 在期限內未收到施法動作（可能已離開／重生）", obs.label))
 		}
-		return nil
-	}
-	// 無旁觀者：第三項證據 — 送出後出現一次權威 HP 上升事件（S_HIT_POINT 高於前一值），
-	// 或施法前已滿 HP（伺服器滿血不送 HP 更新）。以事件序號判定，不受之後傷害把 HP 壓回所影響。
-	if hpBefore >= maxHPBefore && maxHPBefore > 0 {
+	} else {
 		run.selfConfirmedHeals.Add(1)
-		return nil
 	}
-	if err := run.waitUntil(run.cfg.OpTimeout, func() bool {
-		hp, maxHP, _, _ := c.vitals()
-		return c.hpIncreases() > hpSeqBefore || (maxHP > 0 && hp >= maxHP)
-	}); err != nil {
-		hp, maxHP, _, _ := c.vitals()
-		return fmt.Errorf("無旁觀者且 MP 已扣、特效已到，但沒有 HP 上升事件（%d→%d/%d）: %w", hpBefore, hp, maxHP, err)
-	}
-	run.selfConfirmedHeals.Add(1)
 	return nil
+}
+
+// waitHealEvidence 在單一 deadline 內同時監看 MP 扣除、自身特效、HP 上升事件、明確拒絕與死亡。
+func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaiter, sentAt time.Time, hpSeqBefore int64, hpFullBefore bool) error {
+	defer c.cancel(mana)
+	defer c.cancel(fail)
+	defer c.cancel(self)
+	deadline := time.NewTimer(run.cfg.OpTimeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	manaOK, effectOK := false, false
+	hpOK := hpFullBefore
+	check := func() bool {
+		if !hpOK {
+			hp, maxHP, _, _ := c.vitals()
+			hpOK = c.hpIncreases() > hpSeqBefore || (maxHP > 0 && hp >= maxHP)
+		}
+		return manaOK && effectOK && hpOK
+	}
+	for {
+		if check() {
+			return nil
+		}
+		select {
+		case _, ok := <-mana.ch:
+			if !ok {
+				return errClientClosed
+			}
+			manaOK = true
+		case _, ok := <-self.ch:
+			if !ok {
+				return errClientClosed
+			}
+			effectOK = true
+		case rp, ok := <-fail.ch:
+			if !ok {
+				return errClientClosed
+			}
+			id, _ := parseMessageCode(rp)
+			switch id {
+			case msgNotEnoughMPWorld:
+				return errLowMana
+			case msgOverweightCast:
+				return fmt.Errorf("%w: 施法被 msg 316 拒絕（負重 %d%%）", errOverweight, c.weightPercent())
+			}
+			return fmt.Errorf("%w: msg %d 於送出後 %.0fms", errRejected, id, float64(time.Since(sentAt))/float64(time.Millisecond))
+		case <-tick.C:
+			if c.isDead() {
+				return fmt.Errorf("%w: 施法期間死亡", errInterrupted)
+			}
+		case <-c.dispatchDone:
+			return errClientClosed
+		case <-deadline.C:
+			hp, maxHP, _, _ := c.vitals()
+			return fmt.Errorf("治療自身證據不足（MP 扣除=%v 特效=%v HP 上升=%v，HP %d/%d）: %w%s", manaOK, effectOK, hpOK, hp, maxHP, errTimeout, c.recentMessages())
+		}
+	}
 }
 
 // observerInRange：observer 存活、同圖且在 15 格內（視野 20 格留餘裕）。
