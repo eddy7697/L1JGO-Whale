@@ -259,7 +259,7 @@ func (tc *TestClient) TestLogin(account, password string) error {
 		return fmt.Errorf("版本交換失敗: %w", err)
 	}
 	vr := vp.NewReader()
-	authOK := vr.ReadC()           // auth ok marker
+	authOK := vr.ReadC()            // auth ok marker
 	_ = vr.ReadC()                  // server ID
 	serverVer := uint32(vr.ReadD()) // server version 3.80C（ReadD 回傳 int32，轉 uint32 比對）
 	_ = vr.ReadD()                  // cache version
@@ -445,8 +445,9 @@ func (tc *TestClient) TestChat() error {
 
 // TestGMItem 測試 .item — 給予物品並驗證 S_AddItem 欄位值。
 // S_AddItem (opcode 15) 格式:
-//   ReadD(objectID) + ReadH(descID) + ReadC(useType) + ReadC(chargeCount)
-//   + ReadH(invGfx) + ReadC(bless) + ReadD(count) + ReadC(statusX) + ReadS(name)
+//
+//	ReadD(objectID) + ReadH(descID) + ReadC(useType) + ReadC(chargeCount)
+//	+ ReadH(invGfx) + ReadC(bless) + ReadD(count) + ReadC(statusX) + ReadS(name)
 func (tc *TestClient) TestGMItem() error {
 	pkts, err := tc.sendGMCommand(".item 40001 1", 3*time.Second)
 	if err != nil {
@@ -458,15 +459,15 @@ func (tc *TestClient) TestGMItem() error {
 
 	// 解析 S_AddItem 欄位值
 	r := getFirstPacket(pkts, packet.S_OPCODE_ADD_ITEM)
-	objectID := r.ReadD()  // item object ID（應為正數）
-	_ = r.ReadH()          // descId
-	_ = r.ReadC()          // useType
-	_ = r.ReadC()          // chargeCount
-	invGfx := r.ReadH()    // inventory graphic ID（應非零）
-	_ = r.ReadC()          // bless
-	count := r.ReadD()     // stack count
-	_ = r.ReadC()          // itemStatusX
-	name := r.ReadS()      // display name
+	objectID := r.ReadD() // item object ID（應為正數）
+	_ = r.ReadH()         // descId
+	_ = r.ReadC()         // useType
+	_ = r.ReadC()         // chargeCount
+	invGfx := r.ReadH()   // inventory graphic ID（應非零）
+	_ = r.ReadC()         // bless
+	count := r.ReadD()    // stack count
+	_ = r.ReadC()         // itemStatusX
+	name := r.ReadS()     // display name
 
 	if objectID <= 0 {
 		return fmt.Errorf("S_AddItem objectID=%d (應為正數)", objectID)
@@ -720,10 +721,50 @@ func formatOpcodeMap(packets map[byte][]*ReceivedPacket) string {
 func main() {
 	addr := flag.String("addr", "localhost:7001", "伺服器位址")
 	account := flag.String("account", "testbot", "測試帳號")
-	password := flag.String("password", "testbot123", "測試密碼")
+	password := flag.String("password", "testbot123", "測試密碼（負載模式可改用環境變數 L1JGO_BOT_PASSWORD）")
 	verbose := flag.Bool("v", false, "顯示詳細封包資訊")
 	dual := flag.Bool("dual", false, "執行雙帳號測試（需要 testbot2 帳號+角色）")
+
+	// 負載模式（多人壓測；預設只允許 loopback）
+	load := flag.Bool("load", false, "負載模式：多連線壓測（move/trade/warehouse/mixed）")
+	clients := flag.Int("clients", 2, "負載模式連線數（偶數）")
+	duration := flag.Duration("duration", 30*time.Second, "負載模式量測時間")
+	warmup := flag.Duration("warmup", 5*time.Second, "負載模式暖身時間（不計延遲樣本，但計入資產核對）")
+	scenario := flag.String("scenario", "mixed", "負載情境：move/trade/warehouse/mixed")
+	accountPrefix := flag.String("account-prefix", "loadbot", "負載帳號前綴，帳號為 prefix+%03d")
+	accountStart := flag.Int("account-start", 0, "負載帳號起始編號")
+	jsonPath := flag.String("json", "", "負載報告 JSON 輸出路徑")
+	allowRemote := flag.Bool("allow-remote", false, "允許對非 loopback 位址施壓")
+	opTimeout := flag.Duration("op-timeout", 5*time.Second, "單一操作等待封包逾時")
+	moveInterval := flag.Duration("move-interval", 200*time.Millisecond, "同一玩家兩步之間最小間隔（避免觸發伺服器 PPS 上限）")
+	loginTimeout := flag.Duration("login-timeout", 15*time.Second, "登入各步驟逾時")
+	loginParallel := flag.Int("login-parallel", 8, "同時登入連線數")
+	maxEvents := flag.Int("max-events", 200, "保留事件上限")
+	maxSamples := flag.Int("max-samples", 20000, "每操作延遲樣本保留上限")
+	tradeGold := flag.Int("trade-gold", 1000, "每次交易雙方互給金幣")
+	tradeItem := flag.Int("trade-item", 40010, "每次交易雙方互給物品 ID")
+	tradeCount := flag.Int("trade-count", 5, "每次交易物品數量")
+	whItem := flag.Int("wh-item", 40010, "倉庫存領物品 ID")
+	whCount := flag.Int("wh-count", 5, "倉庫每次存領數量")
+	whFee := flag.Int("wh-fee", 30, "倉庫領出手續費（與伺服器設定一致）")
+	npcGfx := flag.Int("warehouse-npc-gfx", 10669, "倉庫 NPC 的 gfx（以最近者為準）")
+	npcObjID := flag.Int("warehouse-npc-id", 0, "倉庫 NPC objectID（指定則不自動尋找）")
+	dataDir := flag.String("data-dir", "data/yaml", "物品表目錄（封包不含 itemID，需以名稱對應）")
 	flag.Parse()
+
+	if *load {
+		cfg := &loadConfig{
+			Addr: *addr, AllowRemote: *allowRemote, Clients: *clients, Duration: *duration, Warmup: *warmup,
+			Scenario: *scenario, AccountPrefix: *accountPrefix, AccountStart: *accountStart,
+			Password: loadPasswordFromEnv(passwordFlagValue(*password)), JSONPath: *jsonPath, Verbose: *verbose,
+			OpTimeout: *opTimeout, MoveInterval: *moveInterval, LoginTimeout: *loginTimeout, LoginParallel: *loginParallel,
+			MaxEvents: *maxEvents, MaxSamples: *maxSamples,
+			TradeGold: int32(*tradeGold), TradeItemID: int32(*tradeItem), TradeItemCount: int32(*tradeCount),
+			WhItemID: int32(*whItem), WhItemCount: int32(*whCount), WarehouseFee: int32(*whFee),
+			NpcGfx: uint16(*npcGfx), NpcObjID: int32(*npcObjID), DataDir: *dataDir,
+		}
+		os.Exit(runLoadMain(cfg))
+	}
 
 	fmt.Println("========================================")
 	fmt.Println("  L1JGO Test Bot — 自動化功能驗證")
@@ -799,4 +840,46 @@ func main() {
 	fmt.Println("========================================")
 	fmt.Printf("全部 %d 項測試通過\n", passed)
 	fmt.Println("========================================")
+}
+
+// passwordFlagValue 負載模式下預設密碼不應沿用功能測試的 testbot123；
+// 只有使用者明確給 -password 才採用，否則讀環境變數。
+func passwordFlagValue(v string) string {
+	explicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "password" {
+			explicit = true
+		}
+	})
+	if explicit {
+		return v
+	}
+	return ""
+}
+
+// runLoadMain 執行負載模式並輸出摘要／JSON；回傳程序結束碼。
+func runLoadMain(cfg *loadConfig) int {
+	fmt.Println("========================================")
+	fmt.Println("  L1JGO Test Bot — 多人負載模式")
+	fmt.Printf("  伺服器: %s  情境: %s  連線: %d  暖身: %s  量測: %s\n", cfg.Addr, cfg.Scenario, cfg.Clients, cfg.Warmup, cfg.Duration)
+	fmt.Println("========================================")
+	report, err := runLoad(cfg)
+	if report != nil {
+		printLoadSummary(report)
+		if cfg.JSONPath != "" {
+			if werr := writeJSONReport(cfg.JSONPath, report); werr != nil {
+				fmt.Printf("❌ 寫入 JSON 報告失敗: %v\n", werr)
+				return 3
+			}
+			fmt.Printf("JSON 報告: %s\n", cfg.JSONPath)
+		}
+	}
+	if err != nil {
+		fmt.Printf("❌ 負載模式失敗: %v\n", err)
+		if report != nil && report.Login.Success == report.Login.Attempts && report.Login.Attempts > 0 {
+			return 2 // 登入成功但驗證失敗（資產／斷線）
+		}
+		return 1
+	}
+	return 0
 }
