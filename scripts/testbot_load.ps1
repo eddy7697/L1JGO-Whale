@@ -12,6 +12,8 @@ param(
     [ValidateRange(200,100000)][int]$MaxEvents = 10000,
     [string]$Label = 'candidate',
     [string]$OutputRoot = '',
+    [ValidateRange(0,7200)][int]$CPUProfileSeconds = 0,
+    [ValidateRange(0,7200)][int]$CPUProfileDelaySeconds = 60,
     [switch]$WorldTerrain,
     [switch]$StartupOnly
 )
@@ -20,6 +22,9 @@ Set-StrictMode -Version Latest
 $taskRepo = Split-Path $PSScriptRoot -Parent
 if ($WorldTerrain -and $Scenario -ne 'world') { throw 'WorldTerrain requires Scenario world.' }
 if ($Clients % 2 -ne 0) { throw 'Clients must be even.' }
+if ($CPUProfileSeconds -gt 0 -and ($StartupOnly -or ($CPUProfileDelaySeconds+$CPUProfileSeconds -gt $WarmupSeconds+$DurationSeconds))) {
+    throw 'CPU profile requires a load run long enough to finish both delay and capture.'
+}
 if ($Label -notmatch '^[a-zA-Z0-9_-]+$') { throw 'Label must contain letters, digits, underscores or hyphens.' }
 $ServerExe = (Resolve-Path -LiteralPath $ServerExe).Path
 if (!$BotExe) { $BotExe = Join-Path $taskRepo 'bin/testbot.exe' }
@@ -44,6 +49,11 @@ $oldConfig = $env:L1JGO_CONFIG
 $oldPassword = $env:TESTBOT_PASSWORD
 $oldBotPassword = $env:L1JGO_BOT_PASSWORD
 $oldDiagnostics = $env:L1JGO_LOOP_DIAGNOSTICS
+$taskProfileEnvironment = @{}
+foreach ($name in @('L1JGO_CPU_PROFILE','L1JGO_CPU_PROFILE_DELAY','L1JGO_CPU_PROFILE_DURATION')) {
+    $taskProfileEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
+    [Environment]::SetEnvironmentVariable($name,$null)
+}
 $samples = New-Object 'System.Collections.Generic.List[object]'
 $runOK = $false
 $failure = ''
@@ -124,6 +134,11 @@ try {
     & $fixtureExe -mode check-config -runtime $taskRuntime -clients $Clients
     Assert-Exit 'Validate actual isolated server configuration'
     $env:L1JGO_LOOP_DIAGNOSTICS = Join-Path $taskRun 'loop.jsonl'
+    if ($CPUProfileSeconds -gt 0) {
+        $env:L1JGO_CPU_PROFILE = Join-Path $taskRun 'server-cpu.pprof'
+        $env:L1JGO_CPU_PROFILE_DELAY = "${CPUProfileDelaySeconds}s"
+        $env:L1JGO_CPU_PROFILE_DURATION = "${CPUProfileSeconds}s"
+    }
     $serverProcess = Start-Process -FilePath $ServerExe -WorkingDirectory $taskRuntime -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $taskRun 'server.stdout.log') -RedirectStandardError (Join-Path $taskRun 'server.stderr.log')
     $ready=$false
     for ($attempt=0; $attempt -lt 120; $attempt++) {
@@ -209,8 +224,15 @@ try {
     $serverProcess.Refresh()
     if ($serverProcess.HasExited) { throw 'Server exited before post-load verification completed.' }
     $verification | Set-Content -LiteralPath (Join-Path $taskRun 'assets.json') -Encoding UTF8
+    if ($CPUProfileSeconds -gt 0) {
+        $profilePath = Join-Path $taskRun 'server-cpu.pprof'
+        if (!(Test-Path -LiteralPath $profilePath -PathType Leaf) -or (Get-Item -LiteralPath $profilePath).Length -eq 0) {
+            throw 'Requested CPU profile is missing or empty; diagnostic capture failed.'
+        }
+    }
     if ($workloadFailure) { throw $workloadFailure }
-    Write-Output "PASS $taskRun"
+    if ($CPUProfileSeconds -gt 0) { Write-Output "DIAGNOSTIC_COMPLETE $taskRun (CPU profile; no capacity acceptance)" }
+    else { Write-Output "PASS $taskRun" }
     $runOK = $true
 }
 catch {
@@ -221,7 +243,7 @@ catch {
 finally {
     # Persist failure evidence too; a crashed workload must never disappear from the matrix.
     $samples | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $taskRun 'server-process.json') -Encoding UTF8
-    [ordered]@{ok=$runOK;startup_only=[bool]$StartupOnly;failure=$failure;label=$Label;scenario=$Scenario;layout=$WorldLayout;clients=$Clients;slots=$Slots;duration_seconds=$DurationSeconds;warmup_seconds=$WarmupSeconds;op_timeout_seconds=$OpTimeoutSeconds;move_interval_ms=$MoveIntervalMilliseconds;max_events=$MaxEvents;world_terrain=[bool]$WorldTerrain;server_sha256=(Get-FileHash -LiteralPath $ServerExe -Algorithm SHA256).Hash;bot_sha256=(Get-FileHash -LiteralPath $BotExe -Algorithm SHA256).Hash;fixture_sha256=(Get-FileHash -LiteralPath $fixtureExe -Algorithm SHA256).Hash;logical_cpus=[Environment]::ProcessorCount;postgres_image='postgres:15-alpine';started_utc=$runStarted.ToString('o');completed_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskRun 'run.json') -Encoding UTF8
+    [ordered]@{ok=$runOK;startup_only=[bool]$StartupOnly;diagnostic_only=($CPUProfileSeconds -gt 0);cpu_profile_seconds=$CPUProfileSeconds;cpu_profile_delay_seconds=$CPUProfileDelaySeconds;failure=$failure;label=$Label;scenario=$Scenario;layout=$WorldLayout;clients=$Clients;slots=$Slots;duration_seconds=$DurationSeconds;warmup_seconds=$WarmupSeconds;op_timeout_seconds=$OpTimeoutSeconds;move_interval_ms=$MoveIntervalMilliseconds;max_events=$MaxEvents;world_terrain=[bool]$WorldTerrain;server_sha256=(Get-FileHash -LiteralPath $ServerExe -Algorithm SHA256).Hash;bot_sha256=(Get-FileHash -LiteralPath $BotExe -Algorithm SHA256).Hash;fixture_sha256=(Get-FileHash -LiteralPath $fixtureExe -Algorithm SHA256).Hash;logical_cpus=[Environment]::ProcessorCount;postgres_image='postgres:15-alpine';started_utc=$runStarted.ToString('o');completed_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskRun 'run.json') -Encoding UTF8
     # Only handles created above are stopped; the normal server is never selected by name.
     if ($null -ne $botProcess) { $botProcess.Refresh(); if (!$botProcess.HasExited) { Stop-Process -Id $botProcess.Id -Force } }
     if ($null -ne $dbStatsProcess) { $dbStatsProcess.Refresh(); if (!$dbStatsProcess.HasExited) { Stop-Process -Id $dbStatsProcess.Id -Force } }
@@ -240,6 +262,7 @@ finally {
     $env:L1JGO_LOAD_DSN=$oldDSN; $env:L1JGO_CONFIG=$oldConfig; $env:TESTBOT_PASSWORD=$oldPassword
     $env:L1JGO_BOT_PASSWORD=$oldBotPassword
     $env:L1JGO_LOOP_DIAGNOSTICS=$oldDiagnostics
+    foreach ($name in $taskProfileEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name,$taskProfileEnvironment[$name]) }
     foreach ($name in $taskPGEnvironment.Keys) { Set-Item -LiteralPath "Env:$name" -Value $taskPGEnvironment[$name] }
     # Credentials belong only to the deleted disposable DB. Remove the generated config as well.
     $privateConfig = Join-Path $taskRuntime 'server.toml'

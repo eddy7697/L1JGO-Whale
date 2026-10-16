@@ -93,6 +93,11 @@ func printReady(msg string) {
 // ── Main server logic ─────────────────────────────────────────────
 
 func run() error {
+	cpuProfile, err := newCPUCaptureFromEnv()
+	if err != nil {
+		return fmt.Errorf("CPU diagnostics: %w", err)
+	}
+	defer cpuProfile.close()
 	// 1. Load config
 	cfgPath := "config/server.toml"
 	if p := os.Getenv("L1JGO_CONFIG"); p != "" {
@@ -653,6 +658,7 @@ func run() error {
 	if diagnostics != nil {
 		runner.Observe = diagnostics.observe
 		pktReg.ObserveDispatch = diagnostics.observePacket
+		itemRepo.ObserveInventoryPhase = diagnostics.record
 	}
 	// Phase 0: Input — 註冊到 Runner，並由 inputPoll 以 2ms 頻率高頻驅動
 	// （透過 Runner.TickPhase 在系統 tick 之間只跑 Phase 0，消除 0~200ms 的輸入延遲）
@@ -853,6 +859,7 @@ func run() error {
 	printReady(fmt.Sprintf("遊戲迴圈啟動 (系統tick: %s, 輸入輪詢: 2ms)", cfg.Network.TickRate))
 	fmt.Println()
 
+	cpuProfile.arm(time.Now())
 	for {
 		select {
 		case scheduled := <-systemTicker.C:
@@ -899,6 +906,15 @@ func run() error {
 			log.Info("伺服器已停止")
 			return nil
 		}
+		if cpuProfile != nil {
+			done, err := cpuProfile.update(time.Now())
+			if err != nil {
+				log.Error("CPU capture failed", zap.Error(err))
+			}
+			if done {
+				cpuProfile = nil
+			}
+		}
 		if diagnostics != nil {
 			if err := diagnostics.flush(time.Now(), db.Pool, worldState.PlayerCount(), worldState.NpcCount()); err != nil {
 				// Optional diagnostics must never turn a disk error into lost players.
@@ -907,6 +923,7 @@ func run() error {
 				diagnostics = nil
 				runner.Observe = nil
 				pktReg.ObserveDispatch = nil
+				itemRepo.ObserveInventoryPhase = nil
 			}
 		}
 	}

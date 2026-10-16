@@ -35,6 +35,10 @@ type ItemRow struct {
 
 type ItemRepo struct {
 	db *DB
+
+	// Optional diagnostics owned by the caller's game-loop goroutine.
+	// Configure before serving; nil performs no clock reads or reporting.
+	ObserveInventoryPhase InventoryPhaseObserver
 }
 
 func NewItemRepo(db *DB) *ItemRepo {
@@ -109,21 +113,36 @@ func (r *ItemRepo) SaveInventoryMutation(ctx context.Context, snapshots ...Inven
 }
 
 func (r *ItemRepo) saveInventories(ctx context.Context, mutation bool, snapshots ...InventorySnapshot) error {
-	tx, err := r.db.Pool.Begin(ctx)
-	if err != nil {
+	observer := r.ObserveInventoryPhase
+	prefix := "inventory.save"
+	if mutation {
+		prefix = "inventory.mutation"
+	}
+	if observer != nil {
+		started := time.Now()
+		defer func() { observer(prefix+".total", time.Since(started)) }()
+	}
+	var tx pgx.Tx
+	if err := observeInventoryPhase(observer, prefix+".begin", func() error {
+		var err error
+		tx, err = r.db.Pool.Begin(ctx)
+		return err
+	}); err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 
 	for _, snapshot := range snapshots {
-		if err := saveInventoryTx(ctx, tx, snapshot.CharID, snapshot.Inventory, snapshot.Equipment); err != nil {
+		if err := saveInventoryTxObserved(ctx, tx, snapshot.CharID, snapshot.Inventory, snapshot.Equipment, observer, prefix); err != nil {
 			return err
 		}
 	}
-	if mutation {
-		return commitEconomyTx(ctx, tx)
-	}
-	return tx.Commit(ctx)
+	return observeInventoryPhase(observer, prefix+".commit", func() error {
+		if mutation {
+			return commitEconomyTx(ctx, tx)
+		}
+		return tx.Commit(ctx)
+	})
 }
 
 // SavePlayerInventoryOnExit must succeed before a character can be loaded
@@ -167,6 +186,10 @@ func (r *ItemRepo) SavePlayerInventoryMutation(ctx context.Context, player *worl
 // The game loop calls this after all preceding WAL operations have been applied
 // to memory. Inventory and acknowledgements commit together, even on disconnect.
 func saveInventoryTx(ctx context.Context, tx pgx.Tx, charID int32, inv *world.Inventory, equip *world.Equipment) error {
+	return saveInventoryTxObserved(ctx, tx, charID, inv, equip, nil, "")
+}
+
+func saveInventoryTxObserved(ctx context.Context, tx pgx.Tx, charID int32, inv *world.Inventory, equip *world.Equipment, observer InventoryPhaseObserver, prefix string) error {
 	// Pipeline the replacement on this transaction's connection. Keeping each
 	// INSERT unchanged preserves its constraints, triggers and generated IDs,
 	// without waiting for a separate network round trip for every item.
@@ -190,10 +213,14 @@ func saveInventoryTx(ctx context.Context, tx pgx.Tx, charID int32, inv *world.In
 	// Close consumes every result and reports errors before checkpointing.
 	// The connection stays in this transaction; the caller rolls back all
 	// participants on any failure.
-	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+	if err := observeInventoryPhase(observer, prefix+".batch", func() error {
+		return tx.SendBatch(ctx, batch).Close()
+	}); err != nil {
 		return err
 	}
-	return checkpointInventoryWAL(ctx, tx, charID)
+	return observeInventoryPhase(observer, prefix+".checkpoint", func() error {
+		return checkpointInventoryWAL(ctx, tx, charID)
+	})
 }
 
 const insertInventoryItemSQL = `INSERT INTO character_items (char_id, item_id, count, enchant_lvl, bless, equipped, identified, equip_slot, obj_id, durability, attr_enchant_kind, attr_enchant_level, inn_key_id, inn_npc_id, inn_hall, inn_due_time, charge_count, last_used_at,

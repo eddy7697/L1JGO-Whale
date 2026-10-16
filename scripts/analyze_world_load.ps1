@@ -21,7 +21,8 @@ $rows=@(foreach ($directory in Get-ChildItem -LiteralPath $ResultsRoot -Director
     if ($null -eq $meta -or $meta.scenario -ne 'world') { continue }
     $bot=Read-OptionalJson (Join-Path $directory.FullName 'bot.json')
     $assets=Read-OptionalJson (Join-Path $directory.FullName 'assets.json')
-    $row=[ordered]@{run=$directory.Name; label=$meta.label; clients=$meta.clients; layout=$meta.layout; harness_ok=$meta.ok; startup_only=$meta.startup_only; failure=$meta.failure; server_sha256=$meta.server_sha256; bot_sha256=$meta.bot_sha256; fixture_sha256=$meta.fixture_sha256; capacity_status=(Prop $bot 'capacity_status' 'not_run'); capacity_reasons=(Prop $bot 'capacity_reasons' @()); assets_passed=(Prop $assets 'passed' $false)}
+    $row=[ordered]@{run=$directory.Name; label=$meta.label; clients=$meta.clients; layout=$meta.layout; harness_ok=$meta.ok; startup_only=$meta.startup_only; failure=$meta.failure; server_sha256=$meta.server_sha256; bot_sha256=$meta.bot_sha256; fixture_sha256=$meta.fixture_sha256; diagnostic_only=(Prop $meta 'diagnostic_only' $false); capacity_status=(Prop $bot 'capacity_status' 'not_run'); capacity_reasons=(Prop $bot 'capacity_reasons' @()); assets_passed=(Prop $assets 'passed' $false)}
+    if ($row.diagnostic_only) { $row.capacity_status='diagnostic_only' }
     if ($null -eq $bot) { [pscustomobject]$row; continue }
     $start=(To-Instant $bot.measured_started_at)
     $end=(To-Instant $bot.finished_at)
