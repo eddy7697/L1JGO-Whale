@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -846,7 +847,7 @@ func groundItemPacket(id, x, y int32, name string) *ReceivedPacket {
 	})
 }
 
-func itemCountPacket(objID, count int32, name string) *ReceivedPacket {
+func worldItemCountPacket(objID, count int32, name string) *ReceivedPacket {
 	return buildRaw(opItemCount, func(w *packet.Writer) { w.WriteD(objID); w.WriteS(name); w.WriteD(count) })
 }
 
@@ -878,12 +879,12 @@ func TestWorldDropPickupIgnoresNeighbourGroundBeforeOwnDecrement(t *testing.T) {
 	go func() {
 		time.Sleep(30 * time.Millisecond)
 		c.packets <- groundItemPacket(9002, 32020, 32020, "治癒藥水") // 鄰人 load088 的那瓶
-		c.packets <- itemCountPacket(20, 59, "治癒藥水 (59)")         // 自己的扣除證據
+		c.packets <- worldItemCountPacket(20, 59, "治癒藥水 (59)")    // 自己的扣除證據
 		c.packets <- groundItemPacket(9001, 32020, 32020, "治癒藥水") // 自己的那瓶
 		time.Sleep(60 * time.Millisecond)
 		// 只回應對 9001 的撿取
 		c.packets <- buildRaw(opWorldRemoveObj, func(w *packet.Writer) { w.WriteD(9001) })
-		c.packets <- itemCountPacket(20, 60, "治癒藥水 (60)")
+		c.packets <- worldItemCountPacket(20, 60, "治癒藥水 (60)")
 	}()
 	if err := run.opDropPickup(c); err != nil {
 		t.Fatalf("應撿回自己的 9001 而非鄰人的 9002: %v", err)
@@ -896,12 +897,12 @@ func TestWorldDropPickupIgnoresNeighbourGroundBeforeOwnDecrement(t *testing.T) {
 	defer close(c2.packets)
 	go func() {
 		time.Sleep(30 * time.Millisecond)
-		c2.packets <- itemCountPacket(20, 59, "治癒藥水 (59)")
+		c2.packets <- worldItemCountPacket(20, 59, "治癒藥水 (59)")
 		c2.packets <- groundItemPacket(9001, 32020, 32020, "治癒藥水")
 		c2.packets <- groundItemPacket(9002, 32020, 32020, "治癒藥水")
 		time.Sleep(60 * time.Millisecond)
 		c2.packets <- buildRaw(opWorldRemoveObj, func(w *packet.Writer) { w.WriteD(9001) })
-		c2.packets <- itemCountPacket(20, 60, "治癒藥水 (60)")
+		c2.packets <- worldItemCountPacket(20, 60, "治癒藥水 (60)")
 	}()
 	if err := run2.opDropPickup(c2); err != nil {
 		t.Fatalf("自己先丟時也應撿 9001: %v", err)
@@ -915,8 +916,8 @@ func TestWorldDropPickupUnrelatedInventoryChangeDoesNotArm(t *testing.T) {
 	defer close(c.packets)
 	go func() {
 		time.Sleep(30 * time.Millisecond)
-		c.packets <- itemCountPacket(72, 99999, "金幣 (99999)")
-		c.packets <- itemCountPacket(20, 61, "治癒藥水 (61)")
+		c.packets <- worldItemCountPacket(72, 99999, "金幣 (99999)")
+		c.packets <- worldItemCountPacket(20, 61, "治癒藥水 (61)")
 		c.packets <- groundItemPacket(9002, 32020, 32020, "治癒藥水")
 	}()
 	sentBefore := c.sentTotal.Load()
@@ -932,7 +933,7 @@ func TestWorldDropPickupUnrelatedInventoryChangeDoesNotArm(t *testing.T) {
 	defer close(c2.packets)
 	go func() {
 		time.Sleep(30 * time.Millisecond)
-		c2.packets <- itemCountPacket(20, 59, "治癒藥水 (59)")
+		c2.packets <- worldItemCountPacket(20, 59, "治癒藥水 (59)")
 		c2.packets <- groundItemPacket(9002, 32021, 32020, "治癒藥水") // 隔壁格
 	}()
 	err = run2.opDropPickup(c2)
@@ -1124,7 +1125,8 @@ func TestWorldTradeAskReplyPredicateMatchesOnlyTradeRejections(t *testing.T) {
 }
 
 func TestWorldTradeInviteRingIsBoundedAndWindowed(t *testing.T) {
-	c := newTestWorldClient(t, nil)
+	m := exampleWorldManifest()
+	c := newPipedWorldClient(t, nil, &m.Actors[0])
 	defer close(c.packets)
 	for i := 0; i < 6; i++ {
 		c.packets <- yesNoPacket(252, fmt.Sprintf("P%d", i))
@@ -1216,7 +1218,7 @@ func TestWorldDropPickupWholeStackRemovalIsNotDecrementEvidence(t *testing.T) {
 	if d2.armed.Load() || d2.pred(groundItemPacket(9001, 32020, 32020, "治癒藥水")) {
 		t.Fatal("預期 59 瓶時整疊移除不得 arm")
 	}
-	d2.pred(itemCountPacket(20, 59, "治癒藥水 (59)"))
+	d2.pred(worldItemCountPacket(20, 59, "治癒藥水 (59)"))
 	if !d2.armed.Load() {
 		t.Fatal("正常的 60→59 count update 仍應 arm")
 	}

@@ -27,7 +27,7 @@ type worldManifest struct {
 	Pace   worldPace   `json:"pace"`
 	Items  worldItems  `json:"items"`
 	Skills worldSkills `json:"skills"`
-	// SLO 可覆寫各操作的 p95/p99 目標；只影響報告中的 slo 欄位，不影響 PASS/FAIL。
+	// SLO 可覆寫各操作的 p95/p99 目標；報告與 capacity 判定均使用此目標。
 	SLO worldSLO `json:"slo,omitempty"`
 
 	// MobTemplates 供 PvE actor 辨識可攻擊目標（以 S_PUT_OBJECT 的 gfx 比對）。
