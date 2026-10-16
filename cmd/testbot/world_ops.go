@@ -967,16 +967,68 @@ func (run *worldRun) opTeleport(c *worldClient, bookmarkID int32, expect *worldL
 }
 
 // opChat 一般聊天：observer 收到 S_SAY 且 sender 為自己、含唯一序號。
+// tradeAskDiag 在等待 YN 逾時時組診斷（逾時本身不改判）：
+//   - init 是否收到伺服器回覆（「找不到交易對象」→ 幾何；「正在進行交易中」→ 對方狀態過期）；
+//   - resp 是否收到別人的 252（有人在搶對方）；
+//   - 掃 run.clients 的邀請小環，列出本次 ASK 之後收到來自 init.charName 的 252 的實際 recipient；
+//   - 雙方對 init 格與 partner 格的物件觀測（疊格第三者）與雙方自認座標／朝向／地圖／死亡／連線。
+func (run *worldRun) tradeAskDiag(init, resp *worldClient, since time.Time, askReply, otherAsk *pktWaiter) string {
+	reply := "無伺服器回覆"
+	if rp := init.fired(askReply); rp != nil {
+		r := rp.NewReader()
+		_ = r.ReadC()
+		reply = "init 收到回覆「" + r.ReadS() + "」"
+	}
+	other := ""
+	if rp := resp.fired(otherAsk); rp != nil {
+		_, name := parseYesNo(rp)
+		other = fmt.Sprintf("；resp 收到 %s 的交易詢問", name)
+	}
+	var recipients []string
+	for _, c := range run.clients {
+		if c == nil {
+			continue
+		}
+		if hits := c.tradeInvitesFrom(init.charName, since); len(hits) > 0 {
+			tag := c.label
+			if c == resp {
+				tag += "(partner)"
+			}
+			recipients = append(recipients, fmt.Sprintf("%s@%s", tag, hits[len(hits)-1].Format("15:04:05.000")))
+		}
+	}
+	recv := "本次 ASK 後無任何 client 收到 init 的 252"
+	if len(recipients) > 0 {
+		recv = "實際收到 252 邀請: " + joinStrings(recipients, ",")
+	}
+	ix, iy, _ := init.position()
+	rx, ry, _ := resp.position()
+	return fmt.Sprintf(" [%s%s；%s；init 視野 partner 格 %v / init 格 %v；resp 視野 partner 格 %v / init 格 %v；%s；%s]",
+		reply, other, recv,
+		init.objectNamesAt(rx, ry), init.objectNamesAt(ix, iy), resp.objectNamesAt(rx, ry), resp.objectNamesAt(ix, iy),
+		init.whereabouts(), resp.whereabouts())
+}
+
 func (run *worldRun) opChat(c, obs *worldClient, seq int64) error {
 	marker := fmt.Sprintf("wl%d-%d", c.actor.Index, seq)
 	w := obs.expect(predSayFrom(c.charID, marker))
+	// 診斷用：伺服器對一般聊天會回送 sender 自己一份 S_SAY；收到與否只寫進逾時診斷，
+	// 成功判據仍是 observer 收到廣播，絕不以 self echo 取代。
+	self := c.expect(predSayFrom(c.charID, marker))
+	startSnap := fmt.Sprintf("起始 sender %s / observer %s", c.whereabouts(), obs.whereabouts())
 	if err := c.sendChat(marker); err != nil {
 		obs.cancel(w)
+		c.cancel(self)
 		return err
 	}
 	if _, err := obs.wait(w, run.cfg.OpTimeout); err != nil {
-		return fmt.Errorf("observer 未收到聊天: %w", err)
+		echo := c.fired(self) != nil // 非阻塞：未命中即取消
+		sx, sy, _ := c.position()
+		ox, oy, _ := obs.position()
+		return fmt.Errorf("observer 未收到聊天: %w [self echo=%v；%s；逾時時 sender %s / observer %s 距離 %d]",
+			err, echo, startSnap, c.whereabouts(), obs.whereabouts(), chebyshev(sx, sy, ox, oy))
 	}
+	c.cancel(self)
 	return nil
 }
 
@@ -1332,6 +1384,23 @@ func (run *worldRun) opTrade(init, resp *worldClient) error {
 			return fmt.Errorf("%w: %s 金幣／物品不足交易", errSkipped, c.label)
 		}
 	}
+	// 所有等待者集中登記，任何失敗路徑都取消，不在兩邊的 waiters 留下殘餘
+	var pending []struct {
+		c *worldClient
+		w *pktWaiter
+	}
+	track := func(c *worldClient, w *pktWaiter) *pktWaiter {
+		pending = append(pending, struct {
+			c *worldClient
+			w *pktWaiter
+		}{c, w})
+		return w
+	}
+	defer func() {
+		for _, p := range pending {
+			p.c.cancel(p.w)
+		}
+	}()
 	fail := func(err error) error {
 		_ = init.sendPkt(packet.NewWriterWithOpcode(packet.C_OPCODE_CANCEL_XCHG))
 		_ = resp.sendPkt(packet.NewWriterWithOpcode(packet.C_OPCODE_CANCEL_XCHG))
@@ -1340,19 +1409,30 @@ func (run *worldRun) opTrade(init, resp *worldClient) error {
 	}
 
 	// 1. 發起 → 對方 S_Message_YN(252)
-	ask := resp.expect(func(rp *ReceivedPacket) bool {
+	ask := track(resp, resp.expect(func(rp *ReceivedPacket) bool {
 		if rp.Opcode() != opYesNo {
 			return false
 		}
 		t, name := parseYesNo(rp)
 		return t == 252 && name == init.charName
-	})
-	openW := [2]*pktWaiter{init.expect(predOpcode(opTradeOpen)), resp.expect(predOpcode(opTradeOpen))}
+	}))
+	// 逾時診斷用等待者（不影響成功判據）：init 收到的伺服器回覆（找不到對象／對方交易中）、
+	// resp 收到的「別人」的交易邀請。用等待者而非 recent 環：熱點下 32 格環在 5 秒內必然轉掉。
+	askReply := track(init, init.expect(predOpcode(opGlobalChat)))
+	otherAsk := track(resp, resp.expect(func(rp *ReceivedPacket) bool {
+		if rp.Opcode() != opYesNo {
+			return false
+		}
+		t, name := parseYesNo(rp)
+		return t == 252 && name != init.charName
+	}))
+	openW := [2]*pktWaiter{track(init, init.expect(predOpcode(opTradeOpen))), track(resp, resp.expect(predOpcode(opTradeOpen)))}
+	askStart := time.Now()
 	if err := init.sendPkt(packet.NewWriterWithOpcode(packet.C_OPCODE_ASK_XCHG)); err != nil {
 		return fail(err)
 	}
 	if _, err := resp.wait(ask, timeout); err != nil {
-		return fail(fmt.Errorf("等待交易確認視窗: %w%s", err, init.recentMessages()))
+		return fail(fmt.Errorf("等待交易確認視窗: %w%s", err, run.tradeAskDiag(init, resp, askStart, askReply, otherAsk)))
 	}
 	// 2. 接受 → 雙方 S_TRADE
 	if err := resp.sendTradeAnswerW(true); err != nil {
@@ -1371,8 +1451,8 @@ func (run *worldRun) opTrade(init, resp *worldClient) error {
 	itemName := run.names.nameOf(it.TradeItem)
 	for i, c := range pair {
 		for panel := 0; panel < 2; panel++ {
-			waits[i].w[panel][0] = c.expect(predTradeAdd(byte(panel), goldName))
-			waits[i].w[panel][1] = c.expect(predTradeAdd(byte(panel), itemName))
+			waits[i].w[panel][0] = track(c, c.expect(predTradeAdd(byte(panel), goldName)))
+			waits[i].w[panel][1] = track(c, c.expect(predTradeAdd(byte(panel), itemName)))
 		}
 	}
 	for _, c := range pair {
@@ -1397,7 +1477,7 @@ func (run *worldRun) opTrade(init, resp *worldClient) error {
 		}
 	}
 	// 4. 雙方確認 → S_TRADESTATUS 0（單獨量測 trade_confirm）
-	statusW := [2]*pktWaiter{init.expect(predOpcode(opTradeStatus)), resp.expect(predOpcode(opTradeStatus))}
+	statusW := [2]*pktWaiter{track(init, init.expect(predOpcode(opTradeStatus))), track(resp, resp.expect(predOpcode(opTradeStatus)))}
 	confirmStart := time.Now()
 	for _, c := range pair {
 		if err := c.sendPkt(packet.NewWriterWithOpcode(packet.C_OPCODE_ACCEPT_XCHG)); err != nil {

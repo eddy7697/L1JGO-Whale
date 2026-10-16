@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -82,6 +83,9 @@ type worldClient struct {
 	unmatchedLoot    int64        // 無對應背包變動的掉落訊息
 	lastOverweightAt time.Time    // 最近收到 msg 110／316／82（超重拒絕）的時間
 	recent           []*ReceivedPacket
+	// tradeInvites：最近收到的交易邀請（S_Message_YN 252）有界小環，只在 trade 逾時診斷時由 runner 掃描，
+	// 用來回答「YN 實際發給了誰」（伺服器 findFaceToFace 沒有 targetID，疊格第三者可能被選中）。
+	tradeInvites []tradeInvite
 	// objCount 以 objectID 追蹤背包數量，用於計算資產事件 delta。
 	objCount map[int32]invShadow
 
@@ -104,6 +108,58 @@ type invShadow struct {
 }
 
 const worldRecentMax = 32
+
+// tradeInviteRingMax：每個 client 保留的交易邀請筆數（平時只寫入，不掃描）。
+const tradeInviteRingMax = 4
+
+// tradeInvite 一筆收到的交易邀請：時間與發起者名稱。
+type tradeInvite struct {
+	at   time.Time
+	from string
+}
+
+// tradeInvitesFrom 回傳 since 之後來自 from 的邀請時間（不含更早的歷史邀請）。
+func (c *worldClient) tradeInvitesFrom(from string, since time.Time) []time.Time {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	var hits []time.Time
+	for _, inv := range c.tradeInvites {
+		if inv.from == from && !inv.at.Before(since) {
+			hits = append(hits, inv.at)
+		}
+	}
+	return hits
+}
+
+// isClosed 回傳 dispatcher 是否已結束（連線關閉）。
+func (c *worldClient) isClosed() bool {
+	select {
+	case <-c.dispatchDone:
+		return true
+	default:
+		return false
+	}
+}
+
+// objectNamesAt 列出可見物件表中位於 (x,y) 的非自身物件名稱（供疊格診斷）。
+func (c *worldClient) objectNamesAt(x, y int32) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var names []string
+	for id, obj := range c.objects {
+		if id != c.charID && obj.X == x && obj.Y == y {
+			names = append(names, fmt.Sprintf("%s#%d", obj.Name, id))
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// whereabouts 一行描述自身狀態：座標、地圖、死亡、連線（供逾時診斷）。
+func (c *worldClient) whereabouts() string {
+	x, y, h := c.position()
+	return fmt.Sprintf("%s (%d,%d) h%d map %d dead=%v closed=%v", c.label, x, y, h, c.currentMap(), c.isDead(), c.isClosed())
+}
 
 func newWorldClient(b *botClient, actor *worldActor, ppsMax int, ledger *assetLedgerWorld) *worldClient {
 	c := &worldClient{
@@ -306,9 +362,19 @@ func (c *worldClient) handle(rp *ReceivedPacket, recordAssets bool) {
 	}
 	autoReply := false
 	var ynType uint16
-	if rp.Opcode() == opYesNo && c.autoParty {
-		ynType, _ = parseYesNo(rp)
-		autoReply = ynType == partyInviteYN || ynType == partyInviteAutoYN
+	if rp.Opcode() == opYesNo {
+		var from string
+		ynType, from = parseYesNo(rp)
+		if ynType == 252 {
+			// 有界小環：只記錄，不在此處掃描或改動其他 client
+			if len(c.tradeInvites) >= tradeInviteRingMax {
+				c.tradeInvites = c.tradeInvites[1:]
+			}
+			c.tradeInvites = append(c.tradeInvites, tradeInvite{at: time.Now(), from: from})
+		}
+		if c.autoParty {
+			autoReply = ynType == partyInviteYN || ynType == partyInviteAutoYN
+		}
 	}
 	c.stateMu.Unlock()
 

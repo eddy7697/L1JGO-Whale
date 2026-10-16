@@ -1007,3 +1007,155 @@ func TestWorldRestockRejectsSameGfxNpcWithinRangeAtWrongCoordinates(t *testing.T
 		t.Fatalf("事件應說明座標不符: %+v", evs)
 	}
 }
+
+func yesNoPacket(msgType uint16, from string) *ReceivedPacket {
+	return buildRaw(opYesNo, func(w *packet.Writer) { w.WriteH(0); w.WriteD(1); w.WriteH(msgType); w.WriteS(from) })
+}
+
+func globalChatPacket(text string) *ReceivedPacket {
+	return buildRaw(opGlobalChat, func(w *packet.Writer) { w.WriteC(9); w.WriteS(text) })
+}
+
+func sayPacket(senderID int32, text string) *ReceivedPacket {
+	return buildRaw(opWorldSay, func(w *packet.Writer) { w.WriteC(0); w.WriteD(senderID); w.WriteS(text) })
+}
+
+func waiterCount(c *worldClient) int {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return len(c.waiters)
+}
+
+// tradeTestRun：trade pair（actors 2/3）＋ 一個疊在 partner 格的第三者 PvE bot。
+func tradeTestRun(t *testing.T) (*worldRun, *worldClient, *worldClient, *worldClient) {
+	t.Helper()
+	m := exampleWorldManifest()
+	m.Items.TradeGold, m.Items.TradeCount = 0, 0 // 不需背包即可走到 ASK
+	run := &worldRun{cfg: &loadConfig{OpTimeout: 300 * time.Millisecond}, m: m, events: newEventLog(50), sched: map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}, actorAchieved: map[int]int64{},
+		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, rejectedLag: map[string]*opMetrics{}, detail: newDetailStats(),
+		neutralByOp: map[string]*neutralCounts{}, neutralWarmupByOp: map[string]*neutralCounts{}}
+	run.measure = time.Now().Add(-time.Minute)
+	init := newPipedWorldClient(t, run, &m.Actors[2])
+	resp := newPipedWorldClient(t, run, &m.Actors[3])
+	third := newPipedWorldClient(t, run, &m.Actors[0])
+	init.charName, resp.charName, third.charName = "A", "B", "C"
+	init.label, resp.label, third.label = "load002", "load003", "load000"
+	resp.charID, third.charID = 1002, 1003
+	run.names = init.names
+	run.clients = []*worldClient{third, nil, init, resp}
+	return run, init, resp, third
+}
+
+func TestWorldTradeAskTimeoutDiagnosticsNameRecipientReplyAndStacking(t *testing.T) {
+	run, init, resp, third := tradeTestRun(t)
+	defer close(init.packets)
+	defer close(resp.packets)
+	defer close(third.packets)
+	// 窗口外的歷史邀請：resp 早先收過 A 的 252、third 收過 Z 的 252，都不得混入本次診斷
+	resp.packets <- yesNoPacket(252, "A")
+	third.packets <- yesNoPacket(252, "Z")
+	time.Sleep(30 * time.Millisecond)
+	// 疊格第三者：init 的視野裡 partner 格 (32021,32030) 有 C
+	init.mu.Lock()
+	init.objects[1003] = seenObject{X: 32021, Y: 32030, Gfx: 1, Name: "C"}
+	init.mu.Unlock()
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		// 本次 ASK 之後：YN 實際發給了第三者 C；init 收到伺服器回覆；之後 100 個無關封包把 recent 環轉掉
+		third.packets <- yesNoPacket(252, "A")
+		init.packets <- globalChatPacket("找不到交易對象。")
+		for i := 0; i < 100; i++ {
+			init.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(500); w.WriteD(500) })
+		}
+		// resp 收到別人（X）的交易詢問，不是 A 的
+		resp.packets <- yesNoPacket(252, "X")
+	}()
+	err := run.opTrade(init, resp)
+	if !errors.Is(err, errTimeout) {
+		t.Fatalf("YN 未到仍須為真逾時: %v", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{"找不到交易對象", "實際收到 252 邀請: load000@", "resp 收到 X 的交易詢問", "C#1003", "dead=false"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("診斷缺少 %q: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "(partner)") {
+		t.Fatalf("窗口外的歷史邀請不得算成本次 recipient: %s", msg)
+	}
+	if waiterCount(init) != 0 || waiterCount(resp) != 0 {
+		t.Fatalf("失敗路徑不得留下等待者: init=%d resp=%d", waiterCount(init), waiterCount(resp))
+	}
+	// 無任何回覆、無任何 recipient 的靜默情況也要說清楚
+	run2, init2, resp2, third2 := tradeTestRun(t)
+	defer close(init2.packets)
+	defer close(resp2.packets)
+	defer close(third2.packets)
+	err = run2.opTrade(init2, resp2)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "無伺服器回覆") || !strings.Contains(err.Error(), "本次 ASK 後無任何 client 收到 init 的 252") {
+		t.Fatalf("靜默逾時應標明無回覆、無 recipient: %v", err)
+	}
+}
+
+func TestWorldTradeInviteRingIsBoundedAndWindowed(t *testing.T) {
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	for i := 0; i < 6; i++ {
+		c.packets <- yesNoPacket(252, fmt.Sprintf("P%d", i))
+	}
+	c.packets <- yesNoPacket(partyInviteYN, "A") // 非 252 不入環
+	time.Sleep(30 * time.Millisecond)
+	c.stateMu.Lock()
+	n := len(c.tradeInvites)
+	first := c.tradeInvites[0].from
+	c.stateMu.Unlock()
+	if n != tradeInviteRingMax || first != "P2" {
+		t.Fatalf("小環應只保留最近 %d 筆（P2..P5）: n=%d first=%s", tradeInviteRingMax, n, first)
+	}
+	since := time.Now()
+	if hits := c.tradeInvitesFrom("P5", since); len(hits) != 0 {
+		t.Fatal("since 之前的邀請不得命中")
+	}
+	c.packets <- yesNoPacket(252, "P5")
+	time.Sleep(20 * time.Millisecond)
+	if hits := c.tradeInvitesFrom("P5", since); len(hits) != 1 {
+		t.Fatalf("since 之後的同名邀請應命中一次: %d", len(hits))
+	}
+}
+
+func TestWorldChatTimeoutDiagnosticsReportSelfEcho(t *testing.T) {
+	run, c, obs := healTestRun(t)
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.cfg.OpTimeout = 300 * time.Millisecond
+	c.actor.Index = 7
+	// 1. sender 收到自己的 echo，observer 沒收到 → 仍是真逾時，診斷 self echo=true
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- sayPacket(1001, "t: wl7-1")
+	}()
+	started := time.Now()
+	err := run.opChat(c, obs, 1)
+	if !errors.Is(err, errTimeout) || time.Since(started) < run.cfg.OpTimeout {
+		t.Fatalf("self echo 不得取代 observer 證據，必須走完 5 秒級真逾時: %v (%v)", err, time.Since(started))
+	}
+	if !strings.Contains(err.Error(), "self echo=true") || !strings.Contains(err.Error(), "起始 sender") || !strings.Contains(err.Error(), "逾時時 sender") {
+		t.Fatalf("診斷應含 self echo 與起始／逾時快照: %v", err)
+	}
+	// 2. 連 echo 都沒有 → self echo=false
+	err = run.opChat(c, obs, 2)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "self echo=false") {
+		t.Fatalf("無 echo 應標明 false: %v", err)
+	}
+	// 3. observer 收到 → 成功，成功判據不變；sender 上不留 self 等待者
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		obs.packets <- sayPacket(1001, "t: wl7-3")
+	}()
+	if err := run.opChat(c, obs, 3); err != nil {
+		t.Fatalf("observer 收到應成功: %v", err)
+	}
+	if waiterCount(c) != 0 || waiterCount(obs) != 0 {
+		t.Fatalf("成功後不得留下等待者: c=%d obs=%d", waiterCount(c), waiterCount(obs))
+	}
+}

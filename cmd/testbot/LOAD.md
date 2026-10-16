@@ -75,6 +75,9 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
   分別記 `los_preflight_blocked`／`step_preflight_blocked`（另列暖機數）。伺服器仍拒絕的施法照舊計 rejected 並留 `rejected_detail`
   （座標＋本地 LOS）。有給 root 但 manifest 用到的任何地圖缺 yaml 或 tile 檔、出生點不在 tile 範圍 → 啟動即失敗（不靜默退回）。
   未給 root 時由伺服器裁決（原行為），但 observer 範圍與回彈遮罩規則仍生效。
+- 逾時診斷（不改判、不延長 5 秒）：trade 等 YN 逾時附上 init 收到的伺服器回覆、resp 收到的他人邀請、
+  掃各 client 的 4 筆交易邀請小環找出本次 ASK 後實際收到 init 邀請的 recipient、雙方對彼此格子的物件觀測與座標／朝向／死亡／連線；
+  chat 逾時附上 sender 是否收到自己的 S_SAY echo（伺服器對一般聊天會回送本人）與等待起始／逾時時雙方狀態。
 - 自丟自撿：丟出後只接受「自己該 stack 扣 1 的 S_CHANGE_ITEM_USE 之後、緊接出現在腳下」的同名地面物（伺服器同一 handler 內
   依序送扣除→地面物，連線 FIFO），同格兩人同時丟同名物不會撿到對方的；逾時診斷標明是否已收到自身扣除證據。
 - NPC 解析：商人／倉庫 NPC 以 manifest 的 gfx＋精確座標在視野中解析（不再取「最近同 gfx」）；補給送 buy 前以即時狀態驗證快取 objectID
