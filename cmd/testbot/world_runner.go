@@ -41,46 +41,49 @@ type worldRun struct {
 	actorAchieved  map[int]int64          // actor → 實際執行次數（每人活躍核對）
 	deathAttackers map[int]int64          // 死亡時攻擊者數 → 次數
 
-	deaths, restarts, lowMana atomic.Int64
-	withdrawals, buys, sells  atomic.Int64
-	potions, dropPickups      atomic.Int64
-	teleports, kills          atomic.Int64
-	hits, zeroDamage          atomic.Int64 // 近戰有效命中 / 無傷（MISS 或空揮）
-	destroyed, lowResource    atomic.Int64
-	interrupted               atomic.Int64 // 操作期間死亡被忽略的請求
-	overweight                atomic.Int64 // 超重被 msg 110／316 拒絕
-	rejected                  atomic.Int64 // 受理後被系統訊息明確拒絕（msg 280 LOS 等）
-	unmatchedLootMessages     int64        // 有掉落訊息但無對應背包變動（資訊，不影響判定）
-	slowMu                    sync.Mutex
-	slowEvents                []slowEvent
-	slowCount                 int64
-	recentMu                  sync.Mutex
-	recentTimeoutRing         []string // 最近 3 筆逾時（進度列用）
-	neutralMu                 sync.Mutex
-	neutralByOp               map[string]*neutralCounts // op → 量測期不計成敗的結果分類
-	neutralWarmupByOp         map[string]*neutralCounts // op → 暖機期（只供對照）
-	rejectedLag               map[string]*opMetrics     // op → 拒絕耗時
-	restocks, restockQty      atomic.Int64              // 補給購買次數／瓶數
-	restockPaid               atomic.Int64              // 補給實際扣款（含稅）
-	detail                    *detailStats              // 每 actor／每分鐘統計
-	targetLost                atomic.Int64              // 施法／攻擊受理後目標被他人擊殺
-	observerFallbacks         atomic.Int64              // observer 不在視野而改用自身證據的次數（施法／朝向）
-	alternateObservers        atomic.Int64              // 固定 observer 不可用、改由其他同圖 bot 收到廣播確認的次數
-	selfConfirmedHeals        atomic.Int64              // 無旁觀者、以 MP 扣除＋自身特效＋HP 上升／滿血三項權威證據確認的治療
-	healObserverConfirmed     atomic.Int64              // 三項自身證據之外，旁觀者也收到施法動作的治療
-	healBroadcastMissing      atomic.Int64              // 自身證據齊全但起始在視野的 observer 未收到廣播（漏廣播診斷，非失敗）
-	healBroadcastSuperseded   atomic.Int64              // 旁觀者觀察未完成即被同 actor 下一次施法取代（censored，不計 confirmed／missing）
-	diagWG                    sync.WaitGroup            // 背景診斷（旁觀者覆蓋追蹤）收尾，報告前等待
-	terrain                   *worldTerrain             // -world-map-root 地形（nil＝無預檢）
-	losBlocked                atomic.Int64              // 量測期：施法前 LOS 預檢擋下的施法（不送、不計 attempt）
-	losBlockedWarmup          atomic.Int64              // 暖機期同上
-	stepBlocked               atomic.Int64              // 量測期：沒有合法追怪步（地形／回彈遮罩／出生點半徑）而 idle 的槽
-	stepBlockedWarmup         atomic.Int64              // 暖機期同上
-	preflightEvents           atomic.Int64              // 預檢／拒絕診斷事件已輸出數（有上限）
-	homeReturns               atomic.Int64              // 死亡重生後以卷軸回家次數
-	shopPaid                  atomic.Int64              // 購買累計實際扣款
-	shopEarned                atomic.Int64
-	disconnects               atomic.Int64
+	deaths, restarts, lowMana  atomic.Int64
+	withdrawals, buys, sells   atomic.Int64
+	potions, dropPickups       atomic.Int64
+	teleports, kills           atomic.Int64
+	hits, zeroDamage           atomic.Int64 // 近戰有效命中 / 無傷（MISS 或空揮）
+	destroyed, lowResource     atomic.Int64
+	interrupted                atomic.Int64 // 操作期間死亡被忽略的請求
+	overweight                 atomic.Int64 // 超重被 msg 110／316 拒絕
+	rejected                   atomic.Int64 // 受理後被系統訊息明確拒絕（msg 280 LOS 等）
+	unmatchedLootMessages      int64        // 有掉落訊息但無對應背包變動（資訊，不影響判定）
+	slowMu                     sync.Mutex
+	slowEvents                 []slowEvent
+	slowCount                  int64
+	recentMu                   sync.Mutex
+	recentTimeoutRing          []string // 最近 3 筆逾時（進度列用）
+	neutralMu                  sync.Mutex
+	neutralByOp                map[string]*neutralCounts // op → 量測期不計成敗的結果分類
+	neutralWarmupByOp          map[string]*neutralCounts // op → 暖機期（只供對照）
+	rejectedLag                map[string]*opMetrics     // op → 拒絕耗時
+	restocks, restockQty       atomic.Int64              // 補給購買次數／瓶數
+	restockPaid                atomic.Int64              // 補給實際扣款（含稅）
+	detail                     *detailStats              // 每 actor／每分鐘統計
+	targetLost                 atomic.Int64              // 施法／攻擊受理後目標被他人擊殺
+	observerFallbacks          atomic.Int64              // observer 不在視野而改用自身證據的次數（施法／朝向）
+	alternateObservers         atomic.Int64              // 固定 observer 不可用、改由其他同圖 bot 收到廣播確認的次數
+	selfConfirmedHeals         atomic.Int64              // 無旁觀者、以 MP 扣除＋自身特效＋HP 上升／滿血三項權威證據確認的治療
+	healObserverConfirmed      atomic.Int64              // 三項自身證據之外，旁觀者也收到施法動作的治療
+	healBroadcastMissing       atomic.Int64              // 自身證據齊全但起始在視野的 observer 未收到廣播（漏廣播診斷，非失敗）
+	healBroadcastSuperseded    atomic.Int64              // 旁觀者觀察未完成即被同 actor 下一次施法取代（censored，不計 confirmed／missing）
+	diagWG                     sync.WaitGroup            // 背景診斷（旁觀者覆蓋追蹤）收尾，報告前等待
+	terrain                    *worldTerrain             // -world-map-root 地形（nil＝無預檢）
+	losBlocked                 atomic.Int64              // 量測期：施法前 LOS 預檢擋下的施法（不送、不計 attempt）
+	losBlockedWarmup           atomic.Int64              // 暖機期同上
+	stepBlocked                atomic.Int64              // 量測期：沒有合法追怪步（地形／回彈遮罩／出生點半徑）而 idle 的槽
+	stepBlockedWarmup          atomic.Int64              // 暖機期同上
+	preflightEvents            atomic.Int64              // 量測期預檢診斷額度
+	preflightEventsWarmup      atomic.Int64              // 暖機期預檢診斷額度
+	rejectedDetailEvents       atomic.Int64              // 量測期拒絕座標診斷額度，獨立於預檢
+	rejectedDetailEventsWarmup atomic.Int64              // 暖機期拒絕座標診斷額度
+	homeReturns                atomic.Int64              // 死亡重生後以卷軸回家次數
+	shopPaid                   atomic.Int64              // 購買累計實際扣款
+	shopEarned                 atomic.Int64
+	disconnects                atomic.Int64
 
 	startInv map[int]map[int32]int64 // actor → item → 起始背包
 	startWh  map[int]map[int32]int64
@@ -1107,7 +1110,7 @@ func (run *worldRun) afterTargetTimeout(c *worldClient, st *actorState, id int32
 // chaseGiveUpStreak：對同一目標連續回彈／無合法步達此次數即避開該目標。
 const chaseGiveUpStreak = 3
 
-// preflightEventCap：預檢／拒絕診斷事件的輸出上限（計數不受限）。
+// preflightEventCap：預檢與拒絕診斷各自、各分期的輸出上限（總計數不受限）。
 const preflightEventCap = 200
 
 // castLOS：有地形時回傳靜態視線判定；無地形時視為有視線（維持原行為，由伺服器裁決）。
@@ -1165,21 +1168,30 @@ func (run *worldRun) countPreflight(c *worldClient, op, kind string, measured, w
 	} else {
 		warmup.Add(1)
 	}
-	if run.preflightEvents.Add(1) <= preflightEventCap {
+	events := &run.preflightEvents
+	if run.measure.IsZero() || !run.measured(now) {
+		events = &run.preflightEventsWarmup
+	}
+	if events.Add(1) <= preflightEventCap {
 		run.noteAt(c, op, kind, now, detail)
 	}
 }
 
 // noteCastRejected 在伺服器拒絕施法時留下座標與本地 LOS 判定，供對照是地形還是其他原因（有上限）。
 func (run *worldRun) noteCastRejected(c *worldClient, id int32, px, py, tx, ty int32, err error) {
-	if run.preflightEvents.Add(1) > preflightEventCap {
+	now := time.Now()
+	events := &run.rejectedDetailEvents
+	if run.measure.IsZero() || !run.measured(now) {
+		events = &run.rejectedDetailEventsWarmup
+	}
+	if events.Add(1) > preflightEventCap {
 		return
 	}
 	los := "n/a"
 	if run.terrain != nil {
 		los = fmt.Sprintf("%v", run.terrain.hasLOS(c.currentMap(), px, py, tx, ty))
 	}
-	run.note(c, "cast_attack", "rejected_detail", fmt.Sprintf("目標 %d 被拒：自身(%d,%d) 目標(%d,%d) 距離 %d 本地LOS=%s：%v", id, px, py, tx, ty, chebyshev(px, py, tx, ty), los, err))
+	run.noteAt(c, "cast_attack", "rejected_detail", now, fmt.Sprintf("目標 %d 被拒：自身(%d,%d) 目標(%d,%d) 距離 %d 本地LOS=%s：%v", id, px, py, tx, ty, chebyshev(px, py, tx, ty), los, err))
 }
 
 // actorState 跨槽位的角色狀態。

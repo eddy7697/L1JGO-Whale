@@ -425,3 +425,34 @@ func TestWorldPveChaseRereadsTargetAfterMoveCooldown(t *testing.T) {
 		t.Fatalf("怪已相鄰時不應踩無效步: %s %v %v sent=%d", op, executed, err, c2.sentTotal.Load())
 	}
 }
+
+func TestWorldTerrainDiagnosticsKeepMeasuredRejectionsAfterWarmupFlood(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.events = newEventLog(preflightEventCap*4 + 10)
+	run.measure = time.Now().Add(time.Hour)
+	for i := 0; i <= preflightEventCap; i++ {
+		run.countPreflight(c, "cast_attack", "los_blocked", &run.losBlocked, &run.losBlockedWarmup, "warmup wall")
+		run.noteCastRejected(c, 555, 32020, 32020, 32022, 32020, errRejected)
+	}
+	run.measure = time.Now().Add(-time.Hour)
+	for i := 0; i <= preflightEventCap; i++ {
+		run.countPreflight(c, "cast_attack", "los_blocked", &run.losBlocked, &run.losBlockedWarmup, "measured wall")
+	}
+	run.noteCastRejected(c, 777, 32020, 32020, 32022, 32020, errRejected)
+	events, dropped := run.events.snapshot()
+	counts := map[string]int{}
+	for _, e := range events {
+		counts[e.Phase+":"+e.Kind]++
+		if e.Phase == "measured" && e.Kind == "rejected_detail" && !strings.Contains(e.Detail, "777") {
+			t.Fatalf("measured rejection lost its target evidence: %+v", e)
+		}
+	}
+	if dropped != 0 || counts["warmup:los_blocked"] != preflightEventCap || counts["warmup:rejected_detail"] != preflightEventCap || counts["measured:los_blocked"] != preflightEventCap || counts["measured:rejected_detail"] != 1 {
+		t.Fatalf("warmup or preflight consumed rejection diagnostics: counts=%v dropped=%d", counts, dropped)
+	}
+	if run.losBlocked.Load() != preflightEventCap+1 || run.losBlockedWarmup.Load() != preflightEventCap+1 {
+		t.Fatal("diagnostic limits must not truncate preflight totals")
+	}
+}

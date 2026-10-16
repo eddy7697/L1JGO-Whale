@@ -10,7 +10,7 @@ import (
 // worldTerrain 是由 -world-map-root 載入的伺服器地形（data/yaml/map_list.yaml ＋ map/<id>.txt），
 // 供 PvE 施法前做 LOS 預檢與選擇合法步伐。這是「不送出會被規則拒絕的請求」的客戶端知識，
 // 不改任何證據規則：被伺服器拒絕的請求仍如實計 rejected，預檢只決定要不要送。
-// nil 表示未提供地形（維持原行為）。
+// nil 表示未提供靜態地形資料；追怪半徑與回彈遮罩仍生效。
 type worldTerrain struct {
 	table *data.MapDataTable
 }
@@ -44,7 +44,7 @@ func loadWorldTerrain(root string, m *worldManifest) (*worldTerrain, error) {
 	for i := range m.Actors {
 		a := &m.Actors[i]
 		// 以 map_list 的範圍檢查，不用 IsInMap：後者對地圖 4 另有本島棕色區排除（x<32520），
-		// 會把 loadfixture 的隔離地圖 4（32000 起）誤判為圖外；LOS／通行查表只看 tile 範圍。
+		// 合成測試地圖可以有自己的範圍；LOS／通行查表只看 tile 範圍，伺服器仍裁決可用位置。
 		info := table.GetInfo(a.MapID)
 		if a.X < info.StartX || a.X > info.EndX || a.Y < info.StartY || a.Y > info.EndY {
 			return nil, fmt.Errorf("actor %d 出生點 (%d,%d) 不在地圖 %d 的 tile 範圍 (%d..%d,%d..%d) 內", a.Index, a.X, a.Y, a.MapID, info.StartX, info.EndX, info.StartY, info.EndY)
