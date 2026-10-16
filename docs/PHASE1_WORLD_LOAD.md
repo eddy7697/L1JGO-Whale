@@ -308,3 +308,15 @@ load883 與 load162 的施法都在 14:38:51 開始，未等到第一階段 MP �
 before 尚有 1827 個 actor／操作 SLO 違反；after 減為 1543，但仍有 load381 第 2 分鐘沒有任何 completed，且多項全體延遲超標。因此兩端 `capacity_status=incomplete`（時間不足），after 亦不能宣稱 1000 人熱點無感。下一步固定此版本執行 300 秒暖機＋1200 秒正式八場矩陣，維持原驗收門檻。
 
 原始證據：`protocol13-before-hotspot-world-1000-5c7f1ccb370b`、`protocol13-after-hotspot-world-1000-13e3e3f501f0`，均已保存於 E 槽證據目錄。server before SHA256 `118FF418AB893CAA732C0B2EB9857E75960E0496D92D0B816072ECE5DE3B4062`，after `469162E21681CECFBA74A11F3F5ADDAF87820FEE878B58EE2FDA91D501510C5E`，bot v9 `4ECF33E8FB0E81388E16D7A42686D1159B84F05EE7610F4F821C97BB53972EE8`，fixture `248598F1D99A6312FA802BB5F3971F6B8ED367F4F30469193E2306A3CA5FEFBD`。
+
+### formal5 首場：100 人分散場景的共同停頓與喝水冷卻
+
+`formal5-spread-world-100-f1ef69b93565` 固定 protocol13 after server／v9 bot／同版 fixture，完成 300 秒暖機＋1200 秒正式測量。18 項資產與 100 人逐物件 DB／WAL／登出核對通過，無資源耗盡、低魔、過重、observer fallback。正式 7 次 potion timeout（暖機 0），因此 basic=false、capacity=fail，批次在本場結束後停止；其餘七格尚未執行。
+
+移動 p95／p99 6.0351／15.5039 ms、max 2111.0233 ms；近戰 10.5097／18.1016 ms、max 1834.2564 ms；攻擊施法 9.0672／449.3997 ms、max 1644.6550 ms（423 個正式樣本）。共有 21 個 actor／操作超標，包含 actor18 warehouse_cycle p99 2576.6 ms。load026 第 14 分鐘 attempted／completed／failed 均為 0，整場 idle110；附近分鐘恢復，沒有該時間段個別事件，因此不能直接歸因為伺服器卡死或某一種閒置原因。
+
+07:45:06.145 UTC 的診斷：input_tick max 2168.1169 ms，內含 InputSystem 2167.5894 ms、packet.InWorld.161 max 1945.8916 ms；同秒 inventory.mutation.total max 7.6628 ms。次秒 input_tick 376.9792 ms、packet161 374.0237 ms，input／world schedule lag 2189.578／2116.4322 ms。這些是巢狀計時，不相加；兩次 input 最大值合計約 2.55 秒。161 可路由商店或倉庫；現有 mutation 指標只涵蓋 ItemRepo，WarehouseRepo.ApplyTransfer 有未計時的同步交易。該時間窗臨時 PostgreSQL 系統日誌沒有 checkpoint／error，尚不足以判定底層 I/O 原因。
+
+慢成功記錄提供三個喝水操作的完整起訖：load021 15:45:04.5157539→06.1452334（1629.4795 ms）、load084 04.8194386→06.1452334（1325.7948 ms）、load025 04.8839000→06.1452334（1261.3334 ms）。收到扣除後，load021／084 下一瓶立刻在 06.1452334 開始，load025 在 06.5542773 開始；三筆新操作的逾時快照都是剛扣除後的數量 23／7／48。handler/item.go 的共用 hasItemDelay 在 UseConsumable 前靜默拒絕，40010 原始 delay_time=500 ms。測試器僅依送出時間＋1 秒排程，晚回覆後立即補送會撞入此冷卻；這條鏈有程式碼與時序支持，七筆歷史逾時仍保持原判定，前次 1.26～1.63 秒慢成功也不扣除。
+
+為下一輪補上 `warehouse.transfer` 的 total、begin、deposit、stack、withdraw、inventory.batch／checkpoint、commit 分段計時；只在既有 loop diagnostics 啟用時收集有界名稱／時間，不含角色／帳號／SQL內容。SQL 順序、context、回滾、原子提交與不確定 COMMIT 的致命處理均保持原樣。`go build ./...`、`go vet ./...`、persist／l1jgo 測試（1.524／2.579 秒）及隔離 PostgreSQL 倉庫往返、經濟恢復、已知回滾與不確定提交回歸（3.104 秒）通過；倉庫測試同時驗證八種分段都有觀測。完整結果彙總已修復啟動失敗空日期處理並重新備份。
