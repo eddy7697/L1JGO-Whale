@@ -1029,25 +1029,11 @@ func (run *worldRun) pickObserver(c *worldClient) *worldClient {
 		return fixed
 	}
 	cx, cy, _ := c.position()
-	c.stateMu.Lock()
-	cm := c.mapID
-	c.stateMu.Unlock()
 	var best *worldClient
 	bestDist := int32(worldObserverMaxDist + 1)
 	for _, other := range run.clients {
-		if other == c || other == nil || other.isDead() {
-			continue
-		}
-		select {
-		case <-other.dispatchDone:
-			continue
-		default:
-		}
-		other.stateMu.Lock()
-		om := other.mapID
-		other.stateMu.Unlock()
-		if om != cm {
-			continue
+		if other == fixed || !run.observerInRange(c, other) {
+			continue // 同一套合格定義：nil／自己／斷線／死亡／不同圖／>15 格都不合格
 		}
 		ox, oy, _ := other.position()
 		if d := chebyshev(cx, cy, ox, oy); d < bestDist {
@@ -1848,10 +1834,7 @@ func (run *worldRun) socialStep(_ context.Context, c *worldClient, st *actorStat
 	// 不送出註定失敗的請求；送出後的錯誤仍由低層 op 照原規則記錄。
 	switch op {
 	case "chat":
-		obs := run.pickObserver(c)
-		if obs != nil && obs.isClosed() {
-			obs = nil
-		}
+		obs := run.pickObserver(c) // 合格定義（含連線中）集中在 observerInRange
 		if obs == nil {
 			run.countPreflight(c, "chat", "no_observer", &run.socialBlocked, &run.socialBlockedWarmup,
 				fmt.Sprintf("pre-send idle：沒有同圖、存活、連線中且 <= %d 格的旁觀者；固定 observer %s", worldObserverMaxDist, run.clients[c.actor.ObserverIndex].whereabouts()))

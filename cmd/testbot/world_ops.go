@@ -696,7 +696,9 @@ func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaite
 
 // observerInRange：observer 存活、同圖且在 15 格內（視野 20 格留餘裕）。
 func (run *worldRun) observerInRange(c, obs *worldClient) bool {
-	if obs.isDead() {
+	// 合格旁觀者的單一定義：存在、不是自己、連線中（dispatcher 未結束）、存活、同圖、<= 15 格。
+	// 所有選 observer 的路徑（固定 observer、替代者、social chat）都走這裡，不再各自補檢查。
+	if obs == nil || obs == c || obs.isClosed() || obs.isDead() {
 		return false
 	}
 	cx, cy, _ := c.position()

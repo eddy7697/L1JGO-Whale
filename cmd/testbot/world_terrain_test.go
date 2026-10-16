@@ -1377,3 +1377,59 @@ func TestWorldSocialPreSendChecksUseServerRanges(t *testing.T) {
 		t.Fatalf("不同地圖的 party 應 pre-send idle: %s %v %v", op, executed, err)
 	}
 }
+
+func TestWorldObserverInRangeRejectsNilSelfClosedAndPicksLiveAlternate(t *testing.T) {
+	m := exampleWorldManifest()
+	run := &worldRun{cfg: &loadConfig{}, m: m}
+	mk := func(i int, x, y int32) *worldClient {
+		c := newTestWorldClient(t, nil)
+		c.actor = &m.Actors[i]
+		c.setPosition(x, y, 0)
+		c.stateMu.Lock()
+		c.mapID = 4
+		c.stateMu.Unlock()
+		return c
+	}
+	a := mk(0, 100, 100)
+	fixed := mk(1, 101, 100) // 固定 observer 就在旁邊，但連線即將關閉
+	third := mk(2, 104, 100) // 同圖、存活、連線中的第三者
+	run.clients = []*worldClient{a, fixed, third, nil}
+	defer close(a.packets) // fixed／third 在測試中途明確關閉
+	// nil 與自己都不合格
+	if run.observerInRange(a, nil) || run.observerInRange(a, a) {
+		t.Fatal("nil／自己不得視為合格旁觀者")
+	}
+	if !run.observerInRange(a, fixed) {
+		t.Fatal("前置：固定 observer 連線中且相鄰應合格")
+	}
+	// 關閉固定 observer 的連線（dispatcher 結束）
+	close(fixed.packets)
+	<-fixed.dispatchDone
+	if run.observerInRange(a, fixed) {
+		t.Fatal("斷線的 observer 不得合格，即使座標仍相鄰")
+	}
+	got := run.pickObserver(a)
+	if got != third {
+		t.Fatalf("固定 observer 斷線時應真正選中同圖近距離的在線第三者，得 %v", got)
+	}
+	if run.alternateObservers.Load() != 1 {
+		t.Fatalf("改選第三者應計 alternate_observer: %d", run.alternateObservers.Load())
+	}
+	// 第三者也斷線 → 沒有合格旁觀者，不得退回斷線的固定 observer
+	close(third.packets)
+	<-third.dispatchDone
+	if got := run.pickObserver(a); got != nil {
+		t.Fatalf("全部斷線時應回 nil，得 %v", got)
+	}
+	// social chat 走同一定義：沒有合格旁觀者 → pre-send idle，不送封包
+	run.events, run.sched, run.schedWarmup, run.actorAchieved, run.detail = newEventLog(10), map[string]*schedStats{}, map[string]*schedStats{}, map[int]int64{}, newDetailStats()
+	run.measure = time.Now().Add(-time.Minute)
+	a.actor = &m.Actors[6] // social，partner／observer index 7
+	run.clients = make([]*worldClient, 8)
+	run.clients[6], run.clients[7] = a, fixed
+	st := run.newActorState(a)
+	op, executed, err := run.socialStep(contextWithTimeout(t), a, st)
+	if op != "chat" || executed || !errors.Is(err, errNoAction) || a.sentTotal.Load() != 0 {
+		t.Fatalf("observer 斷線的 chat 應 pre-send idle: %s %v %v sent=%d", op, executed, err, a.sentTotal.Load())
+	}
+}
