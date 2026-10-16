@@ -122,6 +122,8 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
 - 節奏：移動 ≥ 200ms、近戰 ≥ 1300ms、施法 ≥ 1500ms、藥水 ≥ 1000ms，每連線 ≤ 20 pps（`pace`）。MP 不足記 `resource` 事件並改近戰 30 秒。
 - 資產：所有背包變動（含 warmup、掉落、消耗、商店、手續費）寫入 `<json>.events.ndjson`，報告含 `asset_aggregates`、`asset_checks`、每位 actor 的 `holdings`（背包與倉庫）。
   商店購買以列表價＋戰爭稅 15%＋`npcs[].castle_tax_rate` 核對。PvE 背包超過起始格數＋`loot_cleanup_slack` 時以 C_DESTROY_ITEM 清理超出起始數量的掉落物。
+  購買／補給的精確核對以「基準餘額＋同一鎖下的資產事件序號」判界：只有提交序號大於基準、且已由 msg 143／813 證實的掉落增額才計入預期值；
+  已含在基準裡的掉落（即使時間戳與快照相同）不重算，證據晚到的增額仍歸屬其原提交序號。不以時間戳判界（同一 tick 會重複計入或漏計）。
 - 判定：`ok` 只代表無錯誤／逾時／斷線／溢出／資產不符；`capacity_status` 另要求必要操作 ≥ 20 個量測樣本、SLO（p95/p99）全數達標、
   無資源耗盡、略過 ≤ 5%、閒置 ≤ 25%、每位 actor 活躍，且 warmup ≥ 5 分、量測 ≥ 20 分；不足者為 `incomplete`，不得宣稱通過。
   `uncovered` 列出未設定或無樣本的操作（例如 `shop_sell` 未設定、無傷攻擊佔多數）。

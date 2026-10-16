@@ -1119,7 +1119,7 @@ func TestWorldLootEvidenceMatchesRestockGain(t *testing.T) {
 	if ledger.minusFor("restock", 40308) != 850 || ledger.plusFor("restock", 40308) != 45 || ledger.lootFor("restock", 40308) != 45 {
 		t.Fatalf("帳本 minus/plus/loot 錯誤: %d %d %d", ledger.minusFor("restock", 40308), ledger.plusFor("restock", 40308), ledger.lootFor("restock", 40308))
 	}
-	if c.explainedGainsSince(40308, time.Now().Add(-time.Minute)) != 45 {
+	if c.explainedGainsSince(40308, 0) != 45 {
 		t.Fatal("已證實增額應為 45")
 	}
 }
@@ -1524,7 +1524,7 @@ func TestWorldLootEvidenceRetainsRawMessage(t *testing.T) {
 func TestWorldBalanceSnapshotIsConsistentWithLedger(t *testing.T) {
 	c, _ := newLootTestClient(t)
 	defer close(c.packets)
-	counts, at := c.balanceSnapshot(40308, 40010)
+	counts, seq := c.balanceSnapshot(40308, 40010)
 	if counts[40308] != 1000 || counts[40010] != 0 {
 		t.Fatalf("快照餘額錯誤: %v", counts)
 	}
@@ -1532,12 +1532,12 @@ func TestWorldBalanceSnapshotIsConsistentWithLedger(t *testing.T) {
 	c.packets <- goldCount(90, 1045)
 	c.packets <- lootMsg("金幣 (45)")
 	time.Sleep(30 * time.Millisecond)
-	if c.explainedGainsSince(40308, at) != 45 {
+	if c.explainedGainsSince(40308, seq) != 45 {
 		t.Fatal("快照之後的已證實掉落應被計入")
 	}
-	later := time.Now()
-	if c.explainedGainsSince(40308, later) != 0 {
-		t.Fatal("快照之前的掉落不得計入之後的起算點")
+	_, later := c.balanceSnapshot(40308)
+	if later <= seq || c.explainedGainsSince(40308, later) != 0 {
+		t.Fatalf("快照之前的掉落不得計入之後的起算點: seq %d→%d", seq, later)
 	}
 }
 
@@ -1995,5 +1995,153 @@ func TestWorldManifestBoundNPCIdentityFields(t *testing.T) {
 	}
 	if got.Npcs[0].SpawnID != 1000007 || got.Npcs[0].ObjectID != 200031234 {
 		t.Fatalf("bound NPC identity lost: %+v", got.Npcs[0])
+	}
+}
+
+// ---- 資產快照等時邊界（load301 21:37:01.951 restock timeout：基準已含 +45，同時間戳再算一次）----
+
+// forceMatchedGainAtSnapshot 模擬 Windows 時鐘粗粒度：已配對掉落的時間戳與快照時間戳相同（同一 tick）。
+// 舊實作以 time.Now() 判界（!At.Before(since)），同時戳的掉落會被重複計入。
+func forceMatchedGainAtSnapshot(c *worldClient, itemID int32, at time.Time) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	for i := range c.lootMatched {
+		if c.lootMatched[i].ItemID == itemID {
+			c.lootMatched[i].At = at
+		}
+	}
+}
+
+// 已含在快照基準中、但時間戳與快照相同的掉落，不得再計入快照後的已證實增額（否則購買精確核對永遠差 45 而逾時）。
+func TestWorldExplainedGainsExcludeLootAlreadyInSnapshotWithEqualTimestamp(t *testing.T) {
+	c, _ := newLootTestClient(t)
+	defer close(c.packets)
+	c.setOp("restock")
+	c.packets <- goldCount(90, 1045)
+	c.packets <- lootMsg("金幣 (45)")
+	time.Sleep(30 * time.Millisecond)
+	counts, baseline := c.balanceSnapshot(40308)
+	if counts[40308] != 1045 {
+		t.Fatalf("快照基準應已含 +45: %v", counts)
+	}
+	forceMatchedGainAtSnapshot(c, 40308, time.Now()) // 時間戳不早於快照，仍不得計入（以序號判界）
+	if got := c.explainedGainsSince(40308, baseline); got != 0 {
+		t.Fatalf("已含於基準的同時戳掉落不得重複計入: got %d", got)
+	}
+}
+
+// 快照之後才到、但時間戳與快照相同的真掉落，必須計入（不能只把 !Before 改成 After）。
+func TestWorldExplainedGainsIncludeLootAfterSnapshotWithEqualTimestamp(t *testing.T) {
+	c, _ := newLootTestClient(t)
+	defer close(c.packets)
+	snapAt := time.Now()
+	counts, baseline := c.balanceSnapshot(40308)
+	if counts[40308] != 1000 {
+		t.Fatalf("快照基準錯誤: %v", counts)
+	}
+	c.setOp("restock")
+	c.packets <- goldCount(90, 1045)
+	c.packets <- lootMsg("金幣 (45)")
+	time.Sleep(30 * time.Millisecond)
+	forceMatchedGainAtSnapshot(c, 40308, snapAt) // 時間戳與快照相同甚至更早，仍必須計入（以序號判界）
+	if got := c.explainedGainsSince(40308, baseline); got != 45 {
+		t.Fatalf("快照後的同時戳真掉落必須計入: got %d", got)
+	}
+}
+
+// 增額在快照前已入帳（基準已含），msg 143 在快照後才到並配對：配對保留增額自身的提交序，不得計入快照後。
+func TestWorldExplainedGainsKeepCommitOrderWhenMessageMatchesAfterSnapshot(t *testing.T) {
+	c, _ := newLootTestClient(t)
+	defer close(c.packets)
+	c.setOp("restock")
+	c.packets <- goldCount(90, 1045) // 增額先到，等待證據
+	time.Sleep(30 * time.Millisecond)
+	counts, baseline := c.balanceSnapshot(40308)
+	if counts[40308] != 1045 {
+		t.Fatalf("快照基準應已含 +45: %v", counts)
+	}
+	c.packets <- lootMsg("金幣 (45)") // 證據在快照後才到
+	time.Sleep(30 * time.Millisecond)
+	if gains, loot := c.flushLootMatching(); gains != 0 || loot != 0 {
+		t.Fatalf("延遲到達的 msg 143 仍應配對: unmatchedGains=%d unmatchedLoot=%d", gains, loot)
+	}
+	if got := c.explainedGainsSince(40308, baseline); got != 0 {
+		t.Fatalf("快照前已含的增額即使快照後才配到證據也不得計入: got %d", got)
+	}
+	// 而快照後的新增額仍正常計入
+	c.packets <- goldCount(90, 1090)
+	c.packets <- lootMsg("金幣 (45)")
+	time.Sleep(30 * time.Millisecond)
+	if got := c.explainedGainsSince(40308, baseline); got != 45 {
+		t.Fatalf("快照後的新掉落應計入: got %d", got)
+	}
+}
+
+// 端到端：補給購買前，一筆已證實掉落 +45 已入帳（基準 1045），其時間戳不早於購買快照（同 tick）。
+// 舊實作把 45 再算一次，預期金幣 1005 對實際 960 永遠不符而逾時（load301 的失敗型態）；正確行為是精確通過。
+func TestWorldPurchaseExactAfterLootAlreadyCountedInBaseline(t *testing.T) {
+	m := exampleWorldManifest()
+	run := &worldRun{cfg: &loadConfig{OpTimeout: 500 * time.Millisecond}, m: m, events: newEventLog(20), sched: map[string]*schedStats{}, actorAchieved: map[int]int64{},
+		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, detail: newDetailStats(), neutralByOp: map[string]*neutralCounts{}}
+	run.names = newItemNameIndex()
+	run.names.add(40308, "金幣")
+	run.names.add(40010, "治癒藥水")
+	c := newPipedWorldClient(t, run, &m.Actors[4])
+	defer close(c.packets)
+	c.names = run.names
+	c.acquisitions = run.acquisitionSet()
+	ledger, _ := newAssetLedgerWorld("", func(time.Time) bool { return true })
+	c.ledger = ledger
+	c.packets <- buildRaw(opAddItem, func(w *packet.Writer) {
+		w.WriteD(90)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteH(1)
+		w.WriteC(1)
+		w.WriteD(1000)
+		w.WriteC(0)
+		w.WriteS("金幣 (1000)")
+	})
+	c.packets <- buildRaw(opAddItem, func(w *packet.Writer) {
+		w.WriteD(70)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteH(2)
+		w.WriteC(1)
+		w.WriteD(10)
+		w.WriteC(0)
+		w.WriteS("治癒藥水 (10)")
+	})
+	time.Sleep(20 * time.Millisecond)
+	c.stateMu.Lock()
+	c.pendingGains, c.lootCredits, c.unmatchedGains = nil, nil, 0
+	c.stateMu.Unlock()
+	// 購買前的已證實掉落：+45 與 msg 143 同到，基準成為 1045
+	c.setOp("restock")
+	c.packets <- goldCount(90, 1045)
+	c.packets <- lootMsg("金幣 (45)")
+	time.Sleep(30 * time.Millisecond)
+	if c.committedCount(40308) != 1045 {
+		t.Fatalf("基準應為 1045: %d", c.committedCount(40308))
+	}
+	// 模擬同 tick：掉落時間戳不早於稍後取的購買快照（Windows 時鐘粒度下 At == snapshot）
+	forceMatchedGainAtSnapshot(c, 40308, time.Now().Add(time.Hour))
+	st := &shopState{npcObjID: 4242, opened: true}
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		c.packets <- sellListPacket(4242)
+		time.Sleep(40 * time.Millisecond)
+		// 購買 2 瓶：扣 74 + 戰爭稅 11 = 85 → 960；藥水 +2 → 12
+		c.packets <- goldCount(90, 960)
+		c.packets <- potionCount(70, 12)
+	}()
+	defer c.setOp("idle")
+	if err := run.opShopBuyQty(c, st, 0, 2); err != nil {
+		t.Fatalf("基準已含掉落時購買精確核對應成立（金幣 1045−85=960、藥水 +2）: %v", err)
+	}
+	if c.committedCount(40308) != 960 || c.committedCount(40010) != 12 {
+		t.Fatalf("購買後餘額: 金幣 %d 藥水 %d", c.committedCount(40308), c.committedCount(40010))
 	}
 }
