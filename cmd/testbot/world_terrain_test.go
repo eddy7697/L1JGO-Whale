@@ -795,7 +795,7 @@ func TestWorldDropPickupIgnoresNeighbourGroundBeforeOwnDecrement(t *testing.T) {
 	go func() {
 		time.Sleep(30 * time.Millisecond)
 		c.packets <- groundItemPacket(9002, 32020, 32020, "治癒藥水") // 鄰人 load088 的那瓶
-		c.packets <- itemCountPacket(20, 59, "治癒藥水 (59)")       // 自己的扣除證據
+		c.packets <- itemCountPacket(20, 59, "治癒藥水 (59)")         // 自己的扣除證據
 		c.packets <- groundItemPacket(9001, 32020, 32020, "治癒藥水") // 自己的那瓶
 		time.Sleep(60 * time.Millisecond)
 		// 只回應對 9001 的撿取
