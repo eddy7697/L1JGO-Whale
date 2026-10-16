@@ -572,6 +572,29 @@ func (c *worldClient) attackerCount(window time.Duration) int {
 }
 
 // objectPos 回傳可見物件座標（存在且未死亡時 ok=true）。
+// objectInfo 回傳可見物件的觀測座標與 gfx（不看死亡狀態；供 NPC 目標驗證）。
+func (c *worldClient) objectInfo(id int32) (x, y int32, gfx uint16, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	obj, found := c.objects[id]
+	if !found {
+		return 0, 0, 0, false
+	}
+	return obj.X, obj.Y, obj.Gfx, true
+}
+
+// objectAtExact 在可見物件中找 gfx 相同且座標精確等於 (x,y) 的非自身物件；找不到回 0。
+func (c *worldClient) objectAtExact(gfx uint16, x, y int32) int32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, obj := range c.objects {
+		if id != c.charID && obj.Gfx == gfx && obj.X == x && obj.Y == y {
+			return id
+		}
+	}
+	return 0
+}
+
 func (c *worldClient) objectPos(id int32) (x, y int32, ok bool) {
 	if c.npcDead(id) {
 		return 0, 0, false

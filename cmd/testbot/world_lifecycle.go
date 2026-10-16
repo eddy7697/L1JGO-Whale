@@ -249,6 +249,22 @@ func (run *worldRun) restockPotions(c *worldClient, st *actorState) (op string, 
 		}
 		st.restock = &shopState{npcObjID: id}
 	}
+	// 送出前以即時狀態驗證快取的 objectID（同圖／可見／gfx／對物件觀測座標 <= 5 格）：
+	// manifest 座標檢查過但快取的是別的商人、或 S_WORLD 後物件表已重建時，不對過期 objID 送 buy 造成假逾時。
+	if verr := run.verifyNpcTarget(c, st.restock, npc); verr != nil {
+		run.countPreflight(c, "restock", "npc_stale", &run.npcStale, &run.npcStaleWarmup,
+			fmt.Sprintf("補給前驗證失敗，重新解析商人：%v", verr))
+		st.restock = nil
+		id, rerr := run.resolveNpc(c, npc)
+		if rerr != nil {
+			return "restock", true, errNoAction // 不送封包；下一槽再試
+		}
+		st.restock = &shopState{npcObjID: id}
+		if verr := run.verifyNpcTarget(c, st.restock, npc); verr != nil {
+			st.restock = nil
+			return "restock", true, errNoAction
+		}
+	}
 	if c.weightPercent() >= weightCleanupPercent {
 		run.warnResource(c, &st.restockWarned, "restock", fmt.Sprintf("負重 %d%% 無法補給藥水", c.weightPercent()))
 		return "restock", true, errNoAction

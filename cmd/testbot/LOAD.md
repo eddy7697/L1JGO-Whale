@@ -75,6 +75,8 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
   分別記 `los_preflight_blocked`／`step_preflight_blocked`（另列暖機數）。伺服器仍拒絕的施法照舊計 rejected 並留 `rejected_detail`
   （座標＋本地 LOS）。有給 root 但 manifest 用到的任何地圖缺 yaml 或 tile 檔、出生點不在 tile 範圍 → 啟動即失敗（不靜默退回）。
   未給 root 時由伺服器裁決（原行為），但 observer 範圍與回彈遮罩規則仍生效。
+- NPC 解析：商人／倉庫 NPC 以 manifest 的 gfx＋精確座標在視野中解析（不再取「最近同 gfx」）；補給送 buy 前以即時狀態驗證快取 objectID
+  （同圖、仍可見、gfx 相同、對物件觀測座標 X／Y 各 ≤ 5，即伺服器 `HandleNpcAction` 規則），失效就重新解析並記 `npc_stale`，不對過期 objID 送出。
 - 排程：`scheduled_at` 時間軸獨立於操作完成時間；前一操作過長時略過槽位而不追趕，報告 `schedule.<role>` 的 offered／achieved／missed／idle 與 `lag.<op>`。
 - 節奏：移動 ≥ 200ms、近戰 ≥ 1300ms、施法 ≥ 1500ms、藥水 ≥ 1000ms，每連線 ≤ 20 pps（`pace`）。MP 不足記 `resource` 事件並改近戰 30 秒。
 - 資產：所有背包變動（含 warmup、掉落、消耗、商店、手續費）寫入 `<json>.events.ndjson`，報告含 `asset_aggregates`、`asset_checks`、每位 actor 的 `holdings`（背包與倉庫）。

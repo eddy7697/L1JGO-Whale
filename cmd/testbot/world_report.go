@@ -140,6 +140,9 @@ type worldTotals struct {
 	// 不避開目標、不計 stale_target，純粹是 idle 的歸因（計入 idle 門檻，不另放寬）。
 	NoReachableTarget       int64 `json:"no_reachable_target"`
 	NoReachableTargetWarmup int64 `json:"no_reachable_target_warmup"`
+	// NpcStale：補給送出前驗證到快取的 NPC objectID 失效（不同圖／不在視野／即時距離 > 5）而重新解析的次數；沒送封包。
+	NpcStale       int64 `json:"npc_stale"`
+	NpcStaleWarmup int64 `json:"npc_stale_warmup"`
 }
 
 func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {

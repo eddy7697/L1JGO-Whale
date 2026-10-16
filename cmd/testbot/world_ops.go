@@ -971,12 +971,47 @@ type shopState struct {
 	opened   bool
 }
 
-// resolveNpc 以 gfx 在視野中找 NPC objectID。
+// resolveNpc 以 manifest 的 gfx＋精確座標在視野中找 NPC objectID。
+// fixture 放置的商人／倉庫 NPC 是靜態的，而熱點佈局同 gfx 商人每 3 格一個：
+// 「最近的同 gfx」（且舊實作的距離是以上一次自身 PutObject 落點算的，不是目前位置）會拿到別人的商人，
+// 之後對它送 buy 會因伺服器 HandleNpcAction 的 5 格規則被靜默丟棄而逾時。找不到就回錯誤，不退回最近者猜測。
 func (run *worldRun) resolveNpc(c *worldClient, npc worldNpc) (int32, error) {
-	if id := c.nearestNpcByGfx(npc.GfxID); id != 0 {
+	if id := c.objectAtExact(npc.GfxID, npc.X, npc.Y); id != 0 {
 		return id, nil
 	}
-	return 0, fmt.Errorf("%s 視野內找不到 gfx=%d 的 NPC %d", c.label, npc.GfxID, npc.NpcID)
+	return 0, fmt.Errorf("%s 視野內 (%d,%d) 找不到 gfx=%d 的 NPC %d", c.label, npc.X, npc.Y, npc.GfxID, npc.NpcID)
+}
+
+// errNpcStale：快取的 NPC objectID 已不可用（不同圖／不在視野／gfx 不符／即時距離超過 5 格）；沒有送出任何封包。
+var errNpcStale = errors.New("NPC 對話目標失效")
+
+// verifyNpcTarget 在送出 NPC 動作前以即時狀態驗證快取 objectID：同圖、仍在可見物件表、gfx 相同、
+// 以「物件觀測座標」對「自身目前座標」X／Y 各 <= 5（伺服器 HandleNpcAction 的規則，超過即靜默丟棄）。
+func (run *worldRun) verifyNpcTarget(c *worldClient, st *shopState, npc worldNpc) error {
+	if cm := c.currentMap(); cm != npc.MapID {
+		return fmt.Errorf("%w: 目前地圖 %d ≠ NPC 地圖 %d", errNpcStale, cm, npc.MapID)
+	}
+	ox, oy, gfx, ok := c.objectInfo(st.npcObjID)
+	if !ok {
+		return fmt.Errorf("%w: objID %d 不在視野", errNpcStale, st.npcObjID)
+	}
+	if gfx != npc.GfxID {
+		return fmt.Errorf("%w: objID %d gfx=%d ≠ %d", errNpcStale, st.npcObjID, gfx, npc.GfxID)
+	}
+	px, py, _ := c.position()
+	if abs32(px-ox) > npcActionRange || abs32(py-oy) > npcActionRange {
+		return fmt.Errorf("%w: objID %d 位於 (%d,%d)，自身 (%d,%d) 超過 %d 格", errNpcStale, st.npcObjID, ox, oy, px, py, npcActionRange)
+	}
+	return nil
+}
+
+// npcTargetDiag 把 NPC objectID／觀測座標／自身座標／地圖串成逾時診斷。
+func (c *worldClient) npcTargetDiag(objID int32) string {
+	px, py, _ := c.position()
+	if ox, oy, gfx, ok := c.objectInfo(objID); ok {
+		return fmt.Sprintf("（npc objID %d gfx=%d 於 (%d,%d)，自身 (%d,%d) map %d）", objID, gfx, ox, oy, px, py, c.currentMap())
+	}
+	return fmt.Sprintf("（npc objID %d 不在視野，自身 (%d,%d) map %d）", objID, px, py, c.currentMap())
 }
 
 // openNpc 首次對話取得 S_HYPERTEXT。
@@ -990,7 +1025,7 @@ func (run *worldRun) openNpc(c *worldClient, st *shopState) error {
 		return err
 	}
 	if _, err := c.wait(w, run.cfg.OpTimeout); err != nil {
-		return fmt.Errorf("等待 NPC 對話: %w", err)
+		return fmt.Errorf("等待 NPC 對話: %w%s", err, c.npcTargetDiag(st.npcObjID))
 	}
 	st.opened = true
 	return nil
@@ -1049,7 +1084,7 @@ func (run *worldRun) opShopBuyQty(c *worldClient, st *shopState, castleTaxRate i
 	}
 	rp, err := c.wait(list, run.cfg.OpTimeout)
 	if err != nil {
-		return fmt.Errorf("等待商店清單: %w%s", err, c.recentMessages())
+		return fmt.Errorf("等待商店清單: %w%s%s", err, c.npcTargetDiag(st.npcObjID), c.recentMessages())
 	}
 	_, rows := parseSellList(rp)
 	want := run.names.nameOf(it.ShopBuy)

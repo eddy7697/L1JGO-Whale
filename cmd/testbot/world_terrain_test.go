@@ -579,3 +579,123 @@ func TestWorldPveChaseBeyondOldHomeRadiusWhenObserverNear(t *testing.T) {
 		t.Fatalf("應解除鎖定且不避開、記 no_reachable_target: target=%d avoid=%v n=%d", st.targetID, st.avoidTargets, run.noReachableTarget.Load())
 	}
 }
+
+// restockTestRun：PvE actor 的補給情境（藥水 5 瓶低於門檻、金幣充足），商人 A 在 manifest 座標、B 為鄰近同 gfx 商人。
+func restockTestRun(t *testing.T) (*worldRun, *worldClient, *actorState, worldNpc) {
+	t.Helper()
+	m := exampleWorldManifest()
+	m.Items.RestockBelow, m.Items.RestockTo, m.Items.RestockBatch = 20, 60, 20
+	a := &m.Actors[0]
+	a.ShopNpc = 0 // npcs[0] merchant gfx 118 at (32030,32040)
+	run := &worldRun{cfg: &loadConfig{OpTimeout: 300 * time.Millisecond}, m: m, events: newEventLog(50), sched: map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}, actorAchieved: map[int]int64{},
+		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, rejectedLag: map[string]*opMetrics{}, detail: newDetailStats(),
+		neutralByOp: map[string]*neutralCounts{}, neutralWarmupByOp: map[string]*neutralCounts{}}
+	run.measure = time.Now().Add(-time.Minute)
+	c := newPipedWorldClient(t, run, a)
+	run.names = c.names
+	run.clients = []*worldClient{c}
+	addStack := func(objID int32, count int32, name string) {
+		c.packets <- buildRaw(opAddItem, func(w *packet.Writer) {
+			w.WriteD(objID)
+			w.WriteH(0)
+			w.WriteC(0)
+			w.WriteC(0)
+			w.WriteH(1)
+			w.WriteC(1)
+			w.WriteD(count)
+			w.WriteC(0)
+			w.WriteS(name)
+		})
+	}
+	addStack(70, 5, "治癒藥水 (5)")
+	addStack(72, 100000, "金幣 (100000)")
+	time.Sleep(20 * time.Millisecond)
+	c.mu.Lock()
+	c.objects[4242] = seenObject{X: 32030, Y: 32040, Gfx: 118, Name: "$1732"} // A：manifest 座標
+	c.objects[4343] = seenObject{X: 32036, Y: 32040, Gfx: 118, Name: "$1732"} // B：鄰近同 gfx 商人
+	c.mu.Unlock()
+	return run, c, run.newActorState(c), m.Npcs[0]
+}
+
+func TestWorldResolveNpcUsesExactManifestCoordinates(t *testing.T) {
+	run, c, _, npc := restockTestRun(t)
+	defer close(c.packets)
+	// 舊實作的「最近」是以上一次自身 PutObject 落點（b.x/b.y）算的；把它放到 B 旁邊重現歧義
+	c.botClient.x, c.botClient.y = 32036, 32041
+	if id := c.nearestNpcByGfx(118); id != 4343 {
+		t.Fatalf("前置：最近同 gfx 應是 B=4343，得 %d", id)
+	}
+	id, err := run.resolveNpc(c, npc)
+	if err != nil || id != 4242 {
+		t.Fatalf("應以 manifest 座標精確解析到 A=4242: %d %v", id, err)
+	}
+	// 座標不符就不猜
+	npc.X = 32031
+	if _, err := run.resolveNpc(c, npc); err == nil {
+		t.Fatal("座標不符時不得退回最近者")
+	}
+}
+
+func TestWorldRestockRevalidatesCachedNpcBeforeBuy(t *testing.T) {
+	// 快取的是 B（4343）；bot 站在 (32030,32038)：對 manifest 商人 A 的 y 差 2（可補給），對 B 的 x 差 6 > 5（伺服器會靜默丟棄）
+	run, c, st, npc := restockTestRun(t)
+	defer close(c.packets)
+	c.setPosition(32030, 32038, 0)
+	st.restock = &shopState{npcObjID: 4343, opened: true}
+	op, done, err := run.restockPotions(c, st)
+	if op != "restock" || !done {
+		t.Fatalf("應進入補給: %s %v %v", op, done, err)
+	}
+	// 送出前驗證失敗 → 重新解析成 A，之後才對 A 開對話（清單不會來，逾時屬預期；重點是目標已切換且沒對 B 送出）
+	if st.restock == nil || st.restock.npcObjID != 4242 || st.restock.opened {
+		t.Fatalf("應重新解析成 A 並重開對話: %+v", st.restock)
+	}
+	if run.npcStale.Load() != 1 {
+		t.Fatalf("應記一次 npc_stale: %d", run.npcStale.Load())
+	}
+	if err == nil || !strings.Contains(err.Error(), "4242") {
+		t.Fatalf("對話逾時診斷應含實際目標 objID: %v", err)
+	}
+	evs, _ := run.events.snapshot()
+	var stale bool
+	for _, e := range evs {
+		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "objID 4343") && strings.Contains(e.Detail, "超過 5 格") {
+			stale = true
+		}
+	}
+	if !stale {
+		t.Fatalf("應留下含 objID 與座標的 npc_stale 事件: %+v", evs)
+	}
+	_ = npc
+}
+
+func TestWorldRestockStaleNpcNotVisibleIsIdleNotTimeout(t *testing.T) {
+	// S_WORLD 後物件表清空：快取 objID 不在視野、A 也尚未重建 → 不送封包、errNoAction，不產生逾時
+	run, c, st, _ := restockTestRun(t)
+	defer close(c.packets)
+	c.setPosition(32030, 32038, 0)
+	st.restock = &shopState{npcObjID: 4343, opened: true}
+	c.mu.Lock()
+	delete(c.objects, 4242)
+	delete(c.objects, 4343)
+	c.mu.Unlock()
+	sent := c.sentTotal.Load()
+	op, done, err := run.restockPotions(c, st)
+	if op != "restock" || !done || !errors.Is(err, errNoAction) || c.sentTotal.Load() != sent || st.restock != nil {
+		t.Fatalf("商人不在視野應無動作且不送封包: %s %v %v sent=%d restock=%v", op, done, err, c.sentTotal.Load()-sent, st.restock)
+	}
+	// 地圖不同（同座標）：同樣不送
+	run2, c2, st2, _ := restockTestRun(t)
+	defer close(c2.packets)
+	c2.setPosition(32030, 32038, 0)
+	c2.stateMu.Lock()
+	c2.mapID = 5
+	c2.stateMu.Unlock()
+	st2.restock = &shopState{npcObjID: 4242, opened: true}
+	sent = c2.sentTotal.Load()
+	// manifest 座標檢查先以地圖不同觸發回家流程（既有行為）；若 bot 無卷軸則記資源事件，兩者都不得送 buy
+	op, done, _ = run2.restockPotions(c2, st2)
+	if op != "restock" || !done || c2.sentTotal.Load() != sent {
+		t.Fatalf("地圖不同不得送 buy: %s %v sent=%d", op, done, c2.sentTotal.Load()-sent)
+	}
+}

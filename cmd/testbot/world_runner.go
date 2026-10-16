@@ -78,6 +78,8 @@ type worldRun struct {
 	stepBlockedWarmup          atomic.Int64              // 暖機期同上
 	noReachableTarget          atomic.Int64              // 量測期：有活怪可見但全部超出 observer 追怪範圍而 idle 的槽（不避開、不計 stale）
 	noReachableTargetWarmup    atomic.Int64              // 暖機期同上
+	npcStale                   atomic.Int64              // 量測期：補給前驗證到快取 NPC objID 失效而重新解析的次數（未送封包）
+	npcStaleWarmup             atomic.Int64              // 暖機期同上
 	preflightEvents            atomic.Int64              // 量測期預檢診斷額度
 	preflightEventsWarmup      atomic.Int64              // 暖機期預檢診斷額度
 	rejectedDetailEvents       atomic.Int64              // 量測期拒絕座標診斷額度，獨立於預檢
@@ -1961,6 +1963,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		LOSPreflightBlocked: run.losBlocked.Load(), LOSPreflightBlockedWarmup: run.losBlockedWarmup.Load(),
 		StepPreflightBlocked: run.stepBlocked.Load(), StepPreflightBlockedWarmup: run.stepBlockedWarmup.Load(),
 		NoReachableTarget: run.noReachableTarget.Load(), NoReachableTargetWarmup: run.noReachableTargetWarmup.Load(),
+		NpcStale: run.npcStale.Load(), NpcStaleWarmup: run.npcStaleWarmup.Load(),
 	}
 	run.metricsMu.Lock()
 	for name, m := range run.rejectedLag {
