@@ -73,6 +73,7 @@ type worldClient struct {
 	weight242            byte                // 伺服器負重條（0..242），來自 S_OwnCharStatus 與 S_PacketBox(10)
 	attackers            map[int32]time.Time // 最近攻擊自己的 NPC → 最後一次 S_ATTACK 時間
 	hpIncreaseSeq        int64               // S_HIT_POINT 數值高於前一值的次數
+	potionAckAt          time.Time           // 上一次喝水的成功證據（該堆疊數量更新／移除）到達時間；失敗不記
 
 	// 掉落證據：正向背包變動若不是已知取得操作（購買／撿取／領出／交易／賣出），必須與
 	// msg 143（本人撿獲）或 msg 813（隊伍分配且 playerName 為自己）解析出的物品／數量配對。
@@ -686,6 +687,25 @@ func absDuration(d time.Duration) time.Duration {
 }
 
 // hpIncreases 回傳累計的 HP 上升事件序號。
+// potionAck 回傳上一次喝水成功證據的到達時間（零值＝尚無）。
+func (c *worldClient) potionAck() time.Time {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.potionAckAt
+}
+
+func (c *worldClient) markPotionAck() {
+	c.stateMu.Lock()
+	c.potionAckAt = time.Now()
+	c.stateMu.Unlock()
+}
+
+func (c *worldClient) setPotionAckForTest(at time.Time) {
+	c.stateMu.Lock()
+	c.potionAckAt = at
+	c.stateMu.Unlock()
+}
+
 func (c *worldClient) hpIncreases() int64 {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()

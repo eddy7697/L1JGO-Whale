@@ -2049,3 +2049,115 @@ func TestWorldManaTrackerStartsFromMPAtRegistration(t *testing.T) {
 		t.Fatalf("治療：回魔先套用後的扣魔應受理: %v", err)
 	}
 }
+
+// 喝水節奏：伺服器對治癒藥水有 500ms 使用延遲（etcitem 40010 delay_id 2 / delay_time 500；handler/item.go hasItemDelay
+// 在 UseConsumable 前靜默 return），延遲以伺服器「處理」時間起算。bot 原本只以「上次送出＋1s」節奏；若上一瓶因伺服器停頓
+// 延後 2 秒才被處理並回覆，1s 早已過去，下一瓶立刻送出就撞進冷卻而被靜默拒絕 → 真逾時。
+// 修正：not-before = max(上次送出＋interval, 上次成功證據＋delay＋1ms)；正常 30ms 回覆時 1s 間隔仍是主導，不降速。
+func TestWorldPotionPaceHonoursServerDelayAfterLateAck(t *testing.T) {
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	ctx := contextWithTimeout(t)
+	// 1. 正常：上次送出 970ms 前、ack 在送出後 30ms → 只等到 send+1s（約 30ms），不是 ack+501ms
+	now := time.Now()
+	st.lastPotion = now.Add(-970 * time.Millisecond)
+	c.setPotionAckForTest(now.Add(-940 * time.Millisecond))
+	started := time.Now()
+	if !run.pacePotion(ctx, st, c) {
+		t.Fatal("pace 應成功")
+	}
+	if el := time.Since(started); el > 200*time.Millisecond {
+		t.Fatalf("正常 ack 不得額外降速: 等了 %v", el)
+	}
+	// 2. 延遲 ack：上次送出 2s 前（1s 間隔早已過），ack 在 100ms 前 → 必須等到 ack+501ms（約 400ms）
+	now = time.Now()
+	st.lastPotion = now.Add(-2 * time.Second)
+	c.setPotionAckForTest(now.Add(-100 * time.Millisecond))
+	started = time.Now()
+	if !run.pacePotion(ctx, st, c) {
+		t.Fatal("pace 應成功")
+	}
+	if el := time.Since(started); el < 395*time.Millisecond || el > 700*time.Millisecond {
+		t.Fatalf("延遲 ack 後下一瓶須等到 ack+501ms: 等了 %v", el)
+	}
+	if time.Since(st.lastPotion) > 50*time.Millisecond {
+		t.Fatalf("lastPotion 應更新為本次送出時間: %v", st.lastPotion)
+	}
+	// 3. 無 ack 記錄（從未成功）：只看送出間隔
+	st.lastPotion = time.Now().Add(-2 * time.Second)
+	c.setPotionAckForTest(time.Time{})
+	started = time.Now()
+	run.pacePotion(ctx, st, c)
+	if el := time.Since(started); el > 50*time.Millisecond {
+		t.Fatalf("沒有 ack 記錄不得等待: %v", el)
+	}
+	// 4. 等待可取消
+	cctx, cancel := context.WithCancel(context.Background())
+	st.lastPotion = time.Now().Add(-2 * time.Second)
+	c.setPotionAckForTest(time.Now())
+	go func() { time.Sleep(20 * time.Millisecond); cancel() }()
+	started = time.Now()
+	if run.pacePotion(cctx, st, c) || time.Since(started) > 300*time.Millisecond {
+		t.Fatalf("取消 ctx 應立刻回 false: %v", time.Since(started))
+	}
+}
+
+// opPotion 的 ack 只在成功證據到達時記錄：延遲 150ms 的回覆 → latency 含該延遲、ack≈回覆時間；真逾時不記 ack、不改判。
+func TestWorldOpPotionRecordsAckOnlyOnEvidence(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	if !c.potionAck().IsZero() {
+		t.Fatal("前置：尚無 ack")
+	}
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		c.packets <- worldItemCountPacket(20, 59, "治癒藥水 (59)")
+	}()
+	started := time.Now()
+	if err := run.opPotion(c); err != nil {
+		t.Fatalf("喝水應成功: %v", err)
+	}
+	lat := time.Since(started)
+	if lat < 140*time.Millisecond {
+		t.Fatalf("latency 必須如實含伺服器延遲: %v", lat)
+	}
+	ack := c.potionAck()
+	if ack.IsZero() || ack.Sub(started) < 140*time.Millisecond {
+		t.Fatalf("ack 應為證據到達時間，不是送出時間: %v (started+%v)", ack, ack.Sub(started))
+	}
+	// 真逾時：無回覆 → errTimeout，ack 不變
+	before := c.potionAck()
+	if err := run.opPotion(c); !errors.Is(err, errTimeout) {
+		t.Fatalf("無回覆應為真逾時: %v", err)
+	}
+	if !c.potionAck().Equal(before) {
+		t.Fatal("失敗不得偽造 ack")
+	}
+}
+
+// manifest pace.potion_delay_ms：省略 → 500；明示保留；未知欄位仍拒絕
+func TestWorldManifestPotionDelayDefault(t *testing.T) {
+	m := exampleWorldManifest()
+	m.Pace.PotionDelayMS = 0
+	loaded, err := loadWorldManifest(writeManifest(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Pace.PotionDelayMS != 500 {
+		t.Fatalf("省略 potion_delay_ms 應預設 500: %d", loaded.Pace.PotionDelayMS)
+	}
+	m.Pace.PotionDelayMS = 700
+	loaded, err = loadWorldManifest(writeManifest(t, m))
+	if err != nil || loaded.Pace.PotionDelayMS != 700 {
+		t.Fatalf("明示值應保留: %d %v", loaded.Pace.PotionDelayMS, err)
+	}
+	path := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(path, []byte(`{"schema_version":1,"actors":[],"pace":{"potion_delay_m":500}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadWorldManifest(path); err == nil || !strings.Contains(err.Error(), "unknown") {
+		t.Fatalf("pace 內未知欄位仍應拒絕: %v", err)
+	}
+}

@@ -156,7 +156,7 @@ func (run *worldRun) recoverHP(ctx context.Context, c *worldClient, st *actorSta
 			st.needsHealRecovery = false
 			return op, acted, lastErr
 		}
-		if !st.pace(ctx, &st.lastPotion, time.Duration(pace.PotionIntervalMS)*time.Millisecond) {
+		if !run.pacePotion(ctx, st, c) {
 			return op, acted, lastErr
 		}
 		c.setOp("potion")
