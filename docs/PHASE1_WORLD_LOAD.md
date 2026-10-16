@@ -292,3 +292,19 @@ load883 與 load162 的施法都在 14:38:51 開始，未等到第一階段 MP �
 ### protocol12 啟動整合檢查
 
 `protocol12-before-hotspot-world-1000-fab90f27e41c` 的快照與 450 個服務 NPC 綁定成功，但 bot 嚴格 JSON 解碼拒絕新 `spawn_id` 欄位，負載尚未登入／開始；保留完整啟動證據，不作效能或資產損失結論。新增可選 `SpawnID` metadata 欄位及 strict-decoder 回歸測試，仍以 `ObjectID` 做實際目標驗證、仍拒絕其他未知欄位。正式重跑改用新標籤與 v9 bot，兩版 server／fixture 不變。
+
+### protocol13：首輪完整有效的熱點前後短對照
+
+兩端共用 bot `c3ac2f5`（v9）、fixture `7006227`，以及相同的啟動 NPC 綁定；450 個服務 NPC 全部 active，本次兩端均沒有碰撞移位。before 為 `cfdcafa` 的六個效能相關檔案 overlay 加上相同的啟動診斷；after 為 `0b9a8c4` 的效能修正加相同診斷，CPU profiling 均關閉。每端 1000 人、30% 熱點、60 秒暖機＋約 363／364 秒測量。這是單輪短測，不能代替正式容量或重複驗證。
+
+| 操作 | before p95／p99 ms | after p95／p99 ms | p95 降低 |
+|---|---:|---:|---:|
+| 移動 | 115.6123／155.5197 | 85.7090／121.0255 | 25.9% |
+| 近戰 | 121.5287／154.1266 | 94.8749／124.3083 | 21.9% |
+| 攻擊施法 | 133.1182／174.0149 | 102.0172／140.3486 | 23.4% |
+
+兩端暖機／正式操作均無 error／timeout，18 項資產及 1000 人逐物件資料庫／WAL／登出核對全數通過；沒有資源耗盡、低魔、過重或 observer fallback。after 2 次 rejected 均在暖機。兩端完成的正式移動恰好同為 268,097 次（before 739.27/s、after 736.85/s），故不能將降低延遲說成吞吐提升。before／after 正式區間 server CPU 為 210.89%／211.29%（單核心=100%），bot CPU 為 99.02%／107.02%，server 峰值工作集 425.23／472.95 MiB；本輪沒有證明 CPU 或記憶體降低。
+
+before 尚有 1827 個 actor／操作 SLO 違反；after 減為 1543，但仍有 load381 第 2 分鐘沒有任何 completed，且多項全體延遲超標。因此兩端 `capacity_status=incomplete`（時間不足），after 亦不能宣稱 1000 人熱點無感。下一步固定此版本執行 300 秒暖機＋1200 秒正式八場矩陣，維持原驗收門檻。
+
+原始證據：`protocol13-before-hotspot-world-1000-5c7f1ccb370b`、`protocol13-after-hotspot-world-1000-13e3e3f501f0`，均已保存於 E 槽證據目錄。server before SHA256 `118FF418AB893CAA732C0B2EB9857E75960E0496D92D0B816072ECE5DE3B4062`，after `469162E21681CECFBA74A11F3F5ADDAF87820FEE878B58EE2FDA91D501510C5E`，bot v9 `4ECF33E8FB0E81388E16D7A42686D1159B84F05EE7610F4F821C97BB53972EE8`，fixture `248598F1D99A6312FA802BB5F3971F6B8ED367F4F30469193E2306A3CA5FEFBD`。
