@@ -75,6 +75,9 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
   分別記 `los_preflight_blocked`／`step_preflight_blocked`（另列暖機數）。伺服器仍拒絕的施法照舊計 rejected 並留 `rejected_detail`
   （座標＋本地 LOS）。有給 root 但 manifest 用到的任何地圖缺 yaml 或 tile 檔、出生點不在 tile 範圍 → 啟動即失敗（不靜默退回）。
   未給 root 時由伺服器裁決（原行為），但 observer 範圍與回彈遮罩規則仍生效。
+- social 送出前合法檢查：chat 需同圖、存活、連線中且 ≤15 格的真實旁觀者（固定 observer 或其他同圖 bot），party 只認固定 partner
+  且須同圖、存活、連線中、≤7 格（伺服器 952 規則）；不成立就 pre-send idle（記 `social_preflight_blocked`、事件 `no_observer`／`partner_unavailable`），
+  cycle 照常推進；送出後的錯誤仍照原規則計。
 - 逾時診斷（不改判、不延長 5 秒）：trade 等 YN 逾時附上 init 收到的伺服器回覆、resp 收到的他人邀請、
   掃各 client 的 4 筆交易邀請小環找出本次 ASK 後實際收到 init 邀請的 recipient、雙方對彼此格子的物件觀測與座標／朝向／死亡／連線；
   chat 逾時附上 sender 是否收到自己的 S_SAY echo（伺服器對一般聊天會回送本人）與等待起始／逾時時雙方狀態。

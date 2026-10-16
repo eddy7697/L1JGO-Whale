@@ -1256,3 +1256,124 @@ func TestWorldPartyInviteErrorCarriesBothSidesState(t *testing.T) {
 		t.Fatalf("不得留下等待者: %d", waiterCount(c))
 	}
 }
+
+// socialTestRun：actor 6 social，partner／observer 為 actor 7（例 manifest）。
+func socialTestRun(t *testing.T) (*worldRun, *worldClient, *worldClient, *actorState) {
+	t.Helper()
+	m := exampleWorldManifest()
+	run := &worldRun{cfg: &loadConfig{OpTimeout: 300 * time.Millisecond}, m: m, events: newEventLog(50), sched: map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}, actorAchieved: map[int]int64{},
+		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, rejectedLag: map[string]*opMetrics{}, detail: newDetailStats(),
+		neutralByOp: map[string]*neutralCounts{}, neutralWarmupByOp: map[string]*neutralCounts{}}
+	run.measure = time.Now().Add(-time.Minute)
+	var social, partner *worldClient
+	for i := range m.Actors {
+		if m.Actors[i].Index == 6 {
+			social = newPipedWorldClient(t, run, &m.Actors[i])
+		}
+		if m.Actors[i].Index == 7 {
+			partner = newPipedWorldClient(t, run, &m.Actors[i])
+		}
+	}
+	if social == nil || partner == nil {
+		t.Fatal("範例 manifest 應有 social 6 與 partner 7")
+	}
+	partner.charID = 1002
+	social.label, partner.label = "load006", "load007"
+	run.clients = make([]*worldClient, 8)
+	run.clients[6], run.clients[7] = social, partner
+	return run, social, partner, run.newActorState(social)
+}
+
+func TestWorldSocialPreSendChecksIdleWithoutObserverOrPartner(t *testing.T) {
+	// partner（也是 observer）死亡並重生在遠處：chat 與 party 都 pre-send idle，不送封包；cycle 照常推進
+	run, c, partner, st := socialTestRun(t)
+	defer close(c.packets)
+	defer close(partner.packets)
+	partner.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1002); w.WriteC(actionCodeDie) })
+	time.Sleep(20 * time.Millisecond)
+	partner.setPosition(33084, 33391, 0)
+	ctx := contextWithTimeout(t)
+	op, executed, err := run.socialStep(ctx, c, st)
+	if op != "chat" || executed || !errors.Is(err, errNoAction) || st.cycle != 1 {
+		t.Fatalf("無旁觀者的 chat 應 pre-send idle 且 cycle 推進: %s %v %v cycle=%d", op, executed, err, st.cycle)
+	}
+	op, executed, err = run.socialStep(ctx, c, st)
+	if op != "party_invite" || executed || !errors.Is(err, errNoAction) || st.cycle != 2 || st.inParty {
+		t.Fatalf("partner 不可用的 party 應 pre-send idle: %s %v %v cycle=%d", op, executed, err, st.cycle)
+	}
+	op, executed, _ = run.socialStep(ctx, c, st)
+	if op != "party_leave" || executed || st.cycle != 3 {
+		t.Fatalf("未組隊的 party_leave 維持原本 idle: %s %v cycle=%d", op, executed, st.cycle)
+	}
+	if c.sentTotal.Load() != 0 || run.socialBlocked.Load() != 2 {
+		t.Fatalf("不得送出任何封包，應記 2 次 social_preflight_blocked: sent=%d blocked=%d", c.sentTotal.Load(), run.socialBlocked.Load())
+	}
+	evs, _ := run.events.snapshot()
+	kinds := map[string]int{}
+	for _, e := range evs {
+		kinds[e.Kind]++
+		if (e.Kind == "no_observer" || e.Kind == "partner_unavailable") && !strings.Contains(e.Detail, "pre-send idle") {
+			t.Fatalf("事件應標明 pre-send idle: %+v", e)
+		}
+	}
+	if kinds["no_observer"] != 1 || kinds["partner_unavailable"] != 1 {
+		t.Fatalf("應各記一筆 no_observer／partner_unavailable: %v", kinds)
+	}
+	// 統計上是 idle，不是 attempted／completed
+	run.recordSlot(c, "chat", time.Now(), time.Now(), false, errNoAction)
+	if s := run.stats(roleWorldSocial); s.Idle != 1 || s.Attempted != 0 || s.Completed != 0 {
+		t.Fatalf("pre-send idle 不得補記 attempt／completed: %+v", s)
+	}
+}
+
+func TestWorldSocialPreSendChecksUseServerRanges(t *testing.T) {
+	// partner 活著、同圖、距離 10：chat（<=15）照送並以旁觀者為證據，party（>7）pre-send idle
+	run, c, partner, st := socialTestRun(t)
+	defer close(c.packets)
+	defer close(partner.packets)
+	cx, cy, _ := c.position()
+	partner.setPosition(cx+10, cy, 6)
+	ctx := contextWithTimeout(t)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		partner.packets <- sayPacket(1001, "t: wl6-1")
+	}()
+	op, executed, err := run.socialStep(ctx, c, st)
+	if op != "chat" || !executed || err != nil {
+		t.Fatalf("10 格內有旁觀者的 chat 應送出並成功: %s %v %v", op, executed, err)
+	}
+	op, executed, err = run.socialStep(ctx, c, st)
+	if op != "party_invite" || executed || !errors.Is(err, errNoAction) {
+		t.Fatalf("partner 10 格 > 7 的 party 應 pre-send idle: %s %v %v", op, executed, err)
+	}
+	// partner 走到 3 格：party 照送，伺服器回 424 → 成功
+	partner.setPosition(cx+3, cy, 6)
+	st.cycle = 1
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(424); w.WriteC(0) })
+	}()
+	op, executed, err = run.socialStep(ctx, c, st)
+	if op != "party_invite" || !executed || err != nil || !st.inParty {
+		t.Fatalf("7 格內的 party 應送出並成功: %s %v %v", op, executed, err)
+	}
+	// 送出後的伺服器錯誤仍照原規則：partner 在 7 格內但伺服器回 952（伺服器座標與客端不同）→ error，不中立化
+	st.cycle = 1
+	st.inParty = false
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(952); w.WriteC(0) })
+	}()
+	op, executed, err = run.socialStep(ctx, c, st)
+	if op != "party_invite" || !executed || err == nil || !strings.Contains(err.Error(), "msg#952") {
+		t.Fatalf("送出後的 952 仍須是 error: %s %v %v", op, executed, err)
+	}
+	// 不同地圖的 partner：party pre-send idle
+	partner.stateMu.Lock()
+	partner.mapID = 5
+	partner.stateMu.Unlock()
+	st.cycle = 1
+	if op, executed, err := run.socialStep(ctx, c, st); op != "party_invite" || executed || !errors.Is(err, errNoAction) {
+		t.Fatalf("不同地圖的 party 應 pre-send idle: %s %v %v", op, executed, err)
+	}
+}

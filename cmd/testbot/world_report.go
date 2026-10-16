@@ -143,6 +143,10 @@ type worldTotals struct {
 	// NpcStale：補給送出前驗證到快取的 NPC objectID 失效（不同圖／不在視野／即時距離 > 5）而重新解析的次數；沒送封包。
 	NpcStale       int64 `json:"npc_stale"`
 	NpcStaleWarmup int64 `json:"npc_stale_warmup"`
+	// SocialPreflightBlocked：social 送出前合法檢查不成立（chat 無同圖存活 <=15 格旁觀者；party partner 非同圖／死亡／斷線／>7 格）
+	// 而 pre-send idle 的槽；不送請求、不計 attempt／success，計入 idle 門檻。
+	SocialPreflightBlocked       int64 `json:"social_preflight_blocked"`
+	SocialPreflightBlockedWarmup int64 `json:"social_preflight_blocked_warmup"`
 }
 
 func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {

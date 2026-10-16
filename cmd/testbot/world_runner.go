@@ -80,6 +80,8 @@ type worldRun struct {
 	noReachableTargetWarmup    atomic.Int64              // 暖機期同上
 	npcStale                   atomic.Int64              // 量測期：補給前驗證到快取 NPC objID 失效而重新解析的次數（未送封包）
 	npcStaleWarmup             atomic.Int64              // 暖機期同上
+	socialBlocked              atomic.Int64              // 量測期：social 送出前合法檢查不成立（無旁觀者／partner 不可用）而 pre-send idle 的槽
+	socialBlockedWarmup        atomic.Int64              // 暖機期同上
 	preflightEvents            atomic.Int64              // 量測期預檢診斷額度
 	preflightEventsWarmup      atomic.Int64              // 暖機期預檢診斷額度
 	rejectedDetailEvents       atomic.Int64              // 量測期拒絕座標診斷額度，獨立於預檢
@@ -1808,8 +1810,27 @@ func (run *worldRun) warehouseStep(_ context.Context, c *worldClient, st *actorS
 // social：聊天 → 組隊 → 離隊
 // ---------------------------------------------------------------
 
+// partyInviteRange：伺服器 PartySystem.Invite 的距離規則（Chebyshev <= 7 且同地圖，否則 msg 952）。
+const partyInviteRange = 7
+
+// partnerReadyForParty：固定 partner 同圖、存活、連線中且在 7 格內才送組隊邀請（pre-send 合法檢查，不是結果中立化）。
+func (run *worldRun) partnerReadyForParty(c, partner *worldClient) (bool, string) {
+	cx, cy, _ := c.position()
+	px, py, _ := partner.position()
+	switch {
+	case partner.isClosed():
+		return false, "partner 連線已關閉"
+	case partner.isDead():
+		return false, "partner 死亡中"
+	case partner.currentMap() != c.currentMap():
+		return false, fmt.Sprintf("partner 在地圖 %d，自身在 %d", partner.currentMap(), c.currentMap())
+	case chebyshev(cx, cy, px, py) > partyInviteRange:
+		return false, fmt.Sprintf("partner 距離 %d > %d", chebyshev(cx, cy, px, py), partyInviteRange)
+	}
+	return true, ""
+}
+
 func (run *worldRun) socialStep(_ context.Context, c *worldClient, st *actorState) (string, bool, error) {
-	obs := run.clients[c.actor.ObserverIndex]
 	partner := run.clients[*c.actor.PartnerIndex]
 	var op string
 	switch st.cycle % 3 {
@@ -1820,15 +1841,41 @@ func (run *worldRun) socialStep(_ context.Context, c *worldClient, st *actorStat
 	default:
 		op = "party_leave"
 	}
+	// cycle 照常推進：遠方 partner 不得把其他可行的 chat 整分鐘堵死
 	st.cycle++
+	// 送出前合法檢查：chat 需要同圖、存活、連線中且 <= 15 格的真實旁觀者（固定 observer 或同圖其他 bot）；
+	// party 只認固定 partner 且須在伺服器 7 格規則內。不成立就本槽 pre-send idle（errNoAction：不計 attempt／completed），
+	// 不送出註定失敗的請求；送出後的錯誤仍由低層 op 照原規則記錄。
+	switch op {
+	case "chat":
+		obs := run.pickObserver(c)
+		if obs != nil && obs.isClosed() {
+			obs = nil
+		}
+		if obs == nil {
+			run.countPreflight(c, "chat", "no_observer", &run.socialBlocked, &run.socialBlockedWarmup,
+				fmt.Sprintf("pre-send idle：沒有同圖、存活、連線中且 <= %d 格的旁觀者；固定 observer %s", worldObserverMaxDist, run.clients[c.actor.ObserverIndex].whereabouts()))
+			return op, false, errNoAction
+		}
+		c.setOp(op)
+		defer c.setOp("idle")
+		started := time.Now()
+		st.chatSeq++
+		err := run.opChat(c, obs, st.chatSeq)
+		run.finishOp(c, op, started, err)
+		return op, true, err
+	case "party_invite":
+		if ok, why := run.partnerReadyForParty(c, partner); !ok {
+			run.countPreflight(c, "party_invite", "partner_unavailable", &run.socialBlocked, &run.socialBlockedWarmup,
+				fmt.Sprintf("pre-send idle：%s；partner %s", why, partner.whereabouts()))
+			return op, false, errNoAction
+		}
+	}
 	c.setOp(op)
 	defer c.setOp("idle")
 	started := time.Now()
 	var err error
 	switch op {
-	case "chat":
-		st.chatSeq++
-		err = run.opChat(c, obs, st.chatSeq)
 	case "party_invite":
 		err = run.opPartyInvite(c, partner)
 		st.inParty = err == nil
@@ -1964,6 +2011,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		StepPreflightBlocked: run.stepBlocked.Load(), StepPreflightBlockedWarmup: run.stepBlockedWarmup.Load(),
 		NoReachableTarget: run.noReachableTarget.Load(), NoReachableTargetWarmup: run.noReachableTargetWarmup.Load(),
 		NpcStale: run.npcStale.Load(), NpcStaleWarmup: run.npcStaleWarmup.Load(),
+		SocialPreflightBlocked: run.socialBlocked.Load(), SocialPreflightBlockedWarmup: run.socialBlockedWarmup.Load(),
 	}
 	run.metricsMu.Lock()
 	for name, m := range run.rejectedLag {
