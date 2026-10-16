@@ -700,7 +700,10 @@ func (c *worldClient) wait(w *pktWaiter, timeout time.Duration) (*ReceivedPacket
 }
 
 // waitOrStop 等待封包，期間每 50ms 檢查 stop；stop 成立時回傳 errStopped（等待會被取消）。
+// 絕對截止時間優先：tick 與 deadline 同時就緒時 select 可能先選 tick，若此時已過截止，
+// 不得再以最新的 stop()（例如剛觀測到死亡）把真實逾時改判為 errStopped；stop() 回傳後也再次核對截止。
 func (c *worldClient) waitOrStop(w *pktWaiter, timeout time.Duration, stop func() bool) (*ReceivedPacket, error) {
+	deadlineAt := time.Now().Add(timeout)
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -713,7 +716,17 @@ func (c *worldClient) waitOrStop(w *pktWaiter, timeout time.Duration, stop func(
 			}
 			return rp, nil
 		case <-tick.C:
-			if stop() {
+			if !time.Now().Before(deadlineAt) {
+				c.cancel(w)
+				return nil, errTimeout
+			}
+			stopped := stop()
+			if !time.Now().Before(deadlineAt) {
+				// stop() 本身耗時或恰在截止邊界：過期就是逾時，不因期間觀測到的狀態改判
+				c.cancel(w)
+				return nil, errTimeout
+			}
+			if stopped {
 				c.cancel(w)
 				return nil, errStopped
 			}

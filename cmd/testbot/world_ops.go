@@ -1044,6 +1044,11 @@ func (run *worldRun) verifyNpcTarget(c *worldClient, st *shopState, npc worldNpc
 	if gfx != npc.GfxID {
 		return fmt.Errorf("%w: objID %d gfx=%d ≠ %d", errNpcStale, st.npcObjID, gfx, npc.GfxID)
 	}
+	// fixture 的商人／倉庫 NPC 是靜態的：觀測座標必須等於 manifest 精確座標，
+	// 否則在 5 格內的另一個同 gfx 商人（熱點每 3 格一個）仍會通過距離檢查而被沿用。
+	if ox != npc.X || oy != npc.Y {
+		return fmt.Errorf("%w: objID %d 位於 (%d,%d) ≠ manifest NPC %d 座標 (%d,%d)", errNpcStale, st.npcObjID, ox, oy, npc.NpcID, npc.X, npc.Y)
+	}
 	px, py, _ := c.position()
 	if abs32(px-ox) > npcActionRange || abs32(py-oy) > npcActionRange {
 		return fmt.Errorf("%w: objID %d 位於 (%d,%d)，自身 (%d,%d) 超過 %d 格", errNpcStale, st.npcObjID, ox, oy, px, py, npcActionRange)

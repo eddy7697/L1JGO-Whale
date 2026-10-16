@@ -857,3 +857,67 @@ func TestWorldDropPickupUnrelatedInventoryChangeDoesNotArm(t *testing.T) {
 		t.Fatalf("隔壁格地面物不得匹配: %v", err)
 	}
 }
+
+func TestWorldWaitOrStopDeadlineBeatsLateStop(t *testing.T) {
+	// 1. stop 只在截止之後才成立（與 deadline 同時就緒的邊界）：不論 select 先選哪個分支都必須是 errTimeout
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	for i := 0; i < 5; i++ {
+		start := time.Now()
+		w := c.expect(predOpcode(opHypertext))
+		_, err := c.waitOrStop(w, 100*time.Millisecond, func() bool { return time.Since(start) >= 100*time.Millisecond })
+		if !errors.Is(err, errTimeout) {
+			t.Fatalf("第 %d 次：截止後才成立的 stop 不得改判為 errStopped: %v", i, err)
+		}
+	}
+	// 2. stop() 本身耗時跨過截止再回 true：仍是逾時
+	w := c.expect(predOpcode(opHypertext))
+	_, err := c.waitOrStop(w, 80*time.Millisecond, func() bool { time.Sleep(120 * time.Millisecond); return true })
+	if !errors.Is(err, errTimeout) {
+		t.Fatalf("stop 跨過截止後回 true 不得改判: %v", err)
+	}
+	// 3. 既有語意：截止前 stop 成立 → errStopped，且立即返回
+	start := time.Now()
+	w = c.expect(predOpcode(opHypertext))
+	_, err = c.waitOrStop(w, time.Second, func() bool { return true })
+	if !errors.Is(err, errStopped) || time.Since(start) > 300*time.Millisecond {
+		t.Fatalf("截止前 stop 成立應立即回 errStopped: %v (%v)", err, time.Since(start))
+	}
+	// 4. 既有語意：封包先到 → 成功
+	w = c.expect(predOpcode(opHypertext))
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		c.packets <- buildRaw(opHypertext, func(pw *packet.Writer) { pw.WriteD(1); pw.WriteS("x") })
+	}()
+	if _, err = c.waitOrStop(w, time.Second, func() bool { return false }); err != nil {
+		t.Fatalf("封包到達應成功: %v", err)
+	}
+	c.stateMu.Lock()
+	pending := len(c.waiters)
+	c.stateMu.Unlock()
+	if pending != 0 {
+		t.Fatalf("每種結束路徑都應取消等待者: 剩 %d", pending)
+	}
+}
+
+func TestWorldRestockRejectsSameGfxNpcWithinRangeAtWrongCoordinates(t *testing.T) {
+	// bot 站 (32033,32040)：對 A (32030) 與 B (32036) 都是 3 格；快取 B 仍須因座標 ≠ manifest 而失效並重解析為 A
+	run, c, st, _ := restockTestRun(t)
+	defer close(c.packets)
+	c.setPosition(32033, 32040, 0)
+	st.restock = &shopState{npcObjID: 4343, opened: true}
+	_, _, _ = run.restockPotions(c, st)
+	if st.restock == nil || st.restock.npcObjID != 4242 || run.npcStale.Load() != 1 {
+		t.Fatalf("5 格內的錯誤同 gfx 商人不得沿用: %+v stale=%d", st.restock, run.npcStale.Load())
+	}
+	evs, _ := run.events.snapshot()
+	var seen bool
+	for _, e := range evs {
+		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "(32036,32040) ≠ manifest NPC 70008 座標 (32030,32040)") {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Fatalf("事件應說明座標不符: %+v", evs)
+	}
+}
