@@ -1100,7 +1100,8 @@ type shopState struct {
 }
 
 // npcRelocationRadius：伺服器 FindNpcSpawnPoint 對「點」生成的環狀搜尋半徑（spawnSearchRadius 最小 3）。
-// fixture 的商人／倉庫 NPC 以精確點生成，但生成格在當下被占用（同批生成、隨機落點 ±18 的怪）或不可通行時，
+// fixture 的商人／倉庫 NPC 以精確點生成，但生成格在當下被占用（同批生成的其他 NPC／怪：fixture 怪的 Spread="point"
+// 使 rule.Count=1，三隻都從同一點放、碰撞後走半徑 1..3 的環狀候選，可能落在鄰近商人的預定格）或不可通行時，
 // 伺服器會改放到 manifest 座標 1..3 格內（先試半徑 1）。所以 manifest 座標是「名義位置」，不是觀測位置。
 const npcRelocationRadius = 3
 
