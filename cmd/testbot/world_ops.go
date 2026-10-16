@@ -1024,7 +1024,12 @@ func (run *worldRun) openNpc(c *worldClient, st *shopState) error {
 		c.cancel(w)
 		return err
 	}
-	if _, err := c.wait(w, run.cfg.OpTimeout); err != nil {
+	// 等待期間即時觀測死亡（每 50ms）：伺服器對死亡角色的 NPC 請求不回應，立刻判 interrupted，
+	// 不等逾時、也不在逾時後只憑「已死」改判（waitOrStop 只在等待中命中才回 errStopped）。
+	if _, err := c.waitOrStop(w, run.cfg.OpTimeout, c.isDead); err != nil {
+		if errors.Is(err, errStopped) {
+			return fmt.Errorf("%w: 等待 NPC 對話期間死亡%s", errInterrupted, c.npcTargetDiag(st.npcObjID))
+		}
 		return fmt.Errorf("等待 NPC 對話: %w%s", err, c.npcTargetDiag(st.npcObjID))
 	}
 	st.opened = true
@@ -1082,8 +1087,11 @@ func (run *worldRun) opShopBuyQty(c *worldClient, st *shopState, castleTaxRate i
 		c.cancel(list)
 		return err
 	}
-	rp, err := c.wait(list, run.cfg.OpTimeout)
+	rp, err := c.waitOrStop(list, run.cfg.OpTimeout, c.isDead)
 	if err != nil {
+		if errors.Is(err, errStopped) {
+			return fmt.Errorf("%w: 等待商店清單期間死亡%s", errInterrupted, c.npcTargetDiag(st.npcObjID))
+		}
 		return fmt.Errorf("等待商店清單: %w%s%s", err, c.npcTargetDiag(st.npcObjID), c.recentMessages())
 	}
 	_, rows := parseSellList(rp)

@@ -699,3 +699,45 @@ func TestWorldRestockStaleNpcNotVisibleIsIdleNotTimeout(t *testing.T) {
 		t.Fatalf("地圖不同不得送 buy: %s %v sent=%d", op, done, c2.sentTotal.Load()-sent)
 	}
 }
+
+func TestWorldRestockDeathDuringWaitIsInterruptedNotTimeout(t *testing.T) {
+	// 清單等待中收到自身死亡：即時判 interrupted（不計成功、不計 timeout），帳本不動；
+	// 等待結束後才死不會改判：第二段先逾時再死，仍是 timeout。
+	run, c, st, _ := restockTestRun(t)
+	defer close(c.packets)
+	c.setPosition(32030, 32038, 0)
+	st.restock = &shopState{npcObjID: 4242, opened: true}
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		c.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(actionCodeDie) })
+	}()
+	started := time.Now()
+	op, done, err := run.restockPotions(c, st)
+	if op != "restock" || !done || !errors.Is(err, errInterrupted) {
+		t.Fatalf("等待中死亡應為 interrupted: %s %v %v", op, done, err)
+	}
+	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
+		t.Fatalf("應在觀測到死亡時立刻結束而非等逾時: %v", elapsed)
+	}
+	if run.interrupted.Load() != 1 || run.restocks.Load() != 0 {
+		t.Fatalf("應計 interrupted 且不計補給成功: interrupted=%d restocks=%d", run.interrupted.Load(), run.restocks.Load())
+	}
+	m, _ := run.neutralSnapshot()
+	if m["restock"].Interrupted != 1 {
+		t.Fatalf("量測期中性分類應記 restock interrupted: %+v", m["restock"])
+	}
+	// 第二段：不死、清單不來 → 真逾時，之後才死也不改判
+	run2, c2, st2, _ := restockTestRun(t)
+	defer close(c2.packets)
+	c2.setPosition(32030, 32038, 0)
+	st2.restock = &shopState{npcObjID: 4242, opened: true}
+	_, _, err = run2.restockPotions(c2, st2)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "npc objID 4242") {
+		t.Fatalf("清單不來應為真逾時並含目標診斷: %v", err)
+	}
+	c2.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(actionCodeDie) })
+	time.Sleep(20 * time.Millisecond)
+	if run2.interrupted.Load() != 0 {
+		t.Fatal("逾時後才死亡不得改判 interrupted")
+	}
+}
