@@ -54,6 +54,8 @@ type fixtureActor struct {
 	BookmarkHome int32        `json:"bookmark_home,omitempty"`
 }
 type fixtureNPC struct {
+	SpawnID  int32 `json:"spawn_id,omitempty"`
+	ObjectID int32 `json:"object_id,omitempty"`
 	fixturePoint
 	Role          string `json:"role"`
 	NpcID         int32  `json:"npc_id"`
@@ -286,10 +288,11 @@ func makeWorldManifest(o options) (fixtureManifest, []data.SpawnEntry, error) {
 			if castles.GetCastleIDByArea(np.X, np.Y, np.MapID) > 0 {
 				tax = 10
 			}
-			f.NPCs = append(f.NPCs, fixtureNPC{np, role, id, t.GfxID, tax})
+			f.NPCs = append(f.NPCs, fixtureNPC{fixturePoint: np, Role: role, NpcID: id, Gfx: t.GfxID, CastleTaxRate: tax})
 			// Commerce uses both services; PvE can replenish ordinary potions
 			// from the original merchant through the normal purchase protocol.
 			if fixtureRole(pair*2) == "npc" || fixtureRole(pair*2) == "warehouse" || (fixtureRole(pair*2) == "pve" && n == 0) {
+				f.NPCs[len(f.NPCs)-1].SpawnID = 1000000 + int32(len(spawns))
 				spawns = append(spawns, data.SpawnEntry{ID: 1000000 + int32(len(spawns)), Source: "npc", NpcID: id, MapID: np.MapID, X: np.X, Y: np.Y, Count: 1, Heading: 6})
 			}
 		}

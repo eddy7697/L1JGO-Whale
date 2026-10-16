@@ -15,12 +15,14 @@ param(
     [ValidateRange(0,7200)][int]$CPUProfileSeconds = 0,
     [ValidateRange(0,7200)][int]$CPUProfileDelaySeconds = 60,
     [switch]$WorldTerrain,
+    [switch]$BindWorldNpcs,
     [switch]$StartupOnly
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $taskRepo = Split-Path $PSScriptRoot -Parent
 if ($WorldTerrain -and $Scenario -ne 'world') { throw 'WorldTerrain requires Scenario world.' }
+if ($BindWorldNpcs -and $Scenario -ne 'world') { throw 'BindWorldNpcs requires Scenario world.' }
 if ($Clients % 2 -ne 0) { throw 'Clients must be even.' }
 if ($CPUProfileSeconds -gt 0 -and ($StartupOnly -or ($CPUProfileDelaySeconds+$CPUProfileSeconds -gt $WarmupSeconds+$DurationSeconds))) {
     throw 'CPU profile requires a load run long enough to finish both delay and capture.'
@@ -50,7 +52,7 @@ $oldPassword = $env:TESTBOT_PASSWORD
 $oldBotPassword = $env:L1JGO_BOT_PASSWORD
 $oldDiagnostics = $env:L1JGO_LOOP_DIAGNOSTICS
 $taskProfileEnvironment = @{}
-foreach ($name in @('L1JGO_CPU_PROFILE','L1JGO_CPU_PROFILE_DELAY','L1JGO_CPU_PROFILE_DURATION')) {
+foreach ($name in @('L1JGO_CPU_PROFILE','L1JGO_CPU_PROFILE_DELAY','L1JGO_CPU_PROFILE_DURATION','L1JGO_SPAWN_DIAGNOSTICS')) {
     $taskProfileEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
     [Environment]::SetEnvironmentVariable($name,$null)
 }
@@ -139,6 +141,7 @@ try {
         $env:L1JGO_CPU_PROFILE_DELAY = "${CPUProfileDelaySeconds}s"
         $env:L1JGO_CPU_PROFILE_DURATION = "${CPUProfileSeconds}s"
     }
+    if ($BindWorldNpcs) { $env:L1JGO_SPAWN_DIAGNOSTICS = Join-Path $taskRun 'spawn-npcs.json' }
     $serverProcess = Start-Process -FilePath $ServerExe -WorkingDirectory $taskRuntime -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $taskRun 'server.stdout.log') -RedirectStandardError (Join-Path $taskRun 'server.stderr.log')
     $ready=$false
     for ($attempt=0; $attempt -lt 120; $attempt++) {
@@ -149,6 +152,27 @@ try {
         if ($ready) { break }; Start-Sleep -Milliseconds 500
     }
     if (!$ready) { throw 'Server did not listen within 60 seconds.' }
+    $worldManifestPath = Join-Path $taskRuntime 'world-manifest.json'
+    if ($BindWorldNpcs) {
+        $spawnSnapshot = Join-Path $taskRun 'spawn-npcs.json'
+        $snapshotReady = $false
+        for ($attempt=0; $attempt -lt 120; $attempt++) {
+            $serverProcess.Refresh()
+            if ($serverProcess.HasExited) { throw 'Server exited before NPC spawn evidence completed.' }
+            if (Test-Path -LiteralPath $spawnSnapshot -PathType Leaf) {
+                try {
+                    $spawnData = Get-Content -LiteralPath $spawnSnapshot -Raw | ConvertFrom-Json
+                    if ($spawnData.schema -eq 1) { $snapshotReady=$true; break }
+                } catch { }
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if (!$snapshotReady) { throw 'Missing complete NPC spawn evidence; use a server with startup diagnostics support.' }
+        & $fixtureExe -mode bind-world-npcs -clients $Clients -slots $Slots -runtime $taskRuntime -source $taskRepo -spawn-snapshot $spawnSnapshot
+        Assert-Exit 'Bind exact runtime NPC identities'
+        $worldManifestPath = Join-Path $taskRuntime 'world-manifest.bound.json'
+        Copy-Item -LiteralPath $worldManifestPath -Destination (Join-Path $taskRun 'world-manifest.bound.json')
+    }
     if ($StartupOnly) {
         for ($i=0;$i -lt 15;$i++) {
             $serverProcess.Refresh()
@@ -162,7 +186,7 @@ try {
     }
     $reportPath = Join-Path $taskRun 'bot.json'
     $botArgs = @('-load','-addr',"127.0.0.1:$gamePort",'-clients',$Clients,'-duration',"${DurationSeconds}s",'-warmup',"${WarmupSeconds}s",'-op-timeout',"${OpTimeoutSeconds}s",'-move-interval',"${MoveIntervalMilliseconds}ms",'-scenario',$Scenario,'-account-prefix','load','-max-events',$MaxEvents,'-json',('"'+$reportPath+'"'))
-    if ($Scenario -eq 'world') { $botArgs += @('-world-manifest',('"'+(Join-Path $taskRuntime 'world-manifest.json')+'"')) }
+    if ($Scenario -eq 'world') { $botArgs += @('-world-manifest',('"'+$worldManifestPath+'"')) }
     if ($WorldTerrain) { $botArgs += @('-world-map-root',('"'+$taskRuntime+'"')) }
     $botProcess = Start-Process -FilePath $BotExe -ArgumentList $botArgs -WorkingDirectory $taskRuntime -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $taskRun 'bot.stdout.log') -RedirectStandardError (Join-Path $taskRun 'bot.stderr.log')
     # Windows PowerShell 5.1 needs the native handle retained to report ExitCode after polling.
@@ -243,7 +267,7 @@ catch {
 finally {
     # Persist failure evidence too; a crashed workload must never disappear from the matrix.
     $samples | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $taskRun 'server-process.json') -Encoding UTF8
-    [ordered]@{ok=$runOK;startup_only=[bool]$StartupOnly;diagnostic_only=($CPUProfileSeconds -gt 0);cpu_profile_seconds=$CPUProfileSeconds;cpu_profile_delay_seconds=$CPUProfileDelaySeconds;failure=$failure;label=$Label;scenario=$Scenario;layout=$WorldLayout;clients=$Clients;slots=$Slots;duration_seconds=$DurationSeconds;warmup_seconds=$WarmupSeconds;op_timeout_seconds=$OpTimeoutSeconds;move_interval_ms=$MoveIntervalMilliseconds;max_events=$MaxEvents;world_terrain=[bool]$WorldTerrain;server_sha256=(Get-FileHash -LiteralPath $ServerExe -Algorithm SHA256).Hash;bot_sha256=(Get-FileHash -LiteralPath $BotExe -Algorithm SHA256).Hash;fixture_sha256=(Get-FileHash -LiteralPath $fixtureExe -Algorithm SHA256).Hash;logical_cpus=[Environment]::ProcessorCount;postgres_image='postgres:15-alpine';started_utc=$runStarted.ToString('o');completed_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskRun 'run.json') -Encoding UTF8
+    [ordered]@{ok=$runOK;startup_only=[bool]$StartupOnly;diagnostic_only=($CPUProfileSeconds -gt 0);cpu_profile_seconds=$CPUProfileSeconds;cpu_profile_delay_seconds=$CPUProfileDelaySeconds;failure=$failure;label=$Label;scenario=$Scenario;layout=$WorldLayout;clients=$Clients;slots=$Slots;duration_seconds=$DurationSeconds;warmup_seconds=$WarmupSeconds;op_timeout_seconds=$OpTimeoutSeconds;move_interval_ms=$MoveIntervalMilliseconds;max_events=$MaxEvents;world_terrain=[bool]$WorldTerrain;bind_world_npcs=[bool]$BindWorldNpcs;server_sha256=(Get-FileHash -LiteralPath $ServerExe -Algorithm SHA256).Hash;bot_sha256=(Get-FileHash -LiteralPath $BotExe -Algorithm SHA256).Hash;fixture_sha256=(Get-FileHash -LiteralPath $fixtureExe -Algorithm SHA256).Hash;logical_cpus=[Environment]::ProcessorCount;postgres_image='postgres:15-alpine';started_utc=$runStarted.ToString('o');completed_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskRun 'run.json') -Encoding UTF8
     # Only handles created above are stopped; the normal server is never selected by name.
     if ($null -ne $botProcess) { $botProcess.Refresh(); if (!$botProcess.HasExited) { Stop-Process -Id $botProcess.Id -Force } }
     if ($null -ne $dbStatsProcess) { $dbStatsProcess.Refresh(); if (!$dbStatsProcess.HasExited) { Stop-Process -Id $dbStatsProcess.Id -Force } }

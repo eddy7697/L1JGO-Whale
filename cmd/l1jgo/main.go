@@ -239,7 +239,11 @@ func run() error {
 	}
 	printStat("怪物群體", mobGroupTable.Count())
 
-	npcCount := spawnNpcsSafe(worldState, npcTable, spawnList, mapDataTable, sprTable, mobGroupTable, log)
+	spawnEvidence := newSpawnDiagnostics(os.Getenv("L1JGO_SPAWN_DIAGNOSTICS"))
+	npcCount := spawnNpcsSafe(worldState, npcTable, spawnList, mapDataTable, sprTable, mobGroupTable, log, spawnEvidence.observe)
+	if err := spawnEvidence.write(); err != nil {
+		return fmt.Errorf("write NPC spawn evidence: %w", err)
+	}
 	printStat("NPC 生成", npcCount)
 
 	npcActionTable, err := data.LoadNpcActionTable("data/yaml/npc_action_list.yaml")

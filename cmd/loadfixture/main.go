@@ -23,6 +23,7 @@ import (
 )
 
 type options struct {
+	spawnSnapshot               string
 	mode, prefix, runtime       string
 	worldLayout, source, report string
 	clients, slots              int
@@ -40,6 +41,7 @@ func main() {
 	flag.StringVar(&o.worldLayout, "world-layout", "", "spread or hotspot; retain the original maps and world")
 	flag.StringVar(&o.source, "source", ".", "repository containing original world data")
 	flag.StringVar(&o.report, "report", "", "world bot report for post-logout verification")
+	flag.StringVar(&o.spawnSnapshot, "spawn-snapshot", "", "startup service NPC identity snapshot for bind-world-npcs")
 	flag.Parse()
 	if err := run(o); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -71,6 +73,9 @@ func validateDSN(raw string) error {
 func run(o options) error {
 	if o.clients < 2 || o.clients > 1000 || o.clients%2 != 0 || o.slots < 2 || o.slots > 100 || o.withdrawals < 0 || !regexp.MustCompile(`^[a-z][a-z0-9_]{0,19}$`).MatchString(o.prefix) {
 		return errors.New("invalid clients (2..1000 even), slots (2..100), prefix or withdrawals")
+	}
+	if o.mode == "bind-world-npcs" {
+		return bindWorldNPCs(o)
 	}
 	if o.mode == "check-config" {
 		return checkConfig(filepath.Join(o.runtime, "server.toml"), o.clients)
