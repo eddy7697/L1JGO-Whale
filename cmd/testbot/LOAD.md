@@ -91,6 +91,11 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
   跨過截止後才成立的死亡或證據一律維持 timeout／失敗（舊 potion／equip 在逾時後以 isDead 翻案、舊 teleport 完全不監看死亡、
   舊 heal 計時自呼叫起且鎖內跨截止可回成功，皆已修正）。cast 受理階段的逾時診斷附有界 MP 序列與送出時／截止時 target 診斷及封包軌跡；
   目標在扣 MP 前消失不改分類。歷史 timeout 不回改。
+- 施法節奏：伺服器全域施法冷卻 `PlayerInfo.SkillDelayUntil` 自處理時間起算、攻擊與治療共用（`handler/skill.go` 與 `system/skill.go` processSkill
+  在冷卻內靜默丟棄，不回封包；skill_list.yaml 技能 10 reuse_delay=0 → skill.go 以 1000ms 代入，技能 1 reuse_delay=10）。manifest
+  `pace.cast_reuse_attack_ms`／`cast_reuse_heal_ms`（預設 1000／10）。bot 下一次施法 not-before = max(上次送出＋`cast_interval_ms`,
+  上次受理（MP 下降）＋該技能冷卻＋1ms)；受理即記 ack（含受理後目標失效），未受理／逾時不記；正常回覆時 1.5s 送出間隔主導、不降速，
+  只有上一次受理因伺服器停頓晚到才補足。這是可獨立重現的排程風險（受理階段逾時診斷附上一筆受理摘要），不宣稱為任何歷史逾時的已證根因。
 - 喝水節奏：伺服器治癒藥水有使用延遲（`pace.potion_delay_ms`，預設 500，對應 etcitem 40010 delay_time；`handler/item.go` hasItemDelay 在
   UseConsumable 前靜默 return，自伺服器處理時間起算）。bot 的下一瓶 not-before = max(上次送出＋`potion_interval_ms`, 上次成功證據＋delay＋1ms)；
   正常回覆時 1s 送出間隔主導、不降速；只有上一瓶因伺服器停頓延後處理（formal5-spread100 的 7 筆 potion 逾時：前一瓶 2 秒後才被處理，

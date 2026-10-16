@@ -2204,6 +2204,12 @@ func (c *worldClient) setPotionAckForTest(at time.Time) {
 	c.stateMu.Unlock()
 }
 
+func (c *worldClient) setCastAckForTest(at time.Time, delay time.Duration) {
+	c.stateMu.Lock()
+	c.castAckAt, c.castAckDelay = at, delay
+	c.stateMu.Unlock()
+}
+
 // pveStep 找不到目標時：若沒有可用 observer 且已離開出生點，必須走既有 noObserver 排入回家恢復（原本直接 pve_idle，
 // 離家又無 observer 的 actor 會每槽 idle 到底，沒有任何恢復）。在出生點時仍只是 idle。
 func TestWorldPveNoTargetNoObserverAwayFromHomeQueuesHomeRecovery(t *testing.T) {
@@ -2700,18 +2706,211 @@ func TestWorldExpiredDeadlineWithBufferedEvidenceStaysTimeout(t *testing.T) {
 		self := c.expect(predEffectOn(c.charID))
 		mana.ch <- manaPkt
 		self.ch <- effectPkt
-		if err := run.waitHealEvidence(c, mana, fail, self, sent, past, c.hpIncreases(), true, tr); !errors.Is(err, errTimeout) {
+		if err := run.waitHealEvidence(c, mana, fail, self, sent, past, c.hpIncreases(), true, tr, nil); !errors.Is(err, errTimeout) {
 			t.Fatalf("waitHealEvidence #%d：截止後齊備的證據不得回成功: %v", i, err)
 		}
 		tr, mana = c.expectManaDrop()
 		fail = c.expect(predMessage(msgCastFailWorld))
 		self = c.expect(predEffectOn(c.charID))
 		fail.ch <- failPkt
-		if err := run.waitHealEvidence(c, mana, fail, self, sent, past, c.hpIncreases(), true, tr); !errors.Is(err, errTimeout) || errors.Is(err, errRejected) {
+		if err := run.waitHealEvidence(c, mana, fail, self, sent, past, c.hpIncreases(), true, tr, nil); !errors.Is(err, errTimeout) || errors.Is(err, errRejected) {
 			t.Fatalf("waitHealEvidence #%d：截止後的拒絕不得分類 rejected: %v", i, err)
 		}
 	}
 	if c.sentTotal.Load() != 0 {
 		t.Fatal("等待器測試不送封包")
+	}
+}
+
+// ---- 施法受理 ack 合法節奏 ----
+
+// 伺服器全域施法冷卻（PlayerInfo.SkillDelayUntil）自「處理」時間起算：skill_list.yaml 技能 10 reuse_delay=0 →
+// system/skill.go 以 1000ms 代入；技能 1（初級治癒術）reuse_delay=10。攻擊與治療共用同一個冷卻。
+// 上一次施法的受理（MP 下降）若因伺服器停頓晚到，bot 只看送出間隔（1500ms）會在冷卻未滿時補送，被 handler/skill.go
+// 與 processSkill 的 SkillDelayUntil 檢查靜默丟棄而真逾時。此測試在舊碼為紅：治療在攻擊 ack 後 900ms 就送出。
+func TestWorldCastPaceHonoursServerCooldownAfterLateAttackAck(t *testing.T) {
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.cfg.OpTimeout = time.Second
+	putMob(c, 555, 32022, 32020)
+	go func() {
+		time.Sleep(600 * time.Millisecond) // 伺服器停頓：受理晚 600ms
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(95); w.WriteD(500) })
+		c.packets <- buildRaw(opWorldAttack, func(w *packet.Writer) { w.WriteC(18); w.WriteD(c.charID); w.WriteD(555); w.WriteH(1) })
+	}()
+	sentAt := time.Now()
+	st.lastCast = sentAt // pveStep 送出施法前以 pace 記下送出時間
+	if err := run.opCastAttack(c, 10, 555, 32022, 32020); err != nil {
+		t.Fatalf("延遲受理的攻擊施法應成功: %v", err)
+	}
+	ackAt := time.Now()
+	// 接著回血路徑施放治療：合法 not-before 是攻擊 ack＋1000ms＋1ms，不是攻擊送出＋1500ms
+	c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(300); w.WriteD(800) })
+	waitCond(t, "HP 300", func() bool { hp, _, _, _ := c.vitals(); return hp == 300 })
+	st.needsHealRecovery = true
+	var healSentAt time.Time
+	go func() {
+		waitCond(t, "治療送出", func() bool { return c.sentTotal.Load() >= 2 })
+		healSentAt = time.Now()
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(91); w.WriteD(500) })
+		c.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(c.charID); w.WriteH(744) })
+		c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(700); w.WriteD(800) })
+	}()
+	op, acted, err := run.recoverHP(contextWithTimeout(t), c, st)
+	if op != "cast_heal" || !acted || err != nil {
+		t.Fatalf("治療應送出並成功: %s %v %v", op, acted, err)
+	}
+	if gap := healSentAt.Sub(ackAt); gap < 1000*time.Millisecond || gap > 1400*time.Millisecond {
+		t.Fatalf("治療須等到攻擊 ack＋1000ms 之後才送（伺服器冷卻自處理時間起算），實際 ack 後 %v（送出後 %v）", gap, healSentAt.Sub(sentAt))
+	}
+}
+
+// 正常低延遲 ack（30ms）：下一次施法仍由 1500ms 送出間隔主導，不因 ack 下限額外降速。
+func TestWorldCastPaceNormalAckKeepsSendInterval(t *testing.T) {
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32022, 32020)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(95); w.WriteD(500) })
+		c.packets <- buildRaw(opWorldAttack, func(w *packet.Writer) { w.WriteC(18); w.WriteD(c.charID); w.WriteD(555); w.WriteH(1) })
+	}()
+	sentAt := time.Now()
+	st.lastCast = sentAt
+	if err := run.opCastAttack(c, 10, 555, 32022, 32020); err != nil {
+		t.Fatalf("攻擊施法應成功: %v", err)
+	}
+	// 1500ms 間隔已幾乎過完：把 lastCast 回撥，ack 下限 (ack+1001) 早於送出間隔 → 立刻放行
+	st.lastCast = time.Now().Add(-1490 * time.Millisecond)
+	c.setCastAckForTest(time.Now().Add(-1200*time.Millisecond), time.Second)
+	started := time.Now()
+	if !run.paceCast(contextWithTimeout(t), st, c) || time.Since(started) > 200*time.Millisecond {
+		t.Fatalf("正常 ack 不得額外降速: 等了 %v", time.Since(started))
+	}
+}
+
+// paceCast 下限：攻擊（1000ms）與治療（10ms）交錯共用同一個冷卻；無 ack 只看送出間隔；取消 ctx 立即返回。
+func TestWorldCastPaceInterleavedSkillsShareCooldown(t *testing.T) {
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	ctx := contextWithTimeout(t)
+	// 上一筆是治療（冷卻 10ms）ack 在 50ms 前、送出 2s 前 → 攻擊不須等
+	st.lastCast = time.Now().Add(-2 * time.Second)
+	c.setCastAckForTest(time.Now().Add(-50*time.Millisecond), 10*time.Millisecond)
+	started := time.Now()
+	if !run.paceCast(ctx, st, c) || time.Since(started) > 100*time.Millisecond {
+		t.Fatalf("治療冷卻只有 10ms，不得等待: %v", time.Since(started))
+	}
+	// 上一筆是攻擊（冷卻 1000ms）ack 在 700ms 前、送出 2s 前 → 下一次（不論攻擊或治療）須等到 ack+1001ms（約 300ms）
+	st.lastCast = time.Now().Add(-2 * time.Second)
+	c.setCastAckForTest(time.Now().Add(-700*time.Millisecond), time.Second)
+	started = time.Now()
+	if !run.paceCast(ctx, st, c) {
+		t.Fatal("pace 應成功")
+	}
+	if el := time.Since(started); el < 295*time.Millisecond || el > 600*time.Millisecond {
+		t.Fatalf("攻擊 ack 後須等到 ack+1001ms: 等了 %v", el)
+	}
+	if time.Since(st.lastCast) > 50*time.Millisecond {
+		t.Fatalf("lastCast 應更新為本次送出時間: %v", st.lastCast)
+	}
+	// 無 ack：只看送出間隔
+	run2, c2, obs2, st2 := pveTestRun(t, "")
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	st2.lastCast = time.Now().Add(-2 * time.Second)
+	started = time.Now()
+	if !run2.paceCast(ctx, st2, c2) || time.Since(started) > 100*time.Millisecond {
+		t.Fatalf("無 ack 記錄只看送出間隔: %v", time.Since(started))
+	}
+	// 取消 ctx：立即回 false
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	st2.lastCast = time.Now()
+	c2.setCastAckForTest(time.Now(), time.Second)
+	started = time.Now()
+	if run2.paceCast(cctx, st2, c2) || time.Since(started) > 300*time.Millisecond {
+		t.Fatalf("取消 ctx 應立刻回 false: %v", time.Since(started))
+	}
+}
+
+// ack 只在「MP 下降受理」到達時記錄（不等第二階段成功）：受理後目標失效（target_lost）仍記 ack 與該技能冷卻；
+// 未受理逾時不更新；治療受理即記（即使之後證據不足逾時）。
+func TestWorldCastAckRecordedOnAcceptanceOnly(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.cfg.OpTimeout = 300 * time.Millisecond
+	if at, _ := c.castAck(); !at.IsZero() {
+		t.Fatal("前置：尚無 ack")
+	}
+	// 未受理逾時：不記
+	putMob(c, 555, 32022, 32020)
+	if err := run.opCastAttack(c, 10, 555, 32022, 32020); !errors.Is(err, errTimeout) {
+		t.Fatalf("無回應應為逾時: %v", err)
+	}
+	if at, _ := c.castAck(); !at.IsZero() {
+		t.Fatal("未受理不得記 ack")
+	}
+	// 受理後目標死亡：target_lost，但 ack 已記、冷卻為攻擊技能 1000ms
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(95); w.WriteD(500) })
+		time.Sleep(20 * time.Millisecond)
+		c.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(555); w.WriteC(actionCodeDie) })
+	}()
+	started := time.Now()
+	if err := run.opCastAttack(c, 10, 555, 32022, 32020); !errors.Is(err, errTargetLost) {
+		t.Fatalf("受理後目標死亡應為 target_lost: %v", err)
+	}
+	at, delay := c.castAck()
+	if at.IsZero() || at.Before(started) || delay != time.Second {
+		t.Fatalf("受理即記 ack（攻擊冷卻 1000ms）: %v %v", at, delay)
+	}
+	// 治療：受理（MP 下降）即記為治療冷卻 10ms，之後缺特效／HP 證據逾時也不回改
+	run2, c2, obs2 := healTestRun(t)
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	run2.cfg.OpTimeout = 300 * time.Millisecond
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c2.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(96); w.WriteD(500) })
+	}()
+	started = time.Now()
+	if err := run2.opCastHeal(c2, obs2, 1); !errors.Is(err, errTimeout) {
+		t.Fatalf("缺特效與 HP 證據應逾時: %v", err)
+	}
+	at, delay = c2.castAck()
+	if at.IsZero() || at.Before(started) || at.Sub(started) > 200*time.Millisecond || delay != 10*time.Millisecond {
+		t.Fatalf("治療受理即記 ack（冷卻 10ms），不等第二階段: %v %v", at.Sub(started), delay)
+	}
+}
+
+// manifest pace.cast_reuse_attack_ms／cast_reuse_heal_ms：省略 → 1000／10（skill_list.yaml 技能 10 reuse_delay=0 → skill.go 代入 1000；技能 1 reuse_delay=10）；
+// 明示保留；未知欄位仍拒絕。
+func TestWorldManifestCastReuseDefaults(t *testing.T) {
+	m := exampleWorldManifest()
+	m.Pace.CastReuseAttackMS, m.Pace.CastReuseHealMS = 0, 0
+	loaded, err := loadWorldManifest(writeManifest(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Pace.CastReuseAttackMS != 1000 || loaded.Pace.CastReuseHealMS != 10 {
+		t.Fatalf("省略應預設 1000／10: %d %d", loaded.Pace.CastReuseAttackMS, loaded.Pace.CastReuseHealMS)
+	}
+	m.Pace.CastReuseAttackMS, m.Pace.CastReuseHealMS = 1200, 30
+	loaded, err = loadWorldManifest(writeManifest(t, m))
+	if err != nil || loaded.Pace.CastReuseAttackMS != 1200 || loaded.Pace.CastReuseHealMS != 30 {
+		t.Fatalf("明示值應保留: %d %d %v", loaded.Pace.CastReuseAttackMS, loaded.Pace.CastReuseHealMS, err)
+	}
+	path := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(path, []byte(`{"schema_version":1,"actors":[],"pace":{"cast_reuse_ms":1000}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadWorldManifest(path); err == nil || !strings.Contains(err.Error(), "unknown") {
+		t.Fatalf("pace 內未知欄位仍應拒絕: %v", err)
 	}
 }

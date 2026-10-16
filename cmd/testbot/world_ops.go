@@ -621,6 +621,8 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 		c.cancel(action)
 		return err
 	}
+	// 受理（MP 下降）即記 ack 與該技能冷卻：伺服器已自處理時間起算全域冷卻，不等第二階段成功
+	c.markCastAck(run.castReuse(skillID))
 	// MP 已扣後仍全程監看明確拒絕（例如 msg 280：伺服器 LOS／距離判定失敗），不可把拒絕當成功。
 	// 伺服器在扣 MP 後對「目標 nil／死亡／不同圖或 ShowID／隱身／超出 Ranged+2」靜默返回（skill_damage.go executeAttackSkill）：
 	// 其中目標死亡（S_ACTION 8／屍體姿態）與目標移除（S_REMOVE_OBJECT／換圖）有封包證據，據此提前判 target_lost；
@@ -749,7 +751,9 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	// 三項齊全即成功，不因 observer 中途離開／重生而假逾時；observer 廣播只作覆蓋統計與漏廣播診斷。
 	// 明確拒絕（msg 280／316）或死亡仍分別判為 rejected／interrupted；缺任一自身證據即逾時失敗。
 	hpFullBefore := maxHPBefore > 0 && hpBefore >= maxHPBefore
-	err := run.waitHealEvidence(c, mana, fail, self, sentAt, deadlineAt, hpSeqBefore, hpFullBefore, manaTrack)
+	err := run.waitHealEvidence(c, mana, fail, self, sentAt, deadlineAt, hpSeqBefore, hpFullBefore, manaTrack, func() {
+		c.markCastAck(run.castReuse(skillID)) // 受理即記，不等三證據齊全
+	})
 	if err != nil {
 		if seen != nil {
 			obs.cancel(seen)
@@ -848,7 +852,7 @@ func (run *worldRun) clearHealTrack(c *worldClient, t *healTrack) {
 }
 
 // waitHealEvidence 在單一 deadline 內同時監看 MP 扣除、自身特效、HP 上升事件、明確拒絕與死亡。
-func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaiter, sentAt, deadlineAt time.Time, hpSeqBefore int64, hpFullBefore bool, manaTrack *manaDropTracker) error {
+func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaiter, sentAt, deadlineAt time.Time, hpSeqBefore int64, hpFullBefore bool, manaTrack *manaDropTracker, onAccepted func()) error {
 	defer c.cancel(mana)
 	defer c.cancel(fail)
 	defer c.cancel(self)
@@ -905,10 +909,19 @@ func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaite
 			if !ok {
 				return errClientClosed
 			}
+			if expired() {
+				return timeoutErr()
+			}
 			manaOK = true
+			if onAccepted != nil {
+				onAccepted()
+			}
 		case _, ok := <-self.ch:
 			if !ok {
 				return errClientClosed
+			}
+			if expired() {
+				return timeoutErr()
 			}
 			effectOK = true
 		case rp, ok := <-fail.ch:
@@ -987,7 +1000,7 @@ func (run *worldRun) waitCastAccepted(c *worldClient, mana, fail *pktWaiter, man
 	defer tick.Stop()
 	expired := func() bool { return !time.Now().Before(deadlineAt) }
 	timeoutErr := func() error {
-		return fmt.Errorf("等待施法受理: %w [%s]%s%s", errTimeout, manaTrack, diag(), c.recentMessages())
+		return fmt.Errorf("等待施法受理: %w [%s；%s]%s%s", errTimeout, manaTrack, c.castAckDiag(), diag(), c.recentMessages())
 	}
 	for {
 		// 迴圈入口與收到受理／拒絕後都核對截止：送出跨過截止或計時器與 buffered 封包同時就緒時，過期仍是逾時
