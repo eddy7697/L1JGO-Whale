@@ -1814,3 +1814,37 @@ func TestWorldEvidenceAfterDeadlineStaysTimeout(t *testing.T) {
 		t.Fatalf("軌跡應在 %d 筆後封頂: full=%v n=%d", targetTraceMax, tr.full.Load(), len(tr.lines))
 	}
 }
+
+func TestWorldAttackDeadlineCannotBecomeLateDeath(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.cfg.OpTimeout = 100 * time.Millisecond
+	putMob(c, 555, 32021, 32020)
+	done := make(chan error, 1)
+	go func() {
+		_, err := run.opAttack(c, 555, 32021, 32020)
+		done <- err
+	}()
+	sentDeadline := time.Now().Add(time.Second)
+	for c.sentTotal.Load() == 0 {
+		if time.Now().After(sentDeadline) {
+			t.Fatal("attack was not sent")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Block state observation across the deadline, then make death visible.
+	// Whether the timer or polling branch wins, an expired wait stays timeout.
+	c.stateMu.Lock()
+	time.Sleep(2 * run.cfg.OpTimeout)
+	c.dead = true
+	c.stateMu.Unlock()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errTimeout) {
+			t.Fatalf("deadline was reclassified after observing late death: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("attack wait did not finish")
+	}
+}

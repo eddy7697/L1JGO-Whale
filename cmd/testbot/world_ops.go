@@ -505,10 +505,10 @@ func (run *worldRun) opAttack(c *worldClient, targetID, tx, ty int32) (int32, er
 		return c.isDead() || c.targetLostReason(targetID, presentAtSend) != "" || c.overweightSince(sentAt)
 	})
 	if err != nil {
-		if c.isDead() {
+		if errors.Is(err, errStopped) && c.isDead() {
 			return 0, fmt.Errorf("%w: 攻擊期間死亡", errInterrupted)
 		}
-		if c.overweightSince(sentAt) {
+		if errors.Is(err, errStopped) && c.overweightSince(sentAt) {
 			return 0, fmt.Errorf("%w: 攻擊被 msg 110 拒絕（負重 %d%%）", errOverweight, c.weightPercent())
 		}
 		if errors.Is(err, errStopped) {
