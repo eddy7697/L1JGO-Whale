@@ -1224,3 +1224,35 @@ func TestWorldDropPickupWholeStackRemovalIsNotDecrementEvidence(t *testing.T) {
 		t.Fatal("arm 後腳下地面物應匹配")
 	}
 }
+
+func TestWorldPartyInviteErrorCarriesBothSidesState(t *testing.T) {
+	// partner 已死並重生在遠處 (33084,33391)：伺服器回 952，錯誤仍是 error（不中立化），但要說明 partner 狀態
+	run, c, partner := healTestRun(t)
+	defer close(c.packets)
+	defer close(partner.packets)
+	run.cfg.OpTimeout = 300 * time.Millisecond
+	partner.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1002); w.WriteC(actionCodeDie) })
+	time.Sleep(20 * time.Millisecond)
+	partner.setPosition(33084, 33391, 0)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(952); w.WriteC(0) })
+	}()
+	err := run.opPartyInvite(c, partner)
+	if err == nil || !strings.Contains(err.Error(), "msg#952") {
+		t.Fatalf("952 仍須是錯誤: %v", err)
+	}
+	for _, want := range []string{"partner charID 1002", "(33084,33391)", "dead=true", "起始 inviter", "距離"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("診斷缺少 %q: %v", want, err)
+		}
+	}
+	// 逾時路徑同樣附診斷，且仍為真逾時
+	err = run.opPartyInvite(c, partner)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "partner charID 1002") {
+		t.Fatalf("逾時應保留且附診斷: %v", err)
+	}
+	if waiterCount(c) != 0 {
+		t.Fatalf("不得留下等待者: %d", waiterCount(c))
+	}
+}

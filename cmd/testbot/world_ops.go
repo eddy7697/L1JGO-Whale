@@ -1052,18 +1052,26 @@ func (run *worldRun) opChat(c, obs *worldClient, seq int64) error {
 }
 
 // opPartyInvite 邀請 partner 組隊：partner 由 dispatcher 自動同意，邀請者收到 msg 424。
+// 失敗（逾時或 952/415/416/417/423）時附上雙方座標／地圖／死亡／連線與 partner charID：
+// 伺服器 PartySystem.Invite 以 7 格＋同地圖判 952，partner 死亡重生在遠處時會連續失敗直到它回家。
 func (run *worldRun) opPartyInvite(c, partner *worldClient) error {
 	w := c.expect(predMessage(424, 415, 416, 417, 423, 952))
+	startSnap := fmt.Sprintf("起始 inviter %s / partner %s", c.whereabouts(), partner.whereabouts())
 	if err := c.sendPartyInvite(partner.charID); err != nil {
 		c.cancel(w)
 		return err
 	}
+	diag := func() string {
+		cx, cy, _ := c.position()
+		px, py, _ := partner.position()
+		return fmt.Sprintf(" [partner charID %d；%s；現在 inviter %s / partner %s 距離 %d]", partner.charID, startSnap, c.whereabouts(), partner.whereabouts(), chebyshev(cx, cy, px, py))
+	}
 	rp, err := c.wait(w, run.cfg.OpTimeout)
 	if err != nil {
-		return fmt.Errorf("等待組隊回應: %w%s", err, c.recentMessages())
+		return fmt.Errorf("等待組隊回應: %w%s%s", err, diag(), c.recentMessages())
 	}
 	if id, _ := parseMessageCode(rp); id != 424 {
-		return fmt.Errorf("組隊未成立 msg#%d", id)
+		return fmt.Errorf("組隊未成立 msg#%d%s", id, diag())
 	}
 	return nil
 }
