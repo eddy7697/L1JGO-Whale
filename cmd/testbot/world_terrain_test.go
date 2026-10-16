@@ -741,3 +741,119 @@ func TestWorldRestockDeathDuringWaitIsInterruptedNotTimeout(t *testing.T) {
 		t.Fatal("逾時後才死亡不得改判 interrupted")
 	}
 }
+
+// groundItemPacket：伺服器 SendDropItem 格式的地面物 S_PUT_OBJECT。
+func groundItemPacket(id, x, y int32, name string) *ReceivedPacket {
+	return buildRaw(opPutObject, func(w *packet.Writer) {
+		w.WriteH(uint16(x))
+		w.WriteH(uint16(y))
+		w.WriteD(id)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteD(1)
+		w.WriteH(0)
+		w.WriteS(name)
+		w.WriteS("")
+		w.WriteC(0)
+		w.WriteD(0)
+		w.WriteS("")
+	})
+}
+
+func itemCountPacket(objID, count int32, name string) *ReceivedPacket {
+	return buildRaw(opItemCount, func(w *packet.Writer) { w.WriteD(objID); w.WriteS(name); w.WriteD(count) })
+}
+
+// dropPickupTestRun：PvE actor 持 60 瓶藥水（objID 20），站在 (32020,32020)。
+func dropPickupTestRun(t *testing.T) (*worldRun, *worldClient) {
+	t.Helper()
+	run, c, _, _ := restockTestRun(t)
+	c.packets <- buildRaw(opAddItem, func(w *packet.Writer) {
+		w.WriteD(20)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteH(1)
+		w.WriteC(1)
+		w.WriteD(60)
+		w.WriteC(0)
+		w.WriteS("治癒藥水 (60)")
+	})
+	c.packets <- buildRaw(opRemoveItem, func(w *packet.Writer) { w.WriteD(70) }) // 移除 5 瓶那疊，只剩 objID 20
+	time.Sleep(20 * time.Millisecond)
+	return run, c
+}
+
+func TestWorldDropPickupIgnoresNeighbourGroundBeforeOwnDecrement(t *testing.T) {
+	// 兩人同格同時丟：本角色的 handler 排在後面 → 先收到鄰人的地面物 9002，再收到自己 stack 20 的 60→59，最後才是自己的 9001。
+	// 必須撿 9001；若誤選 9002（舊實作）就不會有 9001 的移除與數量回復 → 逾時。
+	run, c := dropPickupTestRun(t)
+	defer close(c.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- groundItemPacket(9002, 32020, 32020, "治癒藥水") // 鄰人 load088 的那瓶
+		c.packets <- itemCountPacket(20, 59, "治癒藥水 (59)")       // 自己的扣除證據
+		c.packets <- groundItemPacket(9001, 32020, 32020, "治癒藥水") // 自己的那瓶
+		time.Sleep(60 * time.Millisecond)
+		// 只回應對 9001 的撿取
+		c.packets <- buildRaw(opWorldRemoveObj, func(w *packet.Writer) { w.WriteD(9001) })
+		c.packets <- itemCountPacket(20, 60, "治癒藥水 (60)")
+	}()
+	if err := run.opDropPickup(c); err != nil {
+		t.Fatalf("應撿回自己的 9001 而非鄰人的 9002: %v", err)
+	}
+	if run.dropPickups.Load() != 0 { // 計數由 pveStep 加，不在 op 內
+		t.Fatal("op 不應自行累加")
+	}
+	// 鏡像：本角色的 handler 排在前面 → 自己的扣除、自己的地面物、再來鄰人的地面物；同樣選 9001
+	run2, c2 := dropPickupTestRun(t)
+	defer close(c2.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c2.packets <- itemCountPacket(20, 59, "治癒藥水 (59)")
+		c2.packets <- groundItemPacket(9001, 32020, 32020, "治癒藥水")
+		c2.packets <- groundItemPacket(9002, 32020, 32020, "治癒藥水")
+		time.Sleep(60 * time.Millisecond)
+		c2.packets <- buildRaw(opWorldRemoveObj, func(w *packet.Writer) { w.WriteD(9001) })
+		c2.packets <- itemCountPacket(20, 60, "治癒藥水 (60)")
+	}()
+	if err := run2.opDropPickup(c2); err != nil {
+		t.Fatalf("自己先丟時也應撿 9001: %v", err)
+	}
+}
+
+func TestWorldDropPickupUnrelatedInventoryChangeDoesNotArm(t *testing.T) {
+	// 別的 stack（objID 72 金幣）的數量變動、以及同 stack 但不是扣 1 的變動（60→61 撿到）都不是本次丟棄的證據：
+	// 之後出現的同格地面物不得被當成自己的；整個等待逾時，且只送了 drop（不送 pickup），診斷標明未收到自身扣除證據。
+	run, c := dropPickupTestRun(t)
+	defer close(c.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- itemCountPacket(72, 99999, "金幣 (99999)")
+		c.packets <- itemCountPacket(20, 61, "治癒藥水 (61)")
+		c.packets <- groundItemPacket(9002, 32020, 32020, "治癒藥水")
+	}()
+	sentBefore := c.sentTotal.Load()
+	err := run.opDropPickup(c)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "尚未收到自身 stack 扣除證據") {
+		t.Fatalf("無自身扣除證據時不得匹配他人地面物，應逾時並說明: %v", err)
+	}
+	if c.sentTotal.Load()-sentBefore != 1 {
+		t.Fatalf("只應送出 drop，不得對他人地面物送 pickup: sent=%d", c.sentTotal.Load()-sentBefore)
+	}
+	// 收到扣除證據但腳下沒出現對應地面物：同樣逾時，診斷標明已收到扣除
+	run2, c2 := dropPickupTestRun(t)
+	defer close(c2.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c2.packets <- itemCountPacket(20, 59, "治癒藥水 (59)")
+		c2.packets <- groundItemPacket(9002, 32021, 32020, "治癒藥水") // 隔壁格
+	}()
+	err = run2.opDropPickup(c2)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "已收到自身扣除但腳下未出現對應地面物") {
+		t.Fatalf("隔壁格地面物不得匹配: %v", err)
+	}
+}

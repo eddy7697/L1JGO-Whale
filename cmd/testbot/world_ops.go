@@ -278,6 +278,45 @@ func predGroundItemNamedAt(selfID int32, name string, x, y int32) func(*Received
 	}
 }
 
+// ownDropTracker 是「先收到自身指定 stack 的扣除證據，再接受緊接其後第一個腳下同名地面物」的單一等待狀態機。
+// 伺服器 ItemGroundSystem.DropItem 在同一個 handler 內依序對本連線送 S_CHANGE_ITEM_USE（或 S_REMOVE_INVENTORY）→
+// S_STATUS → 地面 S_PUT_OBJECT，而 handler 在 input tick 內逐一執行、Session.Send 為 FIFO，所以本連線上
+// 「自己的扣除 → 自己的地面物」之間不會夾進別人的地面物；別人先丟的那瓶只會出現在自己的扣除之前。
+// 在收到扣除證據前的任何地面物都不匹配（即便同格同名），所以兩人同格同時丟不會撿到對方的。
+type ownDropTracker struct {
+	stackObjID  int32 // 自己丟出的背包 stack
+	expectCount int32 // 扣除後應有的數量（stack 原數量 − 丟出量）
+	selfID      int32
+	name        string
+	x, y        int32
+	armed       atomic.Bool // 已收到自身扣除證據
+}
+
+func (d *ownDropTracker) pred(rp *ReceivedPacket) bool {
+	switch rp.Opcode() {
+	case opItemCount:
+		r := rp.NewReader()
+		if r.ReadD() != d.stackObjID {
+			return false // 別的 stack 的變動（撿取、使用、掉落入帳）不是本次丟棄的證據
+		}
+		_ = r.ReadS()
+		if r.ReadD() == d.expectCount {
+			d.armed.Store(true)
+		}
+	case opRemoveItem:
+		if rp.NewReader().ReadD() == d.stackObjID {
+			d.armed.Store(true) // 整疊丟光時伺服器改送移除
+		}
+	case opPutObject:
+		if !d.armed.Load() {
+			return false
+		}
+		gx, gy, id, _, n := parsePutObjectHead(rp)
+		return id != d.selfID && gx == d.x && gy == d.y && baseItemName(n) == d.name
+	}
+	return false
+}
+
 // ---- 操作 ----
 
 // opMove 一步移動：observer 收到 S_MOVE_OBJECT 才算成功；自身回彈 PutObject 視為被拒。
@@ -772,8 +811,10 @@ func (run *worldRun) opDropPickup(c *worldClient) error {
 
 	c.setOp("drop")
 	dropStart := time.Now()
-	// 只接受出現在自己腳下的同名地面物，避免撿到鄰人丟的那瓶
-	ground := c.expect(predGroundItemNamedAt(c.charID, name, px, py))
+	// 只接受「自己這個 stack 扣 1 的證據之後、緊接出現在自己腳下」的同名地面物：
+	// 同格鄰人同時丟同名物時，對方那瓶在自己的扣除之前到達，不會被選到（見 ownDropTracker）。
+	tracker := &ownDropTracker{stackObjID: st.ObjectID, expectCount: st.Count - 1, selfID: c.charID, name: name, x: px, y: py}
+	ground := c.expect(tracker.pred)
 	if err := c.sendDrop(st.ObjectID, 1); err != nil {
 		c.cancel(ground)
 		run.finishOp(c, "drop", dropStart, err)
@@ -781,7 +822,11 @@ func (run *worldRun) opDropPickup(c *worldClient) error {
 	}
 	rp, err := c.wait(ground, run.cfg.OpTimeout)
 	if err != nil {
-		err = fmt.Errorf("等待地面物出現: %w%s", err, c.recentMessages())
+		phase := "尚未收到自身 stack 扣除證據"
+		if tracker.armed.Load() {
+			phase = "已收到自身扣除但腳下未出現對應地面物"
+		}
+		err = fmt.Errorf("等待地面物出現（stack %d %d→%d，%s）: %w%s", st.ObjectID, st.Count, st.Count-1, phase, err, c.recentMessages())
 		run.finishOp(c, "drop", dropStart, err)
 		return err
 	}

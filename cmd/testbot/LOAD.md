@@ -75,6 +75,8 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
   分別記 `los_preflight_blocked`／`step_preflight_blocked`（另列暖機數）。伺服器仍拒絕的施法照舊計 rejected 並留 `rejected_detail`
   （座標＋本地 LOS）。有給 root 但 manifest 用到的任何地圖缺 yaml 或 tile 檔、出生點不在 tile 範圍 → 啟動即失敗（不靜默退回）。
   未給 root 時由伺服器裁決（原行為），但 observer 範圍與回彈遮罩規則仍生效。
+- 自丟自撿：丟出後只接受「自己該 stack 扣 1 的 S_CHANGE_ITEM_USE 之後、緊接出現在腳下」的同名地面物（伺服器同一 handler 內
+  依序送扣除→地面物，連線 FIFO），同格兩人同時丟同名物不會撿到對方的；逾時診斷標明是否已收到自身扣除證據。
 - NPC 解析：商人／倉庫 NPC 以 manifest 的 gfx＋精確座標在視野中解析（不再取「最近同 gfx」）；補給送 buy 前以即時狀態驗證快取 objectID
   （同圖、仍可見、gfx 相同、對物件觀測座標 X／Y 各 ≤ 5，即伺服器 `HandleNpcAction` 規則），失效就重新解析並記 `npc_stale`，不對過期 objID 送出。
 - 排程：`scheduled_at` 時間軸獨立於操作完成時間；前一操作過長時略過槽位而不追趕，報告 `schedule.<role>` 的 offered／achieved／missed／idle 與 `lag.<op>`。
