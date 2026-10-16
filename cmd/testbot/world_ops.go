@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -1098,15 +1099,46 @@ type shopState struct {
 	opened   bool
 }
 
-// resolveNpc 以 manifest 的 gfx＋精確座標在視野中找 NPC objectID。
-// fixture 放置的商人／倉庫 NPC 是靜態的，而熱點佈局同 gfx 商人每 3 格一個：
-// 「最近的同 gfx」（且舊實作的距離是以上一次自身 PutObject 落點算的，不是目前位置）會拿到別人的商人，
-// 之後對它送 buy 會因伺服器 HandleNpcAction 的 5 格規則被靜默丟棄而逾時。找不到就回錯誤，不退回最近者猜測。
+// npcRelocationRadius：伺服器 FindNpcSpawnPoint 對「點」生成的環狀搜尋半徑（spawnSearchRadius 最小 3）。
+// fixture 的商人／倉庫 NPC 以精確點生成，但生成格在當下被占用（同批生成、隨機落點 ±18 的怪）或不可通行時，
+// 伺服器會改放到 manifest 座標 1..3 格內（先試半徑 1）。所以 manifest 座標是「名義位置」，不是觀測位置。
+const npcRelocationRadius = 3
+
+// resolveNpc 以 manifest 的 gfx 與名義座標解析實際 NPC objectID，容許伺服器重新定位：
+//  1. 候選＝同 gfx、離名義座標 <= npcRelocationRadius 的可見物件；
+//  2. 取離名義座標最近者；與次近者等距即歧義，fail-closed；
+//  3. 反向核對：該物件離本 NPC 名義座標，必須嚴格小於離任何其他同 gfx、同圖 manifest NPC 的距離，
+//     否則它是鄰近商人的影像（熱點商人格距 3×2，鄰居停在自己原點時距離 0，一定勝出），fail-closed。
+//
+// 不退回「最近的同 gfx」猜測；找不到就回錯誤並列出候選。
 func (run *worldRun) resolveNpc(c *worldClient, npc worldNpc) (int32, error) {
-	if id := c.objectAtExact(npc.GfxID, npc.X, npc.Y); id != 0 {
-		return id, nil
+	cands := c.objectsByGfxNear(npc.GfxID, npc.X, npc.Y, npcRelocationRadius)
+	if len(cands) == 0 {
+		return 0, fmt.Errorf("%s 視野內名義座標 (%d,%d) %d 格內沒有 gfx=%d 的 NPC %d", c.label, npc.X, npc.Y, npcRelocationRadius, npc.GfxID, npc.NpcID)
 	}
-	return 0, fmt.Errorf("%s 視野內 (%d,%d) 找不到 gfx=%d 的 NPC %d", c.label, npc.X, npc.Y, npc.GfxID, npc.NpcID)
+	sort.Slice(cands, func(i, j int) bool {
+		di, dj := chebyshev(cands[i].x, cands[i].y, npc.X, npc.Y), chebyshev(cands[j].x, cands[j].y, npc.X, npc.Y)
+		if di != dj {
+			return di < dj
+		}
+		return cands[i].id < cands[j].id
+	})
+	best := cands[0]
+	bestDist := chebyshev(best.x, best.y, npc.X, npc.Y)
+	if len(cands) > 1 && chebyshev(cands[1].x, cands[1].y, npc.X, npc.Y) == bestDist {
+		return 0, fmt.Errorf("%s NPC %d 名義座標 (%d,%d) 有多個等距候選 %v，無法辨識", c.label, npc.NpcID, npc.X, npc.Y, cands)
+	}
+	for i := range run.m.Npcs {
+		other := run.m.Npcs[i]
+		if other.GfxID != npc.GfxID || other.MapID != npc.MapID || (other.X == npc.X && other.Y == npc.Y) {
+			continue
+		}
+		if d := chebyshev(best.x, best.y, other.X, other.Y); d <= bestDist {
+			return 0, fmt.Errorf("%s 候選 objID %d 於 (%d,%d) 離 manifest NPC %d (%d,%d) 距離 %d，不比離 NPC %d (%d,%d) 距離 %d 更近，視為鄰近商人的影像",
+				c.label, best.id, best.x, best.y, i, other.X, other.Y, d, npc.NpcID, npc.X, npc.Y, bestDist)
+		}
+	}
+	return best.id, nil
 }
 
 // errNpcStale：快取的 NPC objectID 已不可用（不同圖／不在視野／gfx 不符／即時距離超過 5 格）；沒有送出任何封包。
@@ -1125,10 +1157,12 @@ func (run *worldRun) verifyNpcTarget(c *worldClient, st *shopState, npc worldNpc
 	if gfx != npc.GfxID {
 		return fmt.Errorf("%w: objID %d gfx=%d ≠ %d", errNpcStale, st.npcObjID, gfx, npc.GfxID)
 	}
-	// fixture 的商人／倉庫 NPC 是靜態的：觀測座標必須等於 manifest 精確座標，
-	// 否則在 5 格內的另一個同 gfx 商人（熱點每 3 格一個）仍會通過距離檢查而被沿用。
-	if ox != npc.X || oy != npc.Y {
-		return fmt.Errorf("%w: objID %d 位於 (%d,%d) ≠ manifest NPC %d 座標 (%d,%d)", errNpcStale, st.npcObjID, ox, oy, npc.NpcID, npc.X, npc.Y)
+	// 以目前視野重新解析（容許伺服器重新定位，但互為最近）：快取的 objID 必須就是目前的解析結果，
+	// 否則它是 5 格內另一個同 gfx 商人（熱點每 3 格一個）被沿用。
+	if id, rerr := run.resolveNpc(c, npc); rerr != nil {
+		return fmt.Errorf("%w: objID %d 無法再解析：%v", errNpcStale, st.npcObjID, rerr)
+	} else if id != st.npcObjID {
+		return fmt.Errorf("%w: objID %d 位於 (%d,%d) 不是目前解析結果 %d（manifest NPC %d 名義座標 (%d,%d)）", errNpcStale, st.npcObjID, ox, oy, id, npc.NpcID, npc.X, npc.Y)
 	}
 	px, py, _ := c.position()
 	if abs32(px-ox) > npcActionRange || abs32(py-oy) > npcActionRange {

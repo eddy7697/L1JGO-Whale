@@ -73,7 +73,9 @@ type worldReport struct {
 	EventsDropped         int64       `json:"events_dropped"`
 	Disconnects           int64       `json:"disconnects"`
 	PacketBufferOverflows int64       `json:"packet_buffer_overflows"`
-	SentPackets           int64       `json:"sent_packets"`
+	// LoginBacklogEvicted：登入期 backlog（512）滿而淘汰的封包總數；>0 表示熱點登入壅塞，狀態已由 trackLoginState 保住（診斷）。
+	LoginBacklogEvicted int64 `json:"login_backlog_evicted"`
+	SentPackets         int64 `json:"sent_packets"`
 	// OK：沒有錯誤／逾時／斷線／溢出／資產不符。
 	OK      bool   `json:"ok"`
 	Failure string `json:"failure,omitempty"`

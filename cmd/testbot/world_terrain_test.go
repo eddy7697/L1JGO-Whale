@@ -698,10 +698,10 @@ func TestWorldResolveNpcUsesExactManifestCoordinates(t *testing.T) {
 	if err != nil || id != 4242 {
 		t.Fatalf("應以 manifest 座標精確解析到 A=4242: %d %v", id, err)
 	}
-	// 座標不符就不猜
+	// 名義座標偏 1 格但視野裡的物件就停在另一個 manifest NPC 的原點：是鄰居的影像，不得認領
 	npc.X = 32031
-	if _, err := run.resolveNpc(c, npc); err == nil {
-		t.Fatal("座標不符時不得退回最近者")
+	if _, err := run.resolveNpc(c, npc); err == nil || !strings.Contains(err.Error(), "鄰近商人的影像") {
+		t.Fatalf("更接近其他 manifest NPC 的候選不得認領: %v", err)
 	}
 }
 
@@ -735,7 +735,7 @@ func TestWorldRestockRevalidatesCachedNpcBeforeBuy(t *testing.T) {
 	evs, _ := run.events.snapshot()
 	var stale bool
 	for _, e := range evs {
-		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "objID 4343") && strings.Contains(e.Detail, "≠ manifest") {
+		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "objID 4343") && strings.Contains(e.Detail, "不是目前解析結果 4242") {
 			stale = true
 		}
 	}
@@ -1000,7 +1000,7 @@ func TestWorldRestockRejectsSameGfxNpcWithinRangeAtWrongCoordinates(t *testing.T
 	evs, _ := run.events.snapshot()
 	var seen bool
 	for _, e := range evs {
-		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "(32036,32040) ≠ manifest NPC 70008 座標 (32030,32040)") {
+		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "(32036,32040) 不是目前解析結果 4242") {
 			seen = true
 		}
 	}
@@ -1433,5 +1433,139 @@ func TestWorldObserverInRangeRejectsNilSelfClosedAndPicksLiveAlternate(t *testin
 	op, executed, err := run.socialStep(contextWithTimeout(t), a, st)
 	if op != "chat" || executed || !errors.Is(err, errNoAction) || a.sentTotal.Load() != 0 {
 		t.Fatalf("observer 斷線的 chat 應 pre-send idle: %s %v %v sent=%d", op, executed, err, a.sentTotal.Load())
+	}
+}
+
+func TestWorldResolveNpcToleratesServerRelocationButNotNeighbours(t *testing.T) {
+	// 熱點佈局：本商人名義 (33196,32224)、鄰居商人 (33193,32224)／(33199,32224)／(33196,32222)／(33196,32226)
+	m := exampleWorldManifest()
+	m.Npcs = []worldNpc{
+		{Role: "merchant", NpcID: 70008, GfxID: 1513, MapID: 4, X: 33196, Y: 32224},
+		{Role: "merchant", NpcID: 70008, GfxID: 1513, MapID: 4, X: 33193, Y: 32224},
+		{Role: "merchant", NpcID: 70008, GfxID: 1513, MapID: 4, X: 33199, Y: 32224},
+		{Role: "merchant", NpcID: 70008, GfxID: 1513, MapID: 4, X: 33196, Y: 32222},
+		{Role: "merchant", NpcID: 70008, GfxID: 1513, MapID: 4, X: 33196, Y: 32226},
+		{Role: "warehouse", NpcID: 60001, GfxID: 10669, MapID: 4, X: 33196, Y: 32225},
+	}
+	run := &worldRun{cfg: &loadConfig{}, m: m}
+	c := newTestWorldClient(t, nil)
+	defer close(c.packets)
+	put := func(id, x, y int32, gfx uint16) {
+		c.mu.Lock()
+		c.objects[id] = seenObject{X: x, Y: y, Gfx: gfx, Name: "$1732"}
+		c.mu.Unlock()
+	}
+	// 鄰居全部停在原點；本商人被伺服器重新定位到 (33197,32224)（半徑 1）；倉庫 NPC 不同 gfx 不干擾
+	put(5001, 33193, 32224, 1513)
+	put(5002, 33199, 32224, 1513)
+	put(5003, 33196, 32222, 1513)
+	put(5004, 33196, 32226, 1513)
+	put(5005, 33196, 32225, 10669)
+	put(5000, 33197, 32224, 1513)
+	id, err := run.resolveNpc(c, m.Npcs[0])
+	if err != nil || id != 5000 {
+		t.Fatalf("重新定位 1 格的本商人應被解析: %d %v", id, err)
+	}
+	// 鄰居各自也解析到自己（反向核對不受本商人偏移影響）
+	for i, want := range map[int]int32{1: 5001, 2: 5002, 3: 5003, 4: 5004} {
+		if got, err := run.resolveNpc(c, m.Npcs[i]); err != nil || got != want {
+			t.Fatalf("鄰居 %d 應解析到自己的影像 %d: %d %v", i, want, got, err)
+		}
+	}
+	// 本商人不在視野（還沒重建），只剩鄰居：半徑 3 內雖有鄰居影像，但它們離自己的名義座標更近 → 不得認領
+	c.mu.Lock()
+	delete(c.objects, 5000)
+	c.mu.Unlock()
+	if _, err := run.resolveNpc(c, m.Npcs[0]); err == nil || !strings.Contains(err.Error(), "鄰近商人的影像") {
+		t.Fatalf("只剩鄰居時不得認領: %v", err)
+	}
+	// 半徑 3 外的物件不算候選
+	put(5006, 33200, 32224, 1513)
+	if _, err := run.resolveNpc(c, m.Npcs[0]); err == nil {
+		t.Fatal("4 格外不得成為候選")
+	}
+	// 等距兩個候選（本商人重新定位到 (33195,32224) 與另一個不明影像 (33197,32224)）：歧義 fail-closed
+	c.mu.Lock()
+	delete(c.objects, 5006)
+	c.mu.Unlock()
+	put(5000, 33195, 32224, 1513)
+	put(5007, 33197, 32224, 1513)
+	if _, err := run.resolveNpc(c, m.Npcs[0]); err == nil || !strings.Contains(err.Error(), "等距候選") {
+		t.Fatalf("等距候選應歧義: %v", err)
+	}
+	// 快取驗證走同一規則：鄰居 5002 在 5 格內且 gfx 相同，但不是解析結果 → stale
+	c.mu.Lock()
+	delete(c.objects, 5007)
+	c.mu.Unlock()
+	c.setPosition(33197, 32224, 0)
+	c.stateMu.Lock()
+	c.mapID = 4
+	c.stateMu.Unlock()
+	if verr := run.verifyNpcTarget(c, &shopState{npcObjID: 5002}, m.Npcs[0]); verr == nil || !errors.Is(verr, errNpcStale) {
+		t.Fatalf("5 格內的鄰居不得通過驗證: %v", verr)
+	}
+	if verr := run.verifyNpcTarget(c, &shopState{npcObjID: 5000}, m.Npcs[0]); verr != nil {
+		t.Fatalf("重新定位後的本商人應通過驗證: %v", verr)
+	}
+}
+
+func TestWorldLoginBacklogEvictionKeepsMapEquipAndVitals(t *testing.T) {
+	// 模擬熱點登入：S_WORLD／S_OwnCharStatus／0x42 之後湧入 600 個廣播封包，backlog（512）淘汰最早的那些。
+	names := newItemNameIndex()
+	b := &botClient{label: "t", names: names, inv: map[int32]*invStack{}, objects: map[int32]seenObject{},
+		packets: make(chan *ReceivedPacket, botPacketBuffer), done: make(chan struct{})}
+	b.charID = 1001
+	actor := &worldActor{Index: 0, Role: roleWorldPvE, MapID: 4}
+	c := newWorldClient(b, actor, 50, nil)
+	b.onEvict = c.trackLoginState
+	b.packets <- buildRaw(opWorldMapID, func(w *packet.Writer) { w.WriteH(4) })
+	b.packets <- buildRaw(opWorldStatus, func(w *packet.Writer) {
+		w.WriteD(1001)
+		w.WriteC(50)
+		w.WriteD(0)
+		for i := 0; i < 6; i++ {
+			w.WriteC(10)
+		}
+		w.WriteD(500)
+		w.WriteD(500)
+		w.WriteD(400)
+		w.WriteD(500)
+		w.WriteD(0)
+		w.WriteD(0)
+		w.WriteC(0)
+		w.WriteC(60)
+	})
+	for _, obj := range []int32{77, 78, 79} {
+		b.packets <- buildRaw(opWorldCharSync, func(w *packet.Writer) { w.WriteC(0x42); w.WriteD(obj); w.WriteC(1); w.WriteC(1) })
+	}
+	for i := 0; i < 600; i++ {
+		b.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(900000 + int32(i)); w.WriteH(33000); w.WriteH(32000); w.WriteC(2) })
+	}
+	b.packets <- buildRaw(opHypertext, func(w *packet.Writer) { w.WriteD(1); w.WriteS("sentinel") })
+	if _, err := b.waitFor(time.Second, predOpcode(opHypertext)); err != nil {
+		t.Fatalf("登入等待: %v", err)
+	}
+	if b.evicted.Load() == 0 {
+		t.Fatal("前置：應有封包被淘汰")
+	}
+	c.startDispatcher()
+	defer close(b.packets)
+	if c.currentMap() != 4 {
+		t.Fatalf("被淘汰的 S_WORLD 仍須保住地圖: map=%d", c.currentMap())
+	}
+	hp, maxHP, mp, _ := c.vitals()
+	if hp != 500 || maxHP != 500 || mp != 400 || c.weightPercent() == 0 {
+		t.Fatalf("被淘汰的 S_OwnCharStatus 仍須保住 HP/MP/負重: %d/%d %d w=%d", hp, maxHP, mp, c.weightPercent())
+	}
+	for _, obj := range []int32{77, 78, 79} {
+		if !c.isEquipped(obj) {
+			t.Fatalf("被淘汰的 0x42 仍須保住裝備欄: obj %d", obj)
+		}
+	}
+	// 淘汰保住的狀態與事後 0x42 脫裝一致
+	c.packets <- buildRaw(opWorldCharSync, func(w *packet.Writer) { w.WriteC(0x42); w.WriteD(78); w.WriteC(1); w.WriteC(0) })
+	time.Sleep(20 * time.Millisecond)
+	if c.isEquipped(78) || !c.isEquipped(77) {
+		t.Fatal("脫裝封包應只影響該物件")
 	}
 }

@@ -606,6 +606,11 @@ func (run *worldRun) loginAll() error {
 				errs[i] = fmt.Errorf("%s: %w", account, err)
 				return
 			}
+			// world client 先建立、再登入：登入期 backlog（上限 512）被熱點廣播擠爆時，
+			// 被淘汰的最舊封包（S_WORLD／S_OwnCharStatus／0x42 裝備欄）先經 trackLoginState 保住狀態。
+			c := newWorldClient(b, actor, m.Pace.MaxPacketsPerSec, run.ledger)
+			c.acquisitions = run.acquisitionSet()
+			b.onEvict = c.trackLoginState
 			if err := b.loginBot(account, cfg.Password, cfg.LoginTimeout); err != nil {
 				b.close()
 				errs[i] = fmt.Errorf("%s: %w", account, err)
@@ -613,8 +618,6 @@ func (run *worldRun) loginAll() error {
 				return
 			}
 			run.loginMetrics.record(outcomeSuccess, time.Since(started), true, started)
-			c := newWorldClient(b, actor, m.Pace.MaxPacketsPerSec, run.ledger)
-			c.acquisitions = run.acquisitionSet()
 			c.startDispatcher()
 			run.clients[i] = c
 		}(i)
@@ -1974,6 +1977,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 	var sent int64
 	for _, c := range run.clients {
 		r.PacketBufferOverflows += c.overflows.Load()
+		r.LoginBacklogEvicted += c.evicted.Load()
 		sent += c.sentTotal.Load()
 	}
 	r.SentPackets = sent

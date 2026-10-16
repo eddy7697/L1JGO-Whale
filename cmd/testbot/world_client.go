@@ -179,6 +179,50 @@ func newWorldClient(b *botClient, actor *worldActor, ppsMax int, ledger *assetLe
 	return c
 }
 
+// trackLoginState 只套用與順序無關、可重複套用的登入期狀態：地圖 ID、S_OwnCharStatus 的 HP／MP／負重、
+// S_HIT_POINT／S_MANA_POINT、S_EquipmentSlot 0x42。供 backlog 淘汰時先保住；不清物件表（S_WORLD 的清表
+// 必須保留給 handle 的順序處理）、不計 hpIncreaseSeq、不觸發等待者或資產事件。
+func (c *worldClient) trackLoginState(rp *ReceivedPacket) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	switch rp.Opcode() {
+	case opWorldMapID:
+		c.mapID = int16(rp.NewReader().ReadH())
+	case opWorldStatus:
+		r := rp.NewReader()
+		if r.ReadD() == c.charID || c.charID == 0 {
+			_ = r.ReadC()
+			_ = r.ReadD()
+			for i := 0; i < 6; i++ {
+				_ = r.ReadC()
+			}
+			c.hp, c.maxHP = r.ReadD(), r.ReadD()
+			c.mp, c.maxMP = r.ReadD(), r.ReadD()
+			_ = r.ReadD()
+			_ = r.ReadD()
+			_ = r.ReadC()
+			c.weight242 = r.ReadC()
+		}
+	case opWorldHP:
+		r := rp.NewReader()
+		c.hp, c.maxHP = r.ReadD(), r.ReadD()
+	case opWorldMana:
+		r := rp.NewReader()
+		c.mp, c.maxMP = r.ReadD(), r.ReadD()
+	case opWorldCharSync:
+		r := rp.NewReader()
+		if r.ReadC() == 0x42 {
+			obj := r.ReadD()
+			_ = r.ReadC()
+			if r.ReadC() == 1 {
+				c.equipped[obj] = true
+			} else {
+				delete(c.equipped, obj)
+			}
+		}
+	}
+}
+
 // startDispatcher 在登入完成後啟動；之後不得再呼叫 botClient.waitFor。
 // 登入期間留在 backlog 的封包先行處理，確保 NPC PutObject 與背包清單進入狀態。
 func (c *worldClient) startDispatcher() {
@@ -647,6 +691,25 @@ func (c *worldClient) objectInfo(id int32) (x, y int32, gfx uint16, ok bool) {
 		return 0, 0, 0, false
 	}
 	return obj.X, obj.Y, obj.Gfx, true
+}
+
+// objCandidate 是一個可見物件的 id／座標快照。
+type objCandidate struct {
+	id   int32
+	x, y int32
+}
+
+// objectsByGfxNear 列出 gfx 相同、離 (x,y) Chebyshev <= radius 的非自身可見物件（供 NPC 解析）。
+func (c *worldClient) objectsByGfxNear(gfx uint16, x, y, radius int32) []objCandidate {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []objCandidate
+	for id, obj := range c.objects {
+		if id != c.charID && obj.Gfx == gfx && chebyshev(obj.X, obj.Y, x, y) <= radius {
+			out = append(out, objCandidate{id: id, x: obj.X, y: obj.Y})
+		}
+	}
+	return out
 }
 
 // objectAtExact 在可見物件中找 gfx 相同且座標精確等於 (x,y) 的非自身物件；找不到回 0。

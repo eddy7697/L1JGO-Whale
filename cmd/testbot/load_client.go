@@ -78,6 +78,11 @@ type botClient struct {
 	objects map[int32]seenObject // 可見物件快照（S_PUT_OBJECT / S_REMOVE_OBJECT）
 
 	overflows atomic.Int64 // 收包緩衝溢出次數（丟棄最舊封包）
+	// evicted：登入期 backlog 達上限而被淘汰的最舊封包數；onEvict 讓上層在淘汰當下先保住與順序無關的狀態
+	//（world 模式：S_WORLD 地圖、S_OwnCharStatus、S_EquipmentSlot 0x42），否則熱點登入時其他 bot 的廣播會把
+	// enterworld 最早的幾個封包擠出 backlog，之後 startDispatcher 重放時這些狀態就永久遺失。
+	evicted atomic.Int64
+	onEvict func(*ReceivedPacket)
 
 	packets chan *ReceivedPacket
 	done    chan struct{}
@@ -198,6 +203,18 @@ func (b *botClient) clearBacklog() {
 	}
 }
 
+// evictOldest 在 backlog 達上限時淘汰最舊封包；淘汰前交給 onEvict（若有）保住登入期狀態，並計數。
+func (b *botClient) evictOldest() {
+	for len(b.backlog) >= botBacklogMax {
+		oldest := b.backlog[0]
+		b.backlog = b.backlog[1:]
+		b.evicted.Add(1)
+		if b.onEvict != nil {
+			b.onEvict(oldest)
+		}
+	}
+}
+
 // drainIntoBacklog 非阻塞地把佇列中的封包全部移入 backlog（經過 track）。
 func (b *botClient) drainIntoBacklog() {
 	for {
@@ -207,9 +224,7 @@ func (b *botClient) drainIntoBacklog() {
 				return
 			}
 			b.track(rp)
-			if len(b.backlog) >= botBacklogMax {
-				b.backlog = b.backlog[1:]
-			}
+			b.evictOldest()
 			b.backlog = append(b.backlog, rp)
 		default:
 			return
@@ -238,9 +253,7 @@ func (b *botClient) waitFor(timeout time.Duration, pred func(*ReceivedPacket) bo
 			if pred(rp) {
 				return rp, nil
 			}
-			if len(b.backlog) >= botBacklogMax {
-				b.backlog = b.backlog[1:]
-			}
+			b.evictOldest()
 			b.backlog = append(b.backlog, rp)
 		case <-b.done:
 			// 收包結束：先把剩餘封包讀完

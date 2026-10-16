@@ -83,8 +83,13 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
   chat 逾時附上 sender 是否收到自己的 S_SAY echo（伺服器對一般聊天會回送本人）與等待起始／逾時時雙方狀態。
 - 自丟自撿：丟出後只接受「自己該 stack 扣 1 的 S_CHANGE_ITEM_USE 之後、緊接出現在腳下」的同名地面物（伺服器同一 handler 內
   依序送扣除→地面物，連線 FIFO），同格兩人同時丟同名物不會撿到對方的；逾時診斷標明是否已收到自身扣除證據。
-- NPC 解析：商人／倉庫 NPC 以 manifest 的 gfx＋精確座標在視野中解析（不再取「最近同 gfx」）；補給送 buy 前以即時狀態驗證快取 objectID
-  （同圖、仍可見、gfx 相同、對物件觀測座標 X／Y 各 ≤ 5，即伺服器 `HandleNpcAction` 規則），失效就重新解析並記 `npc_stale`，不對過期 objID 送出。
+- NPC 解析：伺服器對 fixture 的點生成 NPC 會在生成格被占用／不可通行時改放到名義座標 1..3 格內（`FindNpcSpawnPoint` 環狀搜尋），
+  所以 manifest 座標是名義位置。解析規則：同 gfx、離名義座標 ≤3 格的候選中取最近者，等距即歧義；且該物件離本 NPC 名義座標必須嚴格
+  小於離任何其他同 gfx manifest NPC 的距離（鄰居停在原點時距離 0 一定勝出）；不退回「最近同 gfx」。補給送 buy 前以同一規則重新解析，
+  快取 objectID 不等於解析結果、不同圖、不可見或對物件觀測座標 X／Y 超過 5（伺服器 `HandleNpcAction` 規則）即 `npc_stale`，不對過期 objID 送出。
+- 登入 backlog：登入期 backlog 上限 512，熱點登入時其他 bot 的廣播會把 enterworld 最早的封包（S_WORLD、S_OwnCharStatus、0x42 裝備欄）擠出；
+  被淘汰的封包先經 `trackLoginState` 保住地圖／HP／MP／裝備狀態，淘汰總數記 `login_backlog_evicted`。否則該 actor 地圖為 0（找不到旁觀者）、
+  裝備欄缺件（資產核對 equipped mismatch）。
 - 排程：`scheduled_at` 時間軸獨立於操作完成時間；前一操作過長時略過槽位而不追趕，報告 `schedule.<role>` 的 offered／achieved／missed／idle 與 `lag.<op>`。
 - 節奏：移動 ≥ 200ms、近戰 ≥ 1300ms、施法 ≥ 1500ms、藥水 ≥ 1000ms，每連線 ≤ 20 pps（`pace`）。MP 不足記 `resource` 事件並改近戰 30 秒。
 - 資產：所有背包變動（含 warmup、掉落、消耗、商店、手續費）寫入 `<json>.events.ndjson`，報告含 `asset_aggregates`、`asset_checks`、每位 actor 的 `holdings`（背包與倉庫）。
