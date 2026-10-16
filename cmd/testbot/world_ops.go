@@ -980,6 +980,8 @@ func (run *worldRun) opPotion(c *worldClient) error {
 		hp, maxHP, _, _ := c.vitals()
 		return fmt.Errorf("等待藥水消耗: %w (hp=%d/%d stack=%d×%d)%s", err, hp, maxHP, st.ObjectID, st.Count, c.recentMessages())
 	}
+	// 成功證據到達才記 ack：伺服器的藥水使用延遲自「處理」時間起算，下一瓶的合法 not-before 以此為下限（pacePotion）
+	c.markPotionAck()
 	return nil
 }
 

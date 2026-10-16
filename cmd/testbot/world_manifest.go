@@ -44,6 +44,7 @@ type worldPace struct {
 	AttackIntervalMS int `json:"attack_interval_ms"`  // 兩次近戰最小間隔（預設 1300，對應 atk_speed 1320）
 	CastIntervalMS   int `json:"cast_interval_ms"`    // 兩次施法最小間隔（預設 1500；另受技能 reuse_delay）
 	PotionIntervalMS int `json:"potion_interval_ms"`  // 兩次喝水最小間隔（預設 1000）
+	PotionDelayMS    int `json:"potion_delay_ms"`     // 伺服器治癒藥水使用延遲（預設 500；etcitem 40010 delay_time，自伺服器處理時間起算）
 	MaxPacketsPerSec int `json:"max_packets_per_sec"` // 每連線送出上限（預設 20；伺服器 60 即斷線）
 	HealBelowPercent int `json:"heal_below_percent"`  // PvE 血量低於此百分比先補血（預設 50）
 }
@@ -246,6 +247,7 @@ func (m *worldManifest) applyDefaults() error {
 	setDefaultInt(&p.AttackIntervalMS, 1300)
 	setDefaultInt(&p.CastIntervalMS, 1500)
 	setDefaultInt(&p.PotionIntervalMS, 1000)
+	setDefaultInt(&p.PotionDelayMS, 500)
 	setDefaultInt(&p.MaxPacketsPerSec, 20)
 	setDefaultInt(&p.HealBelowPercent, 50)
 	it := &m.Items

@@ -922,6 +922,22 @@ func pacedWait(ctx context.Context, last *time.Time, min time.Duration) (bool, t
 	return ctx.Err() == nil, waited
 }
 
+// pacePotion 喝水的合法 not-before = max(上次送出＋PotionIntervalMS, 上次成功證據＋PotionDelayMS＋1ms)。
+// 伺服器對治癒藥水的使用延遲（handler/item.go hasItemDelay，etcitem 40010 delay_time 500）在 UseConsumable 前靜默 return，
+// 且自伺服器處理時間起算；若上一瓶因伺服器停頓延後數秒才處理並回覆，只看送出間隔會立刻再送而撞進冷卻 → 真逾時。
+// 正常回覆（數十 ms）時 1s 送出間隔仍主導，不整體降速；沒有 ack 記錄時只看送出間隔。等待計入 cooldownWait（合法冷卻）。
+func (run *worldRun) pacePotion(ctx context.Context, st *actorState, c *worldClient) bool {
+	interval := time.Duration(run.m.Pace.PotionIntervalMS) * time.Millisecond
+	if ack := c.potionAck(); !ack.IsZero() {
+		// 以「等效送出時間」表達 ack 下限：eff+interval == ack+delay+1ms
+		eff := ack.Add(time.Duration(run.m.Pace.PotionDelayMS)*time.Millisecond + time.Millisecond - interval)
+		if eff.After(st.lastPotion) {
+			st.lastPotion = eff
+		}
+	}
+	return st.pace(ctx, &st.lastPotion, interval)
+}
+
 // pace 與 paced 相同，但把合法冷卻等待累積到 cooldownWait，供 advance 從完成時間扣除。
 func (st *actorState) pace(ctx context.Context, last *time.Time, min time.Duration) bool {
 	ok, waited := pacedWait(ctx, last, min)
@@ -1086,6 +1102,29 @@ func (run *worldRun) noObserver(c *worldClient, st *actorState) (string, bool, e
 	return "move", false, errNoAction
 }
 
+// longIdleAfter／longIdleNoteCap：有可用 observer 卻連續找不到可達目標的診斷門檻與每 actor 上限。
+// 只留事件（observer／自身位置、可見但不可達的活怪數、避開中的目標數），不巡邏、不改目標選擇。
+const (
+	longIdleAfter   = 30 * time.Second
+	longIdleNoteCap = 3
+)
+
+func (run *worldRun) noteLongIdle(c *worldClient, st *actorState, obs *worldClient, unreachable int) {
+	now := time.Now()
+	if st.idleSince.IsZero() {
+		st.idleSince = now
+		return
+	}
+	if now.Sub(st.idleSince) < longIdleAfter || st.longIdleNotes >= longIdleNoteCap {
+		return
+	}
+	st.longIdleNotes++
+	st.idleSince = now
+	px, py, _ := c.position()
+	run.noteAt(c, "pve_idle", "long_idle", now, fmt.Sprintf("連續 %s 以上找不到可達目標（第 %d/%d 筆）：自身 (%d,%d) map %d，observer %s，可見活怪不可達 %d，避開中 %d",
+		longIdleAfter, st.longIdleNotes, longIdleNoteCap, px, py, c.currentMap(), obs.whereabouts(), unreachable, len(st.avoidTargets)))
+}
+
 // rejectAvoidDuration：被伺服器 LOS／距離拒絕後避開同一目標的時間。
 const rejectAvoidDuration = 20 * time.Second
 
@@ -1243,6 +1282,8 @@ type actorState struct {
 	needsHomeRecovery                          bool                // 重生成功後且重生點≠出生點時設定，成功回家才清除
 	needsHealRecovery                          bool                // 重生後先補到 recoverHPPercent
 	needsPostHome                              bool                // 回家後恢復朝向／步數
+	idleSince                                  time.Time           // 有可用 observer 但連續找不到可達目標的起點（找到目標即歸零）
+	longIdleNotes                              int                 // 已留下的 long_idle 診斷筆數（每 actor 上限 longIdleNoteCap）
 	recoverHeals                               int
 	zeroDamage                                 int64
 	cycle                                      int
@@ -1293,7 +1334,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 				return "cast_heal", true, err
 			}
 		}
-		if !st.pace(ctx, &st.lastPotion, time.Duration(pace.PotionIntervalMS)*time.Millisecond) {
+		if !run.pacePotion(ctx, st, c) {
 			return "potion", false, nil
 		}
 		if c.countOf(run.m.Items.HealPotion) == 0 {
@@ -1360,10 +1401,18 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 				}
 				run.countPreflight(c, "pve_idle", "no_reachable_target", &run.noReachableTarget, &run.noReachableTargetWarmup, detail)
 			}
+			if obs == nil {
+				// 沒有可用 observer：離家的 actor 走既有回家恢復（noObserver 只在離開出生點時排入），槽位仍是 idle
+				run.noObserver(c, st)
+				st.idleSince = time.Time{}
+			} else {
+				run.noteLongIdle(c, st, obs, unreachable)
+			}
 			return "pve_idle", false, nil
 		}
 		st.targetID = id
 	}
+	st.idleSince = time.Time{}
 	dist := chebyshev(px, py, tx, ty)
 	// 目標超過伺服器攻擊接受範圍（已知目標 > 20 格會被靜默忽略）：放棄該目標，不原地重送
 	if dist > 20 {
@@ -1758,7 +1807,7 @@ func (run *worldRun) npcStep(ctx context.Context, c *worldClient, st *actorState
 			run.shopPaid.Add(shopPaymentForListPrice(it.ShopBuyPrice, it.ShopBuyQty, run.m.Npcs[c.actor.ShopNpc].CastleTaxRate))
 		}
 	case "potion":
-		if !st.pace(ctx, &st.lastPotion, time.Duration(run.m.Pace.PotionIntervalMS)*time.Millisecond) {
+		if !run.pacePotion(ctx, st, c) {
 			return op, false, nil
 		}
 		err = run.opPotion(c)

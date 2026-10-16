@@ -2083,3 +2083,218 @@ func TestWorldManaTrackerStartsFromMPAtRegistration(t *testing.T) {
 		t.Fatalf("治療：回魔先套用後的扣魔應受理: %v", err)
 	}
 }
+
+// 喝水節奏：伺服器對治癒藥水有 500ms 使用延遲（etcitem 40010 delay_id 2 / delay_time 500；handler/item.go hasItemDelay
+// 在 UseConsumable 前靜默 return），延遲以伺服器「處理」時間起算。bot 原本只以「上次送出＋1s」節奏；若上一瓶因伺服器停頓
+// 延後 2 秒才被處理並回覆，1s 早已過去，下一瓶立刻送出就撞進冷卻而被靜默拒絕 → 真逾時。
+// 修正：not-before = max(上次送出＋interval, 上次成功證據＋delay＋1ms)；正常 30ms 回覆時 1s 間隔仍是主導，不降速。
+func TestWorldPotionPaceHonoursServerDelayAfterLateAck(t *testing.T) {
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	ctx := contextWithTimeout(t)
+	// 1. 正常：上次送出 970ms 前、ack 在送出後 30ms → 只等到 send+1s（約 30ms），不是 ack+501ms
+	now := time.Now()
+	st.lastPotion = now.Add(-970 * time.Millisecond)
+	c.setPotionAckForTest(now.Add(-940 * time.Millisecond))
+	started := time.Now()
+	if !run.pacePotion(ctx, st, c) {
+		t.Fatal("pace 應成功")
+	}
+	if el := time.Since(started); el > 200*time.Millisecond {
+		t.Fatalf("正常 ack 不得額外降速: 等了 %v", el)
+	}
+	// 2. 延遲 ack：上次送出 2s 前（1s 間隔早已過），ack 在 100ms 前 → 必須等到 ack+501ms（約 400ms）
+	now = time.Now()
+	st.lastPotion = now.Add(-2 * time.Second)
+	c.setPotionAckForTest(now.Add(-100 * time.Millisecond))
+	started = time.Now()
+	if !run.pacePotion(ctx, st, c) {
+		t.Fatal("pace 應成功")
+	}
+	if el := time.Since(started); el < 395*time.Millisecond || el > 700*time.Millisecond {
+		t.Fatalf("延遲 ack 後下一瓶須等到 ack+501ms: 等了 %v", el)
+	}
+	if time.Since(st.lastPotion) > 50*time.Millisecond {
+		t.Fatalf("lastPotion 應更新為本次送出時間: %v", st.lastPotion)
+	}
+	// 3. 無 ack 記錄（從未成功）：只看送出間隔
+	st.lastPotion = time.Now().Add(-2 * time.Second)
+	c.setPotionAckForTest(time.Time{})
+	started = time.Now()
+	run.pacePotion(ctx, st, c)
+	if el := time.Since(started); el > 50*time.Millisecond {
+		t.Fatalf("沒有 ack 記錄不得等待: %v", el)
+	}
+	// 4. 等待可取消
+	cctx, cancel := context.WithCancel(context.Background())
+	st.lastPotion = time.Now().Add(-2 * time.Second)
+	c.setPotionAckForTest(time.Now())
+	go func() { time.Sleep(20 * time.Millisecond); cancel() }()
+	started = time.Now()
+	if run.pacePotion(cctx, st, c) || time.Since(started) > 300*time.Millisecond {
+		t.Fatalf("取消 ctx 應立刻回 false: %v", time.Since(started))
+	}
+}
+
+// opPotion 的 ack 只在成功證據到達時記錄：延遲 150ms 的回覆 → latency 含該延遲、ack≈回覆時間；真逾時不記 ack、不改判。
+func TestWorldOpPotionRecordsAckOnlyOnEvidence(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	if !c.potionAck().IsZero() {
+		t.Fatal("前置：尚無 ack")
+	}
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		c.packets <- worldItemCountPacket(20, 59, "治癒藥水 (59)")
+	}()
+	started := time.Now()
+	if err := run.opPotion(c); err != nil {
+		t.Fatalf("喝水應成功: %v", err)
+	}
+	lat := time.Since(started)
+	if lat < 140*time.Millisecond {
+		t.Fatalf("latency 必須如實含伺服器延遲: %v", lat)
+	}
+	ack := c.potionAck()
+	if ack.IsZero() || ack.Sub(started) < 140*time.Millisecond {
+		t.Fatalf("ack 應為證據到達時間，不是送出時間: %v (started+%v)", ack, ack.Sub(started))
+	}
+	// 真逾時：無回覆 → errTimeout，ack 不變
+	before := c.potionAck()
+	if err := run.opPotion(c); !errors.Is(err, errTimeout) {
+		t.Fatalf("無回覆應為真逾時: %v", err)
+	}
+	if !c.potionAck().Equal(before) {
+		t.Fatal("失敗不得偽造 ack")
+	}
+}
+
+// manifest pace.potion_delay_ms：省略 → 500；明示保留；未知欄位仍拒絕
+func TestWorldManifestPotionDelayDefault(t *testing.T) {
+	m := exampleWorldManifest()
+	m.Pace.PotionDelayMS = 0
+	loaded, err := loadWorldManifest(writeManifest(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Pace.PotionDelayMS != 500 {
+		t.Fatalf("省略 potion_delay_ms 應預設 500: %d", loaded.Pace.PotionDelayMS)
+	}
+	m.Pace.PotionDelayMS = 700
+	loaded, err = loadWorldManifest(writeManifest(t, m))
+	if err != nil || loaded.Pace.PotionDelayMS != 700 {
+		t.Fatalf("明示值應保留: %d %v", loaded.Pace.PotionDelayMS, err)
+	}
+	path := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(path, []byte(`{"schema_version":1,"actors":[],"pace":{"potion_delay_m":500}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadWorldManifest(path); err == nil || !strings.Contains(err.Error(), "unknown") {
+		t.Fatalf("pace 內未知欄位仍應拒絕: %v", err)
+	}
+}
+
+func (c *worldClient) setPotionAckForTest(at time.Time) {
+	c.stateMu.Lock()
+	c.potionAckAt = at
+	c.stateMu.Unlock()
+}
+
+// pveStep 找不到目標時：若沒有可用 observer 且已離開出生點，必須走既有 noObserver 排入回家恢復（原本直接 pve_idle，
+// 離家又無 observer 的 actor 會每槽 idle 到底，沒有任何恢復）。在出生點時仍只是 idle。
+func TestWorldPveNoTargetNoObserverAwayFromHomeQueuesHomeRecovery(t *testing.T) {
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	ctx := contextWithTimeout(t)
+	// observer 死亡 → 不合格；actor 離家 3 格；視野沒有怪
+	obs.stateMu.Lock()
+	obs.dead = true
+	obs.stateMu.Unlock()
+	c.setPosition(c.actor.X+3, c.actor.Y, 0)
+	op, executed, err := run.pveStep(ctx, c, st)
+	if op != "pve_idle" || executed || err != nil {
+		t.Fatalf("仍應是 idle 槽: %s %v %v", op, executed, err)
+	}
+	if !st.needsHomeRecovery {
+		t.Fatal("離家且無 observer 找不到目標時應排入回家恢復")
+	}
+	evs, _ := run.events.snapshot()
+	var resync bool
+	for _, e := range evs {
+		if e.Kind == "resync" && strings.Contains(e.Detail, "沒有可用 observer") {
+			resync = true
+		}
+	}
+	if !resync || c.sentTotal.Load() != 0 {
+		t.Fatalf("應留 resync 事件且不送封包: resync=%v sent=%d", resync, c.sentTotal.Load())
+	}
+	// 在出生點、無 observer：只是 idle，不排恢復
+	run2, c2, obs2, st2 := pveTestRun(t, "")
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	obs2.stateMu.Lock()
+	obs2.dead = true
+	obs2.stateMu.Unlock()
+	putMob(c2, 555, 32030, 32020) // 有怪但無 observer 不能追
+	if op, executed, err := run2.pveStep(ctx, c2, st2); op != "pve_idle" || executed || err != nil || st2.needsHomeRecovery {
+		t.Fatalf("在家無 observer 應只 idle: %s %v %v recovery=%v", op, executed, err, st2.needsHomeRecovery)
+	}
+	if run2.noReachableTarget.Load() != 1 {
+		t.Fatalf("有怪不可達仍記 no_reachable_target: %d", run2.noReachableTarget.Load())
+	}
+}
+
+// 有可用 observer 但長時間找不到可達目標：只加有界的每 actor 長期 idle 診斷（30 秒後，最多 3 筆），不巡邏、不改世界。
+func TestWorldPveLongIdleDiagnosticIsBounded(t *testing.T) {
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	ctx := contextWithTimeout(t)
+	putMob(c, 555, 32040, 32020) // 離 observer 18 > 可達
+	count := func() int {
+		evs, _ := run.events.snapshot()
+		n := 0
+		for _, e := range evs {
+			if e.Kind == "long_idle" {
+				n++
+			}
+		}
+		return n
+	}
+	// 未滿 30 秒：不記
+	if op, _, _ := run.pveStep(ctx, c, st); op != "pve_idle" || count() != 0 || st.idleSince.IsZero() {
+		t.Fatalf("剛開始 idle 不得記 long_idle: %s n=%d since=%v", op, count(), st.idleSince)
+	}
+	// 連續 idle 超過 30 秒：記一筆，含 observer／自身／可見怪數；之後每再滿 30 秒一筆，上限 3
+	for i := 0; i < 6; i++ {
+		st.idleSince = time.Now().Add(-31 * time.Second)
+		run.pveStep(ctx, c, st)
+	}
+	if count() != 3 || st.longIdleNotes != 3 {
+		t.Fatalf("long_idle 每 actor 上限 3 筆: n=%d notes=%d", count(), st.longIdleNotes)
+	}
+	evs, _ := run.events.snapshot()
+	for _, e := range evs {
+		if e.Kind == "long_idle" {
+			for _, want := range []string{"observer", "不可達 1", "自身 (32020,32020)"} {
+				if !strings.Contains(e.Detail, want) {
+					t.Fatalf("long_idle 診斷缺少 %q: %s", want, e.Detail)
+				}
+			}
+			break
+		}
+	}
+	if c.sentTotal.Load() != 0 || st.needsHomeRecovery {
+		t.Fatalf("長期 idle 診斷不得送封包或排恢復: sent=%d recovery=%v", c.sentTotal.Load(), st.needsHomeRecovery)
+	}
+	// 找到目標後 idleSince 歸零
+	putMob(c, 556, 32030, 32020)
+	st.lastMove = time.Now().Add(-time.Hour)
+	run.pveStep(ctx, c, st)
+	if !st.idleSince.IsZero() {
+		t.Fatalf("找到目標後應重置 idleSince: %v", st.idleSince)
+	}
+}
