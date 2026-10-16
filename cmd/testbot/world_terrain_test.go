@@ -1616,3 +1616,201 @@ func TestWorldLoginBacklogEvictionPreservesPrefixThenTailOrder(t *testing.T) {
 		t.Fatal("tail 的屍體姿態應覆蓋 prefix 的普通 PutObject")
 	}
 }
+
+func TestWorldOpMoveAbortsOnObserverLossButKeepsRealTimeout(t *testing.T) {
+	// 1. 旁觀者在等待中死亡（送出後 ~60ms）：observer_lost，座標不推進且標為不可信，遠早於 5 秒級逾時
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	px, py, _ := c.position()
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		obs.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1002); w.WriteC(actionCodeDie) })
+	}()
+	started := time.Now()
+	err := run.opMove(c, obs, 2)
+	if !errors.Is(err, errObserverLost) || time.Since(started) > 250*time.Millisecond {
+		t.Fatalf("旁觀者死亡應以狀態證據提前中止: %v (%v)", err, time.Since(started))
+	}
+	if x, y, _ := c.position(); x != px || y != py {
+		t.Fatal("未確認的移動不得推進座標")
+	}
+	run.afterMoveResult(c, st, err)
+	if !st.posUnverified || !st.needsHomeRecovery {
+		t.Fatal("中止後座標應標為不可信並回家同步")
+	}
+	run.finishOp(c, "move", started, err)
+	m, _ := run.neutralSnapshot()
+	if m["move"].ObserverLost != 1 || run.observerLost.Load() != 1 {
+		t.Fatalf("應計 observer_lost 中性分類: %+v", m["move"])
+	}
+	if ops := run.metric(run.metrics, "move").report(0); ops.Success != 0 || ops.Timeouts != 0 {
+		t.Fatalf("不得計成功或逾時: %+v", ops)
+	}
+	// 2. 旁觀者走出 15 格（換位置證據）：同樣 observer_lost
+	run2, c2, obs2, _ := pveTestRun(t, "")
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		obs2.setPosition(32020+20, 32020, 0)
+	}()
+	if err := run2.opMove(c2, obs2, 2); !errors.Is(err, errObserverLost) {
+		t.Fatalf("旁觀者離開範圍應 observer_lost: %v", err)
+	}
+	// 3. 旁觀者仍合格、廣播沒來：真逾時，走完整個 OpTimeout
+	run3, c3, obs3, _ := pveTestRun(t, "")
+	defer close(c3.packets)
+	defer close(obs3.packets)
+	started = time.Now()
+	if err := run3.opMove(c3, obs3, 2); !errors.Is(err, errTimeout) || time.Since(started) < run3.cfg.OpTimeout {
+		t.Fatalf("合格旁觀者沒收到廣播必須是真逾時: %v (%v)", err, time.Since(started))
+	}
+	// 4. 自身在等待中死亡：interrupted
+	run4, c4, obs4, _ := pveTestRun(t, "")
+	defer close(c4.packets)
+	defer close(obs4.packets)
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		c4.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(actionCodeDie) })
+	}()
+	if err := run4.opMove(c4, obs4, 2); !errors.Is(err, errInterrupted) {
+		t.Fatalf("自身死亡應 interrupted: %v", err)
+	}
+	// 5. 廣播在旁觀者死亡前到達：成功照舊
+	run5, c5, obs5, _ := pveTestRun(t, "")
+	defer close(c5.packets)
+	defer close(obs5.packets)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		obs5.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(32020); w.WriteH(32020); w.WriteC(2) })
+	}()
+	if err := run5.opMove(c5, obs5, 2); err != nil {
+		t.Fatalf("廣播到達應成功: %v", err)
+	}
+}
+
+func TestWorldCastAttackStopsOnTargetRemovalOrOwnDeathAndKeepsTimeout(t *testing.T) {
+	// 1. MP 已扣後目標被 S_REMOVE_OBJECT 移出視野（伺服器對 nil 目標靜默返回）：target_lost，附移除時間
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32022, 32020)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(92); w.WriteD(500) })
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldRemoveObj, func(w *packet.Writer) { w.WriteD(555) })
+	}()
+	started := time.Now()
+	err := run.opCastAttack(c, 10, 555, 32022, 32020)
+	if !errors.Is(err, errTargetLost) || !strings.Contains(err.Error(), "已從視野移除") || time.Since(started) > 250*time.Millisecond {
+		t.Fatalf("目標移除應以封包證據提前判 target_lost: %v (%v)", err, time.Since(started))
+	}
+	// 2. MP 已扣後自身死亡：interrupted（原本會跑到逾時）
+	run2, c2, obs2, _ := pveTestRun(t, "")
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	putMob(c2, 555, 32022, 32020)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c2.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(92); w.WriteD(500) })
+		c2.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(actionCodeDie) })
+	}()
+	if err := run2.opCastAttack(c2, 10, 555, 32022, 32020); !errors.Is(err, errInterrupted) {
+		t.Fatalf("施法期間死亡應 interrupted: %v", err)
+	}
+	// 3. 目標仍在、未死、無拒絕、無動作：真逾時，診斷含送出／截止時目標狀態與封包軌跡
+	run3, c3, obs3, _ := pveTestRun(t, "")
+	defer close(c3.packets)
+	defer close(obs3.packets)
+	putMob(c3, 555, 32022, 32020)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c3.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(92); w.WriteD(500) })
+		c3.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(555); w.WriteH(32022); w.WriteH(32020); w.WriteC(2) }) // 目標走到 (32023,32020)
+	}()
+	started = time.Now()
+	err = run3.opCastAttack(c3, 10, 555, 32022, 32020)
+	if !errors.Is(err, errTimeout) || time.Since(started) < run3.cfg.OpTimeout {
+		t.Fatalf("目標仍在時必須保留真逾時: %v", err)
+	}
+	for _, want := range []string{"送出時 目標 555 在 (32022,32020) 距離 2", "截止時 目標 555 在 (32023,32020) 距離 3 dead=false", "move →(32023,32020)", "caster t "} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("逾時診斷缺少 %q: %v", want, err)
+		}
+	}
+	// 4. 近戰：目標被移除 → target_lost；目標仍在 → 真逾時附診斷
+	run4, c4, obs4, _ := pveTestRun(t, "")
+	defer close(c4.packets)
+	defer close(obs4.packets)
+	putMob(c4, 555, 32021, 32020)
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		c4.packets <- buildRaw(opWorldRemoveObj, func(w *packet.Writer) { w.WriteD(555) })
+	}()
+	if _, err := run4.opAttack(c4, 555, 32021, 32020); !errors.Is(err, errTargetLost) || !strings.Contains(err.Error(), "已從視野移除") {
+		t.Fatalf("近戰目標移除應 target_lost: %v", err)
+	}
+	putMob(c4, 556, 32021, 32020)
+	if _, err := run4.opAttack(c4, 556, 32021, 32020); !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "截止時 目標 556 在 (32021,32020)") {
+		t.Fatalf("近戰目標仍在時保留真逾時並附診斷: %v", err)
+	}
+}
+
+func TestWorldEvidenceAfterDeadlineStaysTimeout(t *testing.T) {
+	// waitActionOrReject：sentAt 已超過 OpTimeout → 即使 stop 會回證據錯誤，也必須是逾時（絕對截止守門）
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	action := c.expect(predAttackBy(1001, 555, 18))
+	fail := c.expect(predMessage(msgCastFailWorld))
+	_, err := run.waitActionOrReject(c, action, fail, time.Now().Add(-run.cfg.OpTimeout), func() error { return errTargetLost })
+	if !errors.Is(err, errTimeout) {
+		t.Fatalf("截止後的證據不得改判: %v", err)
+	}
+	// 截止由送出時間起算：MP 扣除耗掉 200ms 後，剩餘等待只有 100ms，不會重設成完整 OpTimeout
+	action = c.expect(predAttackBy(1001, 555, 18))
+	fail = c.expect(predMessage(msgCastFailWorld))
+	started := time.Now()
+	_, err = run.waitActionOrReject(c, action, fail, time.Now().Add(-200*time.Millisecond), func() error { return nil })
+	if !errors.Is(err, errTimeout) || time.Since(started) > 200*time.Millisecond {
+		t.Fatalf("截止應由送出時間起算: %v (%v)", err, time.Since(started))
+	}
+	// opMove：旁觀者死亡晚於截止到達 → 仍是逾時，不是 observer_lost
+	run2, c2, obs2, _ := pveTestRun(t, "")
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	go func() {
+		time.Sleep(run2.cfg.OpTimeout + 40*time.Millisecond)
+		obs2.packets <- buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1002); w.WriteC(actionCodeDie) })
+	}()
+	if err := run2.opMove(c2, obs2, 2); !errors.Is(err, errTimeout) {
+		t.Fatalf("晚到的旁觀者死亡不得改判: %v", err)
+	}
+	// 證據快速到達（送出後 ~10ms 的 S_REMOVE_OBJECT）：軌跡在送出前註冊，不會漏
+	run3, c3, obs3, _ := pveTestRun(t, "")
+	defer close(c3.packets)
+	defer close(obs3.packets)
+	putMob(c3, 555, 32021, 32020)
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		c3.packets <- buildRaw(opWorldRemoveObj, func(w *packet.Writer) { w.WriteD(555) })
+	}()
+	started = time.Now()
+	if _, err := run3.opAttack(c3, 555, 32021, 32020); !errors.Is(err, errTargetLost) || time.Since(started) > 200*time.Millisecond {
+		t.Fatalf("快速到達的移除證據應提前 target_lost: %v (%v)", err, time.Since(started))
+	}
+	// 從未在視野的 ID：不在表中不算移除證據 → 真逾時
+	if _, err := run3.opAttack(c3, 777, 32021, 32020); !errors.Is(err, errTimeout) {
+		t.Fatalf("從未在視野的目標不得視為已移除: %v", err)
+	}
+	// 軌跡上限：超過 8 筆後停止格式化
+	tr := &targetTrace{id: 555, sentAt: time.Now()}
+	for i := 0; i < 12; i++ {
+		tr.pred(buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(555); w.WriteC(1) }))
+	}
+	if !tr.full.Load() || len(tr.lines) != targetTraceMax {
+		t.Fatalf("軌跡應在 %d 筆後封頂: full=%v n=%d", targetTraceMax, tr.full.Load(), len(tr.lines))
+	}
+}

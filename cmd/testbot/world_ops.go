@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -326,6 +327,10 @@ func (d *ownDropTracker) pred(rp *ReceivedPacket) bool {
 // errMoveRejected：伺服器以自身 S_PUT_OBJECT 回彈拒絕移動；座標已由回彈封包（權威）同步。
 var errMoveRejected = fmt.Errorf("%w: 移動回彈", errRejected)
 
+// errObserverLost：等待移動廣播期間，旁觀者以實際狀態證據失去見證能力（自身死亡、換圖、離開 15 格、斷線）。
+// 不是成功（座標不推進、標為不可信）也不是逾時；另計 observer_lost，與死亡中斷同受 1% 門檻。
+var errObserverLost = errors.New("旁觀者失去見證能力")
+
 func (run *worldRun) opMove(c, obs *worldClient, heading byte) error {
 	px, py, _ := c.position()
 	confirm := obs.expect(predMoveOf(c.charID))
@@ -335,42 +340,161 @@ func (run *worldRun) opMove(c, obs *worldClient, heading byte) error {
 		c.cancel(reject)
 		return err
 	}
+	sentAt := time.Now()
+	deadlineAt := sentAt.Add(run.cfg.OpTimeout)
 	defer obs.cancel(confirm)
 	defer c.cancel(reject)
 	deadline := time.NewTimer(run.cfg.OpTimeout)
 	defer deadline.Stop()
-	select {
-	case _, ok := <-confirm.ch:
-		if !ok {
-			return fmt.Errorf("%w: observer 連線已關閉", errClientClosed)
-		}
-		if rp := c.fired(reject); rp != nil {
+	// 每 50ms 核對實際狀態：自身死亡 → interrupted；旁觀者死亡／換圖／離開範圍 → observer_lost。
+	// 旁觀者仍合格而廣播沒來，才是真逾時。絕對截止優先：tick 與 deadline 同時就緒時，過期就是逾時，
+	// 不以截止後才觀測到的狀態改判（與 waitOrStop 相同的期限守門）。
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	timeoutErr := func() error {
+		return fmt.Errorf("observer %s 未收到移動廣播: %w [%s]", obs.label, errTimeout, obs.whereabouts())
+	}
+	for {
+		select {
+		case _, ok := <-confirm.ch:
+			if !ok {
+				return fmt.Errorf("%w: observer 連線已關閉", errClientClosed)
+			}
+			if rp := c.fired(reject); rp != nil {
+				x, y, _, _, _ := parsePutObjectHead(rp)
+				c.setPosition(x, y, heading)
+				return errMoveRejected
+			}
+			c.setPosition(px+headingDeltaX[heading&7], py+headingDeltaY[heading&7], heading)
+			return nil
+		case rp, ok := <-reject.ch:
+			// 明確回彈：立即判定拒絕並以權威座標同步，不等 5 秒
+			if !ok {
+				return errClientClosed
+			}
 			x, y, _, _, _ := parsePutObjectHead(rp)
 			c.setPosition(x, y, heading)
 			return errMoveRejected
-		}
-		c.setPosition(px+headingDeltaX[heading&7], py+headingDeltaY[heading&7], heading)
-		return nil
-	case rp, ok := <-reject.ch:
-		// 明確回彈：立即判定拒絕並以權威座標同步，不等 5 秒
-		if !ok {
+		case <-tick.C:
+			if !time.Now().Before(deadlineAt) {
+				return timeoutErr()
+			}
+			var stateErr error
+			if c.isDead() {
+				stateErr = fmt.Errorf("%w: 移動期間死亡（送出後 %dms）", errInterrupted, time.Since(sentAt)/time.Millisecond)
+			} else if !run.observerInRange(c, obs) {
+				stateErr = fmt.Errorf("%w: observer %s 於送出後 %dms 不再合格（%s）", errObserverLost, obs.label, time.Since(sentAt)/time.Millisecond, obs.whereabouts())
+			}
+			if !time.Now().Before(deadlineAt) {
+				return timeoutErr()
+			}
+			if stateErr != nil {
+				return stateErr
+			}
+		case <-c.dispatchDone:
 			return errClientClosed
+		case <-obs.dispatchDone:
+			return fmt.Errorf("%w: observer 連線已關閉", errClientClosed)
+		case <-deadline.C:
+			return timeoutErr()
 		}
-		x, y, _, _, _ := parsePutObjectHead(rp)
-		c.setPosition(x, y, heading)
-		return errMoveRejected
-	case <-c.dispatchDone:
-		return errClientClosed
-	case <-obs.dispatchDone:
-		return fmt.Errorf("%w: observer 連線已關閉", errClientClosed)
-	case <-deadline.C:
-		return fmt.Errorf("observer %s 未收到移動廣播: %w", obs.label, errTimeout)
 	}
+}
+
+// targetTrace 在一次攻擊／施法等待期間，有界記錄所有提及目標 objectID 的封包（動作／移動／出現／移除／攻擊），
+// 供「MP 已扣但無動作」類逾時的事後判讀；述詞永不命中，只記錄。
+type targetTrace struct {
+	id     int32
+	sentAt time.Time
+	full   atomic.Bool // 已達上限：之後不再解析／格式化，控制負載
+	mu     sync.Mutex
+	lines  []string
+}
+
+const targetTraceMax = 8
+
+func (t *targetTrace) pred(rp *ReceivedPacket) bool {
+	if t.full.Load() {
+		return false
+	}
+	var line string
+	switch rp.Opcode() {
+	case opWorldAction:
+		r := rp.NewReader()
+		if id, code := r.ReadD(), r.ReadC(); id == t.id {
+			line = fmt.Sprintf("action %d", code)
+		}
+	case opMoveObject:
+		if id, x, y, h := parseMoveObject(rp); id == t.id {
+			line = fmt.Sprintf("move →(%d,%d)", x+headingDeltaX[h&7], y+headingDeltaY[h&7])
+		}
+	case opPutObject:
+		if x, y, id, _, _ := parsePutObjectHead(rp); id == t.id {
+			line = fmt.Sprintf("put (%d,%d) status %d", x, y, putObjectStatus(rp))
+		}
+	case opWorldRemoveObj:
+		if rp.NewReader().ReadD() == t.id {
+			line = "remove_object"
+		}
+	case opWorldAttack:
+		r := rp.NewReader()
+		a, att, tgt := r.ReadC(), r.ReadD(), r.ReadD()
+		if att == t.id || tgt == t.id {
+			line = fmt.Sprintf("attack action %d %d→%d", a, att, tgt)
+		}
+	}
+	if line != "" {
+		t.mu.Lock()
+		t.lines = append(t.lines, fmt.Sprintf("%+dms %s", time.Since(t.sentAt)/time.Millisecond, line))
+		if len(t.lines) >= targetTraceMax {
+			t.full.Store(true)
+		}
+		t.mu.Unlock()
+	}
+	return false
+}
+
+func (t *targetTrace) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.lines) == 0 {
+		return "等待期間沒有任何提及目標的封包"
+	}
+	return joinStrings(t.lines, ", ")
+}
+
+// targetDiag 描述目標在目前視野的狀態（存在／死亡／座標／距離）與 caster 狀態，供逾時診斷。
+func (c *worldClient) targetDiag(id int32) string {
+	px, py, _ := c.position()
+	ox, oy, _, present := c.objectInfo(id)
+	if !present {
+		return fmt.Sprintf("目標 %d 不在視野 dead=%v；caster %s", id, c.npcDead(id), c.whereabouts())
+	}
+	return fmt.Sprintf("目標 %d 在 (%d,%d) 距離 %d dead=%v；caster %s", id, ox, oy, chebyshev(px, py, ox, oy), c.npcDead(id), c.whereabouts())
+}
+
+// targetLostReason 以實際封包證據判定目標是否已不可攻擊：S_ACTION 8／屍體姿態（dead），
+// 或「送出時在視野、之後消失」（S_REMOVE_OBJECT／換圖）。presentAtSend=false 時不以單純不在表中當移除證據。
+// 空字串表示目標仍在且存活。
+func (c *worldClient) targetLostReason(id int32, presentAtSend bool) string {
+	if c.npcDead(id) {
+		return "已死亡"
+	}
+	if _, _, _, present := c.objectInfo(id); presentAtSend && !present {
+		return "已從視野移除（S_REMOVE_OBJECT／換圖）"
+	}
+	return ""
 }
 
 // opAttack 近戰一次：自身收到 S_ATTACK(action 1, attacker=自己, target=怪) 為受理證據。
 // 回傳傷害值（0 表示 MISS 或空揮）。
 func (run *worldRun) opAttack(c *worldClient, targetID, tx, ty int32) (int32, error) {
+	// 軌跡與送出時快照都在送出前就定，最快的移除／死亡封包也不會漏
+	trace := &targetTrace{id: targetID, sentAt: time.Now()}
+	tw := c.expect(trace.pred)
+	defer c.cancel(tw)
+	sendDiag := c.targetDiag(targetID)
+	_, _, _, presentAtSend := c.objectInfo(targetID)
 	w := c.expect(predAttackBy(c.charID, targetID, 1))
 	if err := c.sendAttack(targetID, tx, ty); err != nil {
 		c.cancel(w)
@@ -378,7 +502,7 @@ func (run *worldRun) opAttack(c *worldClient, targetID, tx, ty int32) (int32, er
 	}
 	sentAt := time.Now()
 	rp, err := c.waitOrStop(w, run.cfg.OpTimeout, func() bool {
-		return c.isDead() || c.npcDead(targetID) || c.overweightSince(sentAt)
+		return c.isDead() || c.targetLostReason(targetID, presentAtSend) != "" || c.overweightSince(sentAt)
 	})
 	if err != nil {
 		if c.isDead() {
@@ -388,9 +512,9 @@ func (run *worldRun) opAttack(c *worldClient, targetID, tx, ty int32) (int32, er
 			return 0, fmt.Errorf("%w: 攻擊被 msg 110 拒絕（負重 %d%%）", errOverweight, c.weightPercent())
 		}
 		if errors.Is(err, errStopped) {
-			return 0, fmt.Errorf("%w: 目標 %d 已死亡", errTargetLost, targetID)
+			return 0, fmt.Errorf("%w: 目標 %d %s（送出後 %dms）", errTargetLost, targetID, c.targetLostReason(targetID, presentAtSend), time.Since(sentAt)/time.Millisecond)
 		}
-		return 0, fmt.Errorf("等待攻擊受理: %w%s", err, c.recentMessages())
+		return 0, fmt.Errorf("等待攻擊受理: %w [送出時 %s；截止時 %s；封包: %s]%s", err, sendDiag, c.targetDiag(targetID), trace.String(), c.recentMessages())
 	}
 	r := rp.NewReader()
 	_ = r.ReadC()
@@ -416,6 +540,12 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 	}
 	// 攻擊技能同樣會對旁觀者廣播同 caster 的施法 S_ACTION：送出前終止上一次尚未完成的治療旁觀者觀察
 	run.supersedeHealTrack(c)
+	// 軌跡與送出時快照都在送出前就定，最快的移除／死亡封包也不會漏
+	trace := &targetTrace{id: targetID, sentAt: time.Now()}
+	tw := c.expect(trace.pred)
+	defer c.cancel(tw)
+	sendDiag := c.targetDiag(targetID)
+	_, _, _, presentAtSend := c.objectInfo(targetID)
 	mana := c.expect(predManaBelow(mpBefore))
 	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
 	action := c.expect(predAttackBy(c.charID, targetID, 18))
@@ -430,29 +560,42 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 		c.cancel(action)
 		return err
 	}
-	// MP 已扣後仍全程監看明確拒絕（例如 msg 280：伺服器 LOS／距離判定失敗），不可把拒絕當成功；
-	// 目標被同伴先殺死（S_ACTION 8 / 屍體 pack）時立刻換目標，不空等逾時。
-	_, err := run.waitActionOrReject(c, action, fail, sentAt, func() bool { return c.npcDead(targetID) })
+	// MP 已扣後仍全程監看明確拒絕（例如 msg 280：伺服器 LOS／距離判定失敗），不可把拒絕當成功。
+	// 伺服器在扣 MP 後對「目標 nil／死亡／不同圖或 ShowID／隱身／超出 Ranged+2」靜默返回（skill_damage.go executeAttackSkill）：
+	// 其中目標死亡（S_ACTION 8／屍體姿態）與目標移除（S_REMOVE_OBJECT／換圖）有封包證據，據此提前判 target_lost；
+	// 自身死亡判 interrupted；其餘沒有證據的情況保留為真逾時，並附送出／截止時的目標與 caster 狀態與封包軌跡。
+	_, err := run.waitActionOrReject(c, action, fail, sentAt, func() error {
+		if c.isDead() {
+			return fmt.Errorf("%w: 施法期間死亡", errInterrupted)
+		}
+		if why := c.targetLostReason(targetID, presentAtSend); why != "" {
+			return fmt.Errorf("%w: 目標 %d %s（送出後 %dms）", errTargetLost, targetID, why, time.Since(sentAt)/time.Millisecond)
+		}
+		return nil
+	})
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, errStopped):
-		return fmt.Errorf("%w: 目標 %d 已死亡", errTargetLost, targetID)
 	case errors.Is(err, errRejected):
 		return fmt.Errorf("%w: 對目標 %d", err, targetID)
+	case errors.Is(err, errTargetLost), errors.Is(err, errInterrupted):
+		return err
 	default:
-		return fmt.Errorf("MP 已扣但未收到對目標 %d 的攻擊動作: %w%s", targetID, err, c.recentMessages())
+		return fmt.Errorf("MP 已扣但未收到對目標 %d 的攻擊動作: %w [送出時 %s；截止時 %s；封包: %s]%s", targetID, err, sendDiag, c.targetDiag(targetID), trace.String(), c.recentMessages())
 	}
 }
 
 // errRejected：伺服器在受理後以系統訊息明確拒絕（msg 280 施法失敗＝LOS／距離等），不是逾時也不是成功。
 var errRejected = errors.New("伺服器明確拒絕")
 
-// waitActionOrReject 同時監看動作證據、明確拒絕訊息與 stop 條件；回傳拒絕時附上訊息號與耗時。
-func (run *worldRun) waitActionOrReject(c *worldClient, action, fail *pktWaiter, sentAt time.Time, stop func() bool) (*ReceivedPacket, error) {
+// waitActionOrReject 同時監看動作證據、明確拒絕訊息與 stop 條件（每 50ms 呼叫，回非 nil 即以該錯誤提前結束）；
+// 回傳拒絕時附上訊息號與耗時。
+func (run *worldRun) waitActionOrReject(c *worldClient, action, fail *pktWaiter, sentAt time.Time, stop func() error) (*ReceivedPacket, error) {
 	defer c.cancel(action)
 	defer c.cancel(fail)
-	deadline := time.NewTimer(run.cfg.OpTimeout)
+	// 絕對截止＝送出時間＋OpTimeout（MP 扣除後不重新起算）；tick 與 deadline 同時就緒時過期即逾時，不以截止後的狀態改判
+	deadlineAt := sentAt.Add(run.cfg.OpTimeout)
+	deadline := time.NewTimer(time.Until(deadlineAt))
 	defer deadline.Stop()
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
@@ -473,8 +616,15 @@ func (run *worldRun) waitActionOrReject(c *worldClient, action, fail *pktWaiter,
 			}
 			return nil, fmt.Errorf("%w: msg %d 於送出後 %.0fms", errRejected, id, float64(time.Since(sentAt))/float64(time.Millisecond))
 		case <-tick.C:
-			if stop() {
-				return nil, errStopped
+			if !time.Now().Before(deadlineAt) {
+				return nil, errTimeout
+			}
+			err := stop()
+			if !time.Now().Before(deadlineAt) {
+				return nil, errTimeout
+			}
+			if err != nil {
+				return nil, err
 			}
 		case <-deadline.C:
 			return nil, errTimeout
@@ -484,7 +634,7 @@ func (run *worldRun) waitActionOrReject(c *worldClient, action, fail *pktWaiter,
 	}
 }
 
-// errTargetLost：受理後目標已被他人擊殺，無攻擊動作可收；不計成功也不計失敗，另計 target_lost。
+// errTargetLost：受理後目標已被他人擊殺或已從視野移除，無攻擊動作可收；不計成功也不計失敗，另計 target_lost。
 var errTargetLost = errors.New("目標已失效")
 
 // opCastHeal 對自己施放治癒。
