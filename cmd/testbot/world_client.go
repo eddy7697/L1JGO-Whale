@@ -179,6 +179,77 @@ func newWorldClient(b *botClient, actor *worldActor, ppsMax int, ledger *assetLe
 	return c
 }
 
+// trackLoginState 在登入期 backlog 淘汰最舊封包時，依淘汰順序（即封包原始順序的 prefix）套用狀態；
+// 其餘 tail 由 startDispatcher 重放 handle，所以「prefix 先、tail 後」仍是原始順序，最新封包的狀態勝出。
+// 只套用狀態欄位：地圖 ID、S_OwnCharStatus／S_HIT_POINT／S_MANA_POINT 的 HP／MP／負重、S_PacketBox(10) 負重條、
+// 0x42 裝備欄、本人 S_ACTION 死亡與本人 S_PUT_OBJECT 復活／座標、其他物件的死亡姿態。
+// 不清物件表（S_WORLD 的清表留給 handle 的順序處理）、不計 hpIncreaseSeq、不觸發等待者或資產事件。
+func (c *worldClient) trackLoginState(rp *ReceivedPacket) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	switch rp.Opcode() {
+	case opWorldMapID:
+		c.mapID = int16(rp.NewReader().ReadH())
+	case opWorldAction:
+		r := rp.NewReader()
+		id, code := r.ReadD(), r.ReadC()
+		if code == actionCodeDie {
+			if id == c.charID {
+				c.dead = true
+			} else {
+				c.deadNpcs[id] = true
+			}
+		}
+	case opPutObject:
+		x, y, id, _, _ := parsePutObjectHead(rp)
+		if id == c.charID {
+			c.posX, c.posY = x, y
+			c.dead = false
+		} else if putObjectStatus(rp) == actionCodeDie {
+			c.deadNpcs[id] = true
+		} else {
+			delete(c.deadNpcs, id)
+		}
+	case packet.S_OPCODE_EVENT:
+		r := rp.NewReader()
+		if r.ReadC() == 10 && r.Remaining() >= 1 {
+			c.weight242 = r.ReadC()
+		}
+	case opWorldStatus:
+		r := rp.NewReader()
+		if r.ReadD() == c.charID || c.charID == 0 {
+			_ = r.ReadC()
+			_ = r.ReadD()
+			for i := 0; i < 6; i++ {
+				_ = r.ReadC()
+			}
+			c.hp, c.maxHP = r.ReadD(), r.ReadD()
+			c.mp, c.maxMP = r.ReadD(), r.ReadD()
+			_ = r.ReadD()
+			_ = r.ReadD()
+			_ = r.ReadC()
+			c.weight242 = r.ReadC()
+		}
+	case opWorldHP:
+		r := rp.NewReader()
+		c.hp, c.maxHP = r.ReadD(), r.ReadD()
+	case opWorldMana:
+		r := rp.NewReader()
+		c.mp, c.maxMP = r.ReadD(), r.ReadD()
+	case opWorldCharSync:
+		r := rp.NewReader()
+		if r.ReadC() == 0x42 {
+			obj := r.ReadD()
+			_ = r.ReadC()
+			if r.ReadC() == 1 {
+				c.equipped[obj] = true
+			} else {
+				delete(c.equipped, obj)
+			}
+		}
+	}
+}
+
 // startDispatcher 在登入完成後啟動；之後不得再呼叫 botClient.waitFor。
 // 登入期間留在 backlog 的封包先行處理，確保 NPC PutObject 與背包清單進入狀態。
 func (c *worldClient) startDispatcher() {
