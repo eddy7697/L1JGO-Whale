@@ -81,6 +81,8 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
   朝向相反的玩家（與 Java 相同，不改伺服器），partner 格若疊著另一個 bot（以 init 視野中其他 bot 的 charID 為證據）邀請可能送到第三者；
   送出前就 pre-send idle（事件 `partner_tile_shared`，同計 `social_preflight_blocked`），不送封包。非 bot 玩家或視野未同步的疊格無法事前判定，
   送出後的 YN 逾時仍是真逾時，`tradeAskDiag` 列出實際 recipient 與兩格物件。
+- PvE 找不到目標：沒有可用 observer 且已離開出生點 → 走既有 noObserver 排入回家恢復（槽位仍計 idle，事件 `resync`）；
+  有 observer 但連續 30 秒找不到可達目標 → 每 actor 最多 3 筆 `long_idle` 事件（observer／自身位置、可見不可達活怪數），不巡邏、不改目標選擇。
 - 喝水節奏：伺服器治癒藥水有使用延遲（`pace.potion_delay_ms`，預設 500，對應 etcitem 40010 delay_time；`handler/item.go` hasItemDelay 在
   UseConsumable 前靜默 return，自伺服器處理時間起算）。bot 的下一瓶 not-before = max(上次送出＋`potion_interval_ms`, 上次成功證據＋delay＋1ms)；
   正常回覆時 1s 送出間隔主導、不降速；只有上一瓶因伺服器停頓延後處理（formal5-spread100 的 7 筆 potion 逾時：前一瓶 2 秒後才被處理，

@@ -2161,3 +2161,106 @@ func TestWorldManifestPotionDelayDefault(t *testing.T) {
 		t.Fatalf("pace 內未知欄位仍應拒絕: %v", err)
 	}
 }
+
+func (c *worldClient) setPotionAckForTest(at time.Time) {
+	c.stateMu.Lock()
+	c.potionAckAt = at
+	c.stateMu.Unlock()
+}
+
+// pveStep 找不到目標時：若沒有可用 observer 且已離開出生點，必須走既有 noObserver 排入回家恢復（原本直接 pve_idle，
+// 離家又無 observer 的 actor 會每槽 idle 到底，沒有任何恢復）。在出生點時仍只是 idle。
+func TestWorldPveNoTargetNoObserverAwayFromHomeQueuesHomeRecovery(t *testing.T) {
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	ctx := contextWithTimeout(t)
+	// observer 死亡 → 不合格；actor 離家 3 格；視野沒有怪
+	obs.stateMu.Lock()
+	obs.dead = true
+	obs.stateMu.Unlock()
+	c.setPosition(c.actor.X+3, c.actor.Y, 0)
+	op, executed, err := run.pveStep(ctx, c, st)
+	if op != "pve_idle" || executed || err != nil {
+		t.Fatalf("仍應是 idle 槽: %s %v %v", op, executed, err)
+	}
+	if !st.needsHomeRecovery {
+		t.Fatal("離家且無 observer 找不到目標時應排入回家恢復")
+	}
+	evs, _ := run.events.snapshot()
+	var resync bool
+	for _, e := range evs {
+		if e.Kind == "resync" && strings.Contains(e.Detail, "沒有可用 observer") {
+			resync = true
+		}
+	}
+	if !resync || c.sentTotal.Load() != 0 {
+		t.Fatalf("應留 resync 事件且不送封包: resync=%v sent=%d", resync, c.sentTotal.Load())
+	}
+	// 在出生點、無 observer：只是 idle，不排恢復
+	run2, c2, obs2, st2 := pveTestRun(t, "")
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	obs2.stateMu.Lock()
+	obs2.dead = true
+	obs2.stateMu.Unlock()
+	putMob(c2, 555, 32030, 32020) // 有怪但無 observer 不能追
+	if op, executed, err := run2.pveStep(ctx, c2, st2); op != "pve_idle" || executed || err != nil || st2.needsHomeRecovery {
+		t.Fatalf("在家無 observer 應只 idle: %s %v %v recovery=%v", op, executed, err, st2.needsHomeRecovery)
+	}
+	if run2.noReachableTarget.Load() != 1 {
+		t.Fatalf("有怪不可達仍記 no_reachable_target: %d", run2.noReachableTarget.Load())
+	}
+}
+
+// 有可用 observer 但長時間找不到可達目標：只加有界的每 actor 長期 idle 診斷（30 秒後，最多 3 筆），不巡邏、不改世界。
+func TestWorldPveLongIdleDiagnosticIsBounded(t *testing.T) {
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	ctx := contextWithTimeout(t)
+	putMob(c, 555, 32040, 32020) // 離 observer 18 > 可達
+	count := func() int {
+		evs, _ := run.events.snapshot()
+		n := 0
+		for _, e := range evs {
+			if e.Kind == "long_idle" {
+				n++
+			}
+		}
+		return n
+	}
+	// 未滿 30 秒：不記
+	if op, _, _ := run.pveStep(ctx, c, st); op != "pve_idle" || count() != 0 || st.idleSince.IsZero() {
+		t.Fatalf("剛開始 idle 不得記 long_idle: %s n=%d since=%v", op, count(), st.idleSince)
+	}
+	// 連續 idle 超過 30 秒：記一筆，含 observer／自身／可見怪數；之後每再滿 30 秒一筆，上限 3
+	for i := 0; i < 6; i++ {
+		st.idleSince = time.Now().Add(-31 * time.Second)
+		run.pveStep(ctx, c, st)
+	}
+	if count() != 3 || st.longIdleNotes != 3 {
+		t.Fatalf("long_idle 每 actor 上限 3 筆: n=%d notes=%d", count(), st.longIdleNotes)
+	}
+	evs, _ := run.events.snapshot()
+	for _, e := range evs {
+		if e.Kind == "long_idle" {
+			for _, want := range []string{"observer", "不可達 1", "自身 (32020,32020)"} {
+				if !strings.Contains(e.Detail, want) {
+					t.Fatalf("long_idle 診斷缺少 %q: %s", want, e.Detail)
+				}
+			}
+			break
+		}
+	}
+	if c.sentTotal.Load() != 0 || st.needsHomeRecovery {
+		t.Fatalf("長期 idle 診斷不得送封包或排恢復: sent=%d recovery=%v", c.sentTotal.Load(), st.needsHomeRecovery)
+	}
+	// 找到目標後 idleSince 歸零
+	putMob(c, 556, 32030, 32020)
+	st.lastMove = time.Now().Add(-time.Hour)
+	run.pveStep(ctx, c, st)
+	if !st.idleSince.IsZero() {
+		t.Fatalf("找到目標後應重置 idleSince: %v", st.idleSince)
+	}
+}

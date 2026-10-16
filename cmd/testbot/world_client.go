@@ -686,7 +686,6 @@ func absDuration(d time.Duration) time.Duration {
 	return d
 }
 
-// hpIncreases 回傳累計的 HP 上升事件序號。
 // potionAck 回傳上一次喝水成功證據的到達時間（零值＝尚無）。
 func (c *worldClient) potionAck() time.Time {
 	c.stateMu.Lock()
@@ -700,12 +699,7 @@ func (c *worldClient) markPotionAck() {
 	c.stateMu.Unlock()
 }
 
-func (c *worldClient) setPotionAckForTest(at time.Time) {
-	c.stateMu.Lock()
-	c.potionAckAt = at
-	c.stateMu.Unlock()
-}
-
+// hpIncreases 回傳累計的 HP 上升事件序號。
 func (c *worldClient) hpIncreases() int64 {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()

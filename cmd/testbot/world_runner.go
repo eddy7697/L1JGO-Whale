@@ -1102,6 +1102,29 @@ func (run *worldRun) noObserver(c *worldClient, st *actorState) (string, bool, e
 	return "move", false, errNoAction
 }
 
+// longIdleAfter／longIdleNoteCap：有可用 observer 卻連續找不到可達目標的診斷門檻與每 actor 上限。
+// 只留事件（observer／自身位置、可見但不可達的活怪數、避開中的目標數），不巡邏、不改目標選擇。
+const (
+	longIdleAfter   = 30 * time.Second
+	longIdleNoteCap = 3
+)
+
+func (run *worldRun) noteLongIdle(c *worldClient, st *actorState, obs *worldClient, unreachable int) {
+	now := time.Now()
+	if st.idleSince.IsZero() {
+		st.idleSince = now
+		return
+	}
+	if now.Sub(st.idleSince) < longIdleAfter || st.longIdleNotes >= longIdleNoteCap {
+		return
+	}
+	st.longIdleNotes++
+	st.idleSince = now
+	px, py, _ := c.position()
+	run.noteAt(c, "pve_idle", "long_idle", now, fmt.Sprintf("連續 %s 以上找不到可達目標（第 %d/%d 筆）：自身 (%d,%d) map %d，observer %s，可見活怪不可達 %d，避開中 %d",
+		longIdleAfter, st.longIdleNotes, longIdleNoteCap, px, py, c.currentMap(), obs.whereabouts(), unreachable, len(st.avoidTargets)))
+}
+
 // rejectAvoidDuration：被伺服器 LOS／距離拒絕後避開同一目標的時間。
 const rejectAvoidDuration = 20 * time.Second
 
@@ -1259,6 +1282,8 @@ type actorState struct {
 	needsHomeRecovery                          bool                // 重生成功後且重生點≠出生點時設定，成功回家才清除
 	needsHealRecovery                          bool                // 重生後先補到 recoverHPPercent
 	needsPostHome                              bool                // 回家後恢復朝向／步數
+	idleSince                                  time.Time           // 有可用 observer 但連續找不到可達目標的起點（找到目標即歸零）
+	longIdleNotes                              int                 // 已留下的 long_idle 診斷筆數（每 actor 上限 longIdleNoteCap）
 	recoverHeals                               int
 	zeroDamage                                 int64
 	cycle                                      int
@@ -1376,10 +1401,18 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 				}
 				run.countPreflight(c, "pve_idle", "no_reachable_target", &run.noReachableTarget, &run.noReachableTargetWarmup, detail)
 			}
+			if obs == nil {
+				// 沒有可用 observer：離家的 actor 走既有回家恢復（noObserver 只在離開出生點時排入），槽位仍是 idle
+				run.noObserver(c, st)
+				st.idleSince = time.Time{}
+			} else {
+				run.noteLongIdle(c, st, obs, unreachable)
+			}
 			return "pve_idle", false, nil
 		}
 		st.targetID = id
 	}
+	st.idleSince = time.Time{}
 	dist := chebyshev(px, py, tx, ty)
 	// 目標超過伺服器攻擊接受範圍（已知目標 > 20 格會被靜默忽略）：放棄該目標，不原地重送
 	if dist > 20 {
