@@ -1526,6 +1526,19 @@ func TestWorldResolveNpcToleratesServerRelocationButNotNeighbours(t *testing.T) 
 	}
 }
 
+// waitCond 有界等待可觀測條件（取代固定 sleep）。
+func waitCond(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("等待 %s 逾時", what)
+}
+
 func TestWorldLoginBacklogEvictionKeepsMapEquipAndVitals(t *testing.T) {
 	// 模擬熱點登入：S_WORLD／S_OwnCharStatus／0x42 之後湧入 600 個廣播封包，backlog（512）淘汰最早的那些。
 	names := newItemNameIndex()
@@ -1581,8 +1594,115 @@ func TestWorldLoginBacklogEvictionKeepsMapEquipAndVitals(t *testing.T) {
 	}
 	// 淘汰保住的狀態與事後 0x42 脫裝一致
 	c.packets <- buildRaw(opWorldCharSync, func(w *packet.Writer) { w.WriteC(0x42); w.WriteD(78); w.WriteC(1); w.WriteC(0) })
-	time.Sleep(20 * time.Millisecond)
-	if c.isEquipped(78) || !c.isEquipped(77) {
+	waitCond(t, "78 脫裝", func() bool { return !c.isEquipped(78) })
+	if !c.isEquipped(77) {
 		t.Fatal("脫裝封包應只影響該物件")
+	}
+}
+
+// loginFlood 建立未啟動 dispatcher 的 world client，把 prefix、600 個廣播、tail 依序餵入並完成登入等待與重放。
+func loginFlood(t *testing.T, prefix, tail []*ReceivedPacket) (*botClient, *worldClient) {
+	t.Helper()
+	b := &botClient{label: "t", names: newItemNameIndex(), inv: map[int32]*invStack{}, objects: map[int32]seenObject{},
+		packets: make(chan *ReceivedPacket, botPacketBuffer), done: make(chan struct{})}
+	b.charID = 1001
+	c := newWorldClient(b, &worldActor{Index: 0, Role: roleWorldPvE, MapID: 4}, 50, nil)
+	b.onEvict = c.trackLoginState
+	for _, rp := range prefix {
+		b.packets <- rp
+	}
+	for i := 0; i < 600; i++ {
+		b.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(900000 + int32(i)); w.WriteH(33000); w.WriteH(32000); w.WriteC(2) })
+	}
+	for _, rp := range tail {
+		b.packets <- rp
+	}
+	b.packets <- buildRaw(opHypertext, func(w *packet.Writer) { w.WriteD(1); w.WriteS("sentinel") })
+	if _, err := b.waitFor(time.Second, predOpcode(opHypertext)); err != nil {
+		t.Fatalf("登入等待: %v", err)
+	}
+	if b.evicted.Load() == 0 {
+		t.Fatal("前置：應有封包被淘汰")
+	}
+	c.startDispatcher()
+	return b, c
+}
+
+func selfPutObjectPacket(x, y int32) *ReceivedPacket {
+	return buildRaw(opPutObject, func(w *packet.Writer) {
+		w.WriteH(uint16(x))
+		w.WriteH(uint16(y))
+		w.WriteD(1001)
+		w.WriteH(0)
+		w.WriteC(0)
+		w.WriteC(2)
+		w.WriteH(0)
+		w.WriteH(0)
+		w.WriteD(0)
+		w.WriteS("t")
+	})
+}
+
+func TestWorldLoginBacklogEvictionPreservesPrefixThenTailOrder(t *testing.T) {
+	die := buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(1001); w.WriteC(actionCodeDie) })
+	weight := buildRaw(packet.S_OPCODE_EVENT, func(w *packet.Writer) { w.WriteC(10); w.WriteC(121) })
+	// 1. prefix：本人死亡（被淘汰）；tail：本人 PutObject 復活（重放）→ 最新狀態 alive，座標為 tail 的落點
+	b, c := loginFlood(t, []*ReceivedPacket{die, weight}, []*ReceivedPacket{selfPutObjectPacket(33084, 33391)})
+	defer close(b.packets)
+	if c.isDead() {
+		t.Fatal("tail 的本人 PutObject 應覆蓋 prefix 的死亡")
+	}
+	if x, y, _ := c.position(); x != 33084 || y != 33391 {
+		t.Fatalf("tail 座標應勝出: (%d,%d)", x, y)
+	}
+	if c.weightPercent() != 121*100/242 {
+		t.Fatalf("被淘汰的 S_PacketBox(10) 負重條仍須保住: %d%%", c.weightPercent())
+	}
+	// 2. prefix：本人 PutObject；tail：本人死亡 → 最新狀態 dead
+	b2, c2 := loginFlood(t, []*ReceivedPacket{selfPutObjectPacket(32020, 32020)}, []*ReceivedPacket{die})
+	defer close(b2.packets)
+	if !c2.isDead() {
+		t.Fatal("tail 的死亡應覆蓋 prefix 的復活")
+	}
+	// 3. prefix 死亡、tail 無相關封包 → 保持 dead（淘汰不得讓死亡遺失）
+	b3, c3 := loginFlood(t, []*ReceivedPacket{die}, nil)
+	defer close(b3.packets)
+	if !c3.isDead() {
+		t.Fatal("被淘汰的本人死亡不得遺失")
+	}
+	// 4. 其他物件：prefix 屍體姿態、tail 普通 PutObject → 復活；反向則死亡
+	corpse := buildRaw(opPutObject, func(w *packet.Writer) {
+		w.WriteH(32020)
+		w.WriteH(32020)
+		w.WriteD(555)
+		w.WriteH(56)
+		w.WriteC(actionCodeDie)
+		w.WriteC(0)
+		w.WriteH(0)
+		w.WriteH(0)
+		w.WriteD(0)
+		w.WriteS("$59")
+	})
+	alive := buildRaw(opPutObject, func(w *packet.Writer) {
+		w.WriteH(32020)
+		w.WriteH(32020)
+		w.WriteD(555)
+		w.WriteH(56)
+		w.WriteC(0)
+		w.WriteC(0)
+		w.WriteH(0)
+		w.WriteH(0)
+		w.WriteD(0)
+		w.WriteS("$59")
+	})
+	b4, c4 := loginFlood(t, []*ReceivedPacket{corpse}, []*ReceivedPacket{alive})
+	defer close(b4.packets)
+	if c4.npcDead(555) {
+		t.Fatal("tail 的普通 PutObject 應覆蓋 prefix 的屍體姿態")
+	}
+	b5, c5 := loginFlood(t, []*ReceivedPacket{alive}, []*ReceivedPacket{corpse})
+	defer close(b5.packets)
+	if !c5.npcDead(555) {
+		t.Fatal("tail 的屍體姿態應覆蓋 prefix 的普通 PutObject")
 	}
 }

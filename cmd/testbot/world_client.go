@@ -179,15 +179,42 @@ func newWorldClient(b *botClient, actor *worldActor, ppsMax int, ledger *assetLe
 	return c
 }
 
-// trackLoginState 只套用與順序無關、可重複套用的登入期狀態：地圖 ID、S_OwnCharStatus 的 HP／MP／負重、
-// S_HIT_POINT／S_MANA_POINT、S_EquipmentSlot 0x42。供 backlog 淘汰時先保住；不清物件表（S_WORLD 的清表
-// 必須保留給 handle 的順序處理）、不計 hpIncreaseSeq、不觸發等待者或資產事件。
+// trackLoginState 在登入期 backlog 淘汰最舊封包時，依淘汰順序（即封包原始順序的 prefix）套用狀態；
+// 其餘 tail 由 startDispatcher 重放 handle，所以「prefix 先、tail 後」仍是原始順序，最新封包的狀態勝出。
+// 只套用狀態欄位：地圖 ID、S_OwnCharStatus／S_HIT_POINT／S_MANA_POINT 的 HP／MP／負重、S_PacketBox(10) 負重條、
+// 0x42 裝備欄、本人 S_ACTION 死亡與本人 S_PUT_OBJECT 復活／座標、其他物件的死亡姿態。
+// 不清物件表（S_WORLD 的清表留給 handle 的順序處理）、不計 hpIncreaseSeq、不觸發等待者或資產事件。
 func (c *worldClient) trackLoginState(rp *ReceivedPacket) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	switch rp.Opcode() {
 	case opWorldMapID:
 		c.mapID = int16(rp.NewReader().ReadH())
+	case opWorldAction:
+		r := rp.NewReader()
+		id, code := r.ReadD(), r.ReadC()
+		if code == actionCodeDie {
+			if id == c.charID {
+				c.dead = true
+			} else {
+				c.deadNpcs[id] = true
+			}
+		}
+	case opPutObject:
+		x, y, id, _, _ := parsePutObjectHead(rp)
+		if id == c.charID {
+			c.posX, c.posY = x, y
+			c.dead = false
+		} else if putObjectStatus(rp) == actionCodeDie {
+			c.deadNpcs[id] = true
+		} else {
+			delete(c.deadNpcs, id)
+		}
+	case packet.S_OPCODE_EVENT:
+		r := rp.NewReader()
+		if r.ReadC() == 10 && r.Remaining() >= 1 {
+			c.weight242 = r.ReadC()
+		}
 	case opWorldStatus:
 		r := rp.NewReader()
 		if r.ReadD() == c.charID || c.charID == 0 {
