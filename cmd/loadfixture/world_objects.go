@@ -112,7 +112,7 @@ func (c *worldPacketCatalog) verifyObjects(actor int, objects []worldObjectHoldi
 			return fmt.Errorf("actor%d object%d bless%d want%d", actor, o.ObjectID, o.Bless, effectiveBless)
 		}
 		if o.Equipped != d.Equipped {
-			return fmt.Errorf("actor%d object%d equipped mismatch", actor, o.ObjectID)
+			return fmt.Errorf("actor%d object%d equipped mismatch: observed=%t persisted=%t", actor, o.ObjectID, o.Equipped, d.Equipped)
 		}
 		grouped[c.byName[o.Name][0]] += int64(o.Count)
 	}
