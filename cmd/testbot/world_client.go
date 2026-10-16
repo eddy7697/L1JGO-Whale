@@ -720,25 +720,6 @@ func (c *worldClient) objectInfo(id int32) (x, y int32, gfx uint16, ok bool) {
 	return obj.X, obj.Y, obj.Gfx, true
 }
 
-// objCandidate 是一個可見物件的 id／座標快照。
-type objCandidate struct {
-	id   int32
-	x, y int32
-}
-
-// objectsByGfxNear 列出 gfx 相同、離 (x,y) Chebyshev <= radius 的非自身可見物件（供 NPC 解析）。
-func (c *worldClient) objectsByGfxNear(gfx uint16, x, y, radius int32) []objCandidate {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var out []objCandidate
-	for id, obj := range c.objects {
-		if id != c.charID && obj.Gfx == gfx && chebyshev(obj.X, obj.Y, x, y) <= radius {
-			out = append(out, objCandidate{id: id, x: obj.X, y: obj.Y})
-		}
-	}
-	return out
-}
-
 // objectAtExact 在可見物件中找 gfx 相同且座標精確等於 (x,y) 的非自身物件；找不到回 0。
 func (c *worldClient) objectAtExact(gfx uint16, x, y int32) int32 {
 	c.mu.Lock()

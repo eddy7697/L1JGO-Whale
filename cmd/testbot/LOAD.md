@@ -83,10 +83,10 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
   chat 逾時附上 sender 是否收到自己的 S_SAY echo（伺服器對一般聊天會回送本人）與等待起始／逾時時雙方狀態。
 - 自丟自撿：丟出後只接受「自己該 stack 扣 1 的 S_CHANGE_ITEM_USE 之後、緊接出現在腳下」的同名地面物（伺服器同一 handler 內
   依序送扣除→地面物，連線 FIFO），同格兩人同時丟同名物不會撿到對方的；逾時診斷標明是否已收到自身扣除證據。
-- NPC 解析：伺服器對 fixture 的點生成 NPC 會在生成格被占用／不可通行時改放到名義座標 1..3 格內（`FindNpcSpawnPoint` 環狀搜尋），
-  所以 manifest 座標是名義位置。解析規則：同 gfx、離名義座標 ≤3 格的候選中取最近者，等距即歧義；且該物件離本 NPC 名義座標必須嚴格
-  小於離任何其他同 gfx manifest NPC 的距離（鄰居停在原點時距離 0 一定勝出）；不退回「最近同 gfx」。補給送 buy 前以同一規則重新解析，
-  快取 objectID 不等於解析結果、不同圖、不可見或對物件觀測座標 X／Y 超過 5（伺服器 `HandleNpcAction` 規則）即 `npc_stale`，不對過期 objID 送出。
+- NPC 解析：商人／倉庫 NPC 以 manifest 的 gfx＋精確座標在視野中解析（不再取「最近同 gfx」）；補給送 buy 前以即時狀態驗證快取 objectID
+  （同圖、仍可見、gfx 相同、觀測座標等於 manifest 座標、對物件觀測座標 X／Y 各 ≤ 5，即伺服器 `HandleNpcAction` 規則），失效就重新解析並記 `npc_stale`，
+  不對過期 objID 送出。精確座標是 fixture 的靜態契約：伺服器 `FindNpcSpawnPoint` 會在生成格被同批先生成的怪占用時把 NPC 改放到 1..3 格內
+  （1000 熱點以原 spawn 順序模擬有 12 個服務 NPC 移位，static-first 為 0），這由 fixture 先生成服務 NPC、後生成怪解決；bot 端不以同 gfx 或距離猜測模板。
 - 登入 backlog：登入期 backlog 上限 512，熱點登入時其他 bot 的廣播會把 enterworld 最早的封包（S_WORLD、S_OwnCharStatus、0x42 裝備欄）擠出；
   被淘汰的封包先經 `trackLoginState` 保住地圖／HP／MP／裝備狀態，淘汰總數記 `login_backlog_evicted`。否則該 actor 地圖為 0（找不到旁觀者）、
   裝備欄缺件（資產核對 equipped mismatch）。

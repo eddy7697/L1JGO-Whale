@@ -698,10 +698,10 @@ func TestWorldResolveNpcUsesExactManifestCoordinates(t *testing.T) {
 	if err != nil || id != 4242 {
 		t.Fatalf("應以 manifest 座標精確解析到 A=4242: %d %v", id, err)
 	}
-	// 名義座標偏 1 格但視野裡的物件就停在另一個 manifest NPC 的原點：是鄰居的影像，不得認領
+	// 座標不符就不猜
 	npc.X = 32031
-	if _, err := run.resolveNpc(c, npc); err == nil || !strings.Contains(err.Error(), "鄰近商人的影像") {
-		t.Fatalf("更接近其他 manifest NPC 的候選不得認領: %v", err)
+	if _, err := run.resolveNpc(c, npc); err == nil {
+		t.Fatal("座標不符時不得退回最近者")
 	}
 }
 
@@ -735,7 +735,7 @@ func TestWorldRestockRevalidatesCachedNpcBeforeBuy(t *testing.T) {
 	evs, _ := run.events.snapshot()
 	var stale bool
 	for _, e := range evs {
-		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "objID 4343") && strings.Contains(e.Detail, "不是目前解析結果 4242") {
+		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "objID 4343") && strings.Contains(e.Detail, "≠ manifest") {
 			stale = true
 		}
 	}
@@ -1000,7 +1000,7 @@ func TestWorldRestockRejectsSameGfxNpcWithinRangeAtWrongCoordinates(t *testing.T
 	evs, _ := run.events.snapshot()
 	var seen bool
 	for _, e := range evs {
-		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "(32036,32040) 不是目前解析結果 4242") {
+		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "(32036,32040) ≠ manifest NPC 70008 座標 (32030,32040)") {
 			seen = true
 		}
 	}
@@ -1433,96 +1433,6 @@ func TestWorldObserverInRangeRejectsNilSelfClosedAndPicksLiveAlternate(t *testin
 	op, executed, err := run.socialStep(contextWithTimeout(t), a, st)
 	if op != "chat" || executed || !errors.Is(err, errNoAction) || a.sentTotal.Load() != 0 {
 		t.Fatalf("observer 斷線的 chat 應 pre-send idle: %s %v %v sent=%d", op, executed, err, a.sentTotal.Load())
-	}
-}
-
-func TestWorldResolveNpcToleratesServerRelocationButNotNeighbours(t *testing.T) {
-	// 熱點佈局：本商人名義 (33196,32224)、鄰居商人 (33193,32224)／(33199,32224)／(33196,32222)／(33196,32226)
-	m := exampleWorldManifest()
-	m.Npcs = []worldNpc{
-		{Role: "merchant", NpcID: 70008, GfxID: 1513, MapID: 4, X: 33196, Y: 32224},
-		{Role: "merchant", NpcID: 70008, GfxID: 1513, MapID: 4, X: 33193, Y: 32224},
-		{Role: "merchant", NpcID: 70008, GfxID: 1513, MapID: 4, X: 33199, Y: 32224},
-		{Role: "merchant", NpcID: 70008, GfxID: 1513, MapID: 4, X: 33196, Y: 32222},
-		{Role: "merchant", NpcID: 70008, GfxID: 1513, MapID: 4, X: 33196, Y: 32226},
-		{Role: "warehouse", NpcID: 60001, GfxID: 10669, MapID: 4, X: 33196, Y: 32225},
-	}
-	run := &worldRun{cfg: &loadConfig{}, m: m}
-	c := newTestWorldClient(t, nil)
-	defer close(c.packets)
-	put := func(id, x, y int32, gfx uint16) {
-		c.mu.Lock()
-		c.objects[id] = seenObject{X: x, Y: y, Gfx: gfx, Name: "$1732"}
-		c.mu.Unlock()
-	}
-	// 鄰居全部停在原點；本商人被伺服器重新定位到 (33197,32224)（半徑 1）；倉庫 NPC 不同 gfx 不干擾
-	put(5001, 33193, 32224, 1513)
-	put(5002, 33199, 32224, 1513)
-	put(5003, 33196, 32222, 1513)
-	put(5004, 33196, 32226, 1513)
-	put(5005, 33196, 32225, 10669)
-	put(5000, 33197, 32224, 1513)
-	id, err := run.resolveNpc(c, m.Npcs[0])
-	if err != nil || id != 5000 {
-		t.Fatalf("重新定位 1 格的本商人應被解析: %d %v", id, err)
-	}
-	// 鄰居各自也解析到自己（反向核對不受本商人偏移影響）
-	for i, want := range map[int]int32{1: 5001, 2: 5002, 3: 5003, 4: 5004} {
-		if got, err := run.resolveNpc(c, m.Npcs[i]); err != nil || got != want {
-			t.Fatalf("鄰居 %d 應解析到自己的影像 %d: %d %v", i, want, got, err)
-		}
-	}
-	// 本商人不在視野（還沒重建），只剩鄰居：半徑 3 內雖有鄰居影像，但它們離自己的名義座標更近 → 不得認領
-	c.mu.Lock()
-	delete(c.objects, 5000)
-	c.mu.Unlock()
-	// 上下鄰居等距（2 格）→ 歧義；即使不等距也會因更接近鄰居名義座標被拒。兩種都是 fail-closed
-	if _, err := run.resolveNpc(c, m.Npcs[0]); err == nil || !(strings.Contains(err.Error(), "等距候選") || strings.Contains(err.Error(), "鄰近商人的影像")) {
-		t.Fatalf("只剩鄰居時不得認領: %v", err)
-	}
-	// 只剩一個鄰居影像（右側 5002，距離 3）：非等距，必須因更接近其自身名義座標而被拒
-	c.mu.Lock()
-	saved := map[int32]seenObject{}
-	for _, id := range []int32{5001, 5003, 5004} {
-		saved[id] = c.objects[id]
-		delete(c.objects, id)
-	}
-	c.mu.Unlock()
-	if _, err := run.resolveNpc(c, m.Npcs[0]); err == nil || !strings.Contains(err.Error(), "鄰近商人的影像") {
-		t.Fatalf("單一鄰居影像不得認領: %v", err)
-	}
-	c.mu.Lock()
-	for id, obj := range saved {
-		c.objects[id] = obj
-	}
-	c.mu.Unlock()
-	// 半徑 3 外的物件不算候選
-	put(5006, 33200, 32224, 1513)
-	if _, err := run.resolveNpc(c, m.Npcs[0]); err == nil {
-		t.Fatal("4 格外不得成為候選")
-	}
-	// 等距兩個候選（本商人重新定位到 (33195,32224) 與另一個不明影像 (33197,32224)）：歧義 fail-closed
-	c.mu.Lock()
-	delete(c.objects, 5006)
-	c.mu.Unlock()
-	put(5000, 33195, 32224, 1513)
-	put(5007, 33197, 32224, 1513)
-	if _, err := run.resolveNpc(c, m.Npcs[0]); err == nil || !strings.Contains(err.Error(), "等距候選") {
-		t.Fatalf("等距候選應歧義: %v", err)
-	}
-	// 快取驗證走同一規則：鄰居 5002 在 5 格內且 gfx 相同，但不是解析結果 → stale
-	c.mu.Lock()
-	delete(c.objects, 5007)
-	c.mu.Unlock()
-	c.setPosition(33197, 32224, 0)
-	c.stateMu.Lock()
-	c.mapID = 4
-	c.stateMu.Unlock()
-	if verr := run.verifyNpcTarget(c, &shopState{npcObjID: 5002}, m.Npcs[0]); verr == nil || !errors.Is(verr, errNpcStale) {
-		t.Fatalf("5 格內的鄰居不得通過驗證: %v", verr)
-	}
-	if verr := run.verifyNpcTarget(c, &shopState{npcObjID: 5000}, m.Npcs[0]); verr != nil {
-		t.Fatalf("重新定位後的本商人應通過驗證: %v", verr)
 	}
 }
 
