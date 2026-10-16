@@ -1337,10 +1337,36 @@ type shopState struct {
 // 「最近的同 gfx」（且舊實作的距離是以上一次自身 PutObject 落點算的，不是目前位置）會拿到別人的商人，
 // 之後對它送 buy 會因伺服器 HandleNpcAction 的 5 格規則被靜默丟棄而逾時。找不到就回錯誤，不退回最近者猜測。
 func (run *worldRun) resolveNpc(c *worldClient, npc worldNpc) (int32, error) {
+	if npc.ObjectID > 0 {
+		// 已綁定 objectID：只檢查這個 ID 本身，任何不符都失敗，不改選精確座標或同 gfx 的其他候選
+		if err := c.checkPinnedNpc(npc, npc.ObjectID); err != nil {
+			return 0, fmt.Errorf("%s NPC %d pin %w%s", c.label, npc.NpcID, err, c.resolveNpcDiag(npc))
+		}
+		return npc.ObjectID, nil
+	}
 	if id := c.objectAtExact(npc.GfxID, npc.X, npc.Y); id != 0 {
 		return id, nil
 	}
 	return 0, fmt.Errorf("%s 視野內 (%d,%d) 找不到 gfx=%d 的 NPC %d%s", c.label, npc.X, npc.Y, npc.GfxID, npc.NpcID, c.resolveNpcDiag(npc))
+}
+
+// checkPinnedNpc 核對指定 objectID 是否就是 manifest 這個 NPC：同圖、可見、gfx 相同、觀測座標等於 manifest 座標。
+// 只回答「是／不是」，不提供替代候選。
+func (c *worldClient) checkPinnedNpc(npc worldNpc, id int32) error {
+	if cm := c.currentMap(); cm != npc.MapID {
+		return fmt.Errorf("objID %d：目前地圖 %d ≠ NPC 地圖 %d", id, cm, npc.MapID)
+	}
+	ox, oy, gfx, ok := c.objectInfo(id)
+	if !ok {
+		return fmt.Errorf("objID %d 不在視野", id)
+	}
+	if gfx != npc.GfxID {
+		return fmt.Errorf("objID %d gfx=%d ≠ %d", id, gfx, npc.GfxID)
+	}
+	if ox != npc.X || oy != npc.Y {
+		return fmt.Errorf("objID %d 位於 (%d,%d) ≠ manifest 座標 (%d,%d)", id, ox, oy, npc.X, npc.Y)
+	}
+	return nil
 }
 
 // resolveNpcDiag 解析失敗時的唯讀診斷：自身座標／地圖、可見物件數、manifest 座標上實際站著什麼、
@@ -1388,6 +1414,9 @@ var errNpcStale = errors.New("NPC 對話目標失效")
 // verifyNpcTarget 在送出 NPC 動作前以即時狀態驗證快取 objectID：同圖、仍在可見物件表、gfx 相同、
 // 以「物件觀測座標」對「自身目前座標」X／Y 各 <= 5（伺服器 HandleNpcAction 的規則，超過即靜默丟棄）。
 func (run *worldRun) verifyNpcTarget(c *worldClient, st *shopState, npc worldNpc) error {
+	if npc.ObjectID > 0 && st.npcObjID != npc.ObjectID {
+		return fmt.Errorf("%w: 快取 objID %d ≠ manifest pin %d", errNpcStale, st.npcObjID, npc.ObjectID)
+	}
 	if cm := c.currentMap(); cm != npc.MapID {
 		return fmt.Errorf("%w: 目前地圖 %d ≠ NPC 地圖 %d", errNpcStale, cm, npc.MapID)
 	}

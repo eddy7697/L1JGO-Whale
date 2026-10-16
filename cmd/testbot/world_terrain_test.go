@@ -1956,3 +1956,53 @@ func TestWorldResolveNpcFailureListsCandidatesWithoutGuessing(t *testing.T) {
 		}
 	}
 }
+
+// manifest 可選 object_id（root 以 fixture spawn_id 綁定後另存 bound manifest）：有值時只認該 objectID，
+// 且必須可見、gfx／座標／地圖相符；錯 ID、同 gfx 其他 ID、不可見都拒絕，不退回精確座標或最近者；0 走原路徑。
+func TestWorldResolveNpcPinnedObjectIDNeverFallsBack(t *testing.T) {
+	run, c, _, npc := restockTestRun(t)
+	defer close(c.packets)
+	c.setPosition(32030, 32038, 0) // 對 A 的距離在 5 格內，讓驗證只受 pin 規則影響
+	// 正確 pin：A=4242 在 manifest 座標
+	npc.ObjectID = 4242
+	if id, err := run.resolveNpc(c, npc); err != nil || id != 4242 {
+		t.Fatalf("正確 pin 應接受: %d %v", id, err)
+	}
+	if verr := run.verifyNpcTarget(c, &shopState{npcObjID: 4242}, npc); verr != nil {
+		t.Fatalf("正確 pin 的快取應通過驗證: %v", verr)
+	}
+	// 錯 ID（同 gfx 的 B=4343，座標 ≠ manifest）：拒絕，且不得改回 A
+	npc.ObjectID = 4343
+	if id, err := run.resolveNpc(c, npc); err == nil || id != 0 || !strings.Contains(err.Error(), "objID 4343") || !strings.Contains(err.Error(), "≠ manifest") {
+		t.Fatalf("pin 到同 gfx 其他 ID 須拒絕、不退回精確座標候選: %d %v", id, err)
+	}
+	// 快取仍是 A 但 manifest pin 是 B：送出前驗證判 stale（不送給 A）
+	if verr := run.verifyNpcTarget(c, &shopState{npcObjID: 4242}, npc); verr == nil || !errors.Is(verr, errNpcStale) || !strings.Contains(verr.Error(), "pin") {
+		t.Fatalf("快取 objID 與 pin 不同須 stale: %v", verr)
+	}
+	// 不可見 ID：拒絕並說明不在視野，附解析診斷
+	npc.ObjectID = 9999
+	if id, err := run.resolveNpc(c, npc); err == nil || id != 0 || !strings.Contains(err.Error(), "objID 9999 不在視野") || !strings.Contains(err.Error(), "該座標上:") {
+		t.Fatalf("pin 不可見須拒絕: %d %v", id, err)
+	}
+	// gfx 不符：拒絕
+	c.mu.Lock()
+	c.objects[4545] = seenObject{X: npc.X, Y: npc.Y, Gfx: 999, Name: "別的"}
+	c.mu.Unlock()
+	npc.ObjectID = 4545
+	if id, err := run.resolveNpc(c, npc); err == nil || id != 0 || !strings.Contains(err.Error(), "gfx=999") {
+		t.Fatalf("pin 的 gfx 不符須拒絕: %d %v", id, err)
+	}
+	// 地圖不符：拒絕
+	npc.ObjectID = 4242
+	npc.MapID = 99
+	if id, err := run.resolveNpc(c, npc); err == nil || id != 0 || !strings.Contains(err.Error(), "地圖") {
+		t.Fatalf("pin 的地圖不符須拒絕: %d %v", id, err)
+	}
+	npc.MapID = 4
+	// ObjectID=0：原精確座標路徑不變（A 在座標上 → 4242）
+	npc.ObjectID = 0
+	if id, err := run.resolveNpc(c, npc); err != nil || id != 4242 {
+		t.Fatalf("object_id 省略時走原精確座標路徑: %d %v", id, err)
+	}
+}
