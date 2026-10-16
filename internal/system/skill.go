@@ -203,6 +203,11 @@ func (s *SkillSystem) Update(dt time.Duration) {
 		s.braveAvatarElapsed = 0
 		s.updateBraveAvatarAura()
 	}
+	s.ProcessPending()
+}
+
+// ProcessPending leaves aura timing and buff/cooldown ticks at their normal cadence.
+func (s *SkillSystem) ProcessPending() {
 	for _, req := range s.requests {
 		s.processSkill(req)
 	}

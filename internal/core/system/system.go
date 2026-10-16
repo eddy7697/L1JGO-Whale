@@ -20,3 +20,11 @@ type System interface {
 	Phase() Phase
 	Update(dt time.Duration)
 }
+
+// PendingSystem processes input-triggered work without advancing periodic game
+// time. A system must opt in explicitly; AI, regen and buff timers keep their
+// normal Update cadence.
+type PendingSystem interface {
+	System
+	ProcessPending()
+}

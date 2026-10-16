@@ -7,11 +7,11 @@ import (
 	"go.uber.org/zap"
 )
 
-func spawnNpcsSafe(ws *world.State, npcTable *data.NpcTable, spawns []data.SpawnEntry, maps *data.MapDataTable, sprTable *data.SprTable, mobGroups *data.MobGroupTable, log *zap.Logger) int {
-	return spawnNpcsSafeAt(ws, npcTable, spawns, maps, sprTable, mobGroups, log, world.GameTimeNow().Seconds())
+func spawnNpcsSafe(ws *world.State, npcTable *data.NpcTable, spawns []data.SpawnEntry, maps *data.MapDataTable, sprTable *data.SprTable, mobGroups *data.MobGroupTable, log *zap.Logger, observers ...func(data.SpawnEntry, *world.NpcInfo)) int {
+	return spawnNpcsSafeAt(ws, npcTable, spawns, maps, sprTable, mobGroups, log, world.GameTimeNow().Seconds(), observers...)
 }
 
-func spawnNpcsSafeAt(ws *world.State, npcTable *data.NpcTable, spawns []data.SpawnEntry, maps *data.MapDataTable, sprTable *data.SprTable, mobGroups *data.MobGroupTable, log *zap.Logger, gameSeconds int) int {
+func spawnNpcsSafeAt(ws *world.State, npcTable *data.NpcTable, spawns []data.SpawnEntry, maps *data.MapDataTable, sprTable *data.SprTable, mobGroups *data.MobGroupTable, log *zap.Logger, gameSeconds int, observers ...func(data.SpawnEntry, *world.NpcInfo)) int {
 	total := 0
 	for _, spawn := range spawns {
 		tmpl := npcTable.Get(spawn.NpcID)
@@ -50,9 +50,15 @@ func spawnNpcsSafeAt(ws *world.State, npcTable *data.NpcTable, spawns []data.Spa
 					leader.RespawnTimer = 25
 				}
 				ws.AddPendingNpc(leader)
+				for _, observe := range observers {
+					observe(spawn, leader)
+				}
 				continue
 			}
 			ws.AddNpc(leader)
+			for _, observe := range observers {
+				observe(spawn, leader)
+			}
 			if maps != nil {
 				maps.SetImpassable(leader.MapID, leader.X, leader.Y, true)
 			}

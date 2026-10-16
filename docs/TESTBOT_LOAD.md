@@ -56,3 +56,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/summarize_testbot_lo
 ```
 
 彙整只使用 `measured_started_at` 至 `finished_at` 之間的 CPU 取樣。`server_cpu_percent_one_core=100` 代表使用一個邏輯核心，不是整機滿載；bot 的 CPU 也另外列出。PostgreSQL 容器 CPU 不包含在 server CPU 中。倉庫情境目前為個人倉庫，沒有把血盟倉庫單人鎖定當成多人並行吞吐量測試。
+
+## 有界 CPU 採樣（只供診斷）
+
+`testbot_load.ps1` 可選 `-CPUProfileDelaySeconds 180 -CPUProfileSeconds 120`；預設採樣秒數為 0，正式驗收保持關閉。啟用後在隔離伺服器遊戲迴圈啟動起算的延遲後採樣，輸出本輪目錄的 `server-cpu.pprof`，到期主動結束並封存檔案。整輪執行時間須足以包含延遲及採樣時間，讀取失敗或檔案未完成時不能當成有效 profile。檔案不覆蓋既有路徑，也不開啟 HTTP 監聽。
+
+伺服器選項為 `L1JGO_CPU_PROFILE`（新檔路徑）、`L1JGO_CPU_PROFILE_DELAY` 與 `L1JGO_CPU_PROFILE_DURATION`（Go duration）。runner 清除外部繼承的這三項設定，只套用本輪明確參數，結束後還原。啟用輪次的 `run.json` 記錄 `diagnostic_only=true`；world 分析器強制標為 `diagnostic_only`，即使 bot 百分位偶然達標，也不當作正式容量通過。採樣與結束 profile 本身會影響時間，修正後仍須無採樣重測。
+
+既有 `L1JGO_LOOP_DIAGNOSTICS` 計時另包含 `inventory.save.*` 與 `inventory.mutation.*` 的 begin（含取得連線）、batch、checkpoint、commit 和 total。多角色交易會有多次 batch／checkpoint；total 包含子階段，不應相加重複計算。未啟用診斷時不讀取這些階段的時鐘；計時不更動交易、WAL、錯誤或不確定提交時的停機保護。

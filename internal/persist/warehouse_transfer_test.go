@@ -65,6 +65,20 @@ func TestWarehousePostgresRoundTrip(t *testing.T) {
 	}
 	db := &DB{Pool: pool}
 	items, wal, warehouse := NewItemRepo(db), NewWALRepo(db), NewWarehouseRepo(db)
+	phases := make(map[string]int)
+	warehouse.ObserveTransferPhase = func(name string, elapsed time.Duration) {
+		if elapsed < 0 {
+			t.Errorf("negative warehouse phase duration: %s", name)
+		}
+		phases[name]++
+	}
+	t.Cleanup(func() {
+		for _, phase := range []string{"total", "begin", "deposit", "stack", "withdraw", "inventory.batch", "inventory.checkpoint", "commit"} {
+			if phases["warehouse.transfer."+phase] == 0 {
+				t.Errorf("missing warehouse phase observation: %s", phase)
+			}
+		}
+	})
 	exec(`INSERT INTO accounts(name,password_hash) VALUES('recovery','unused');
 		INSERT INTO characters(id,account_name,name,class_type,sex,class_id,str,dex,con,wis,cha,intel,hp,mp,max_hp,max_mp)
 		VALUES(101,'recovery','receiver',0,0,0,12,12,12,12,12,12,20,10,20,10),

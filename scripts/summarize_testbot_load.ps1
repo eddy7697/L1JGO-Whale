@@ -9,6 +9,10 @@ $rows = @(
         $metadataPath = Join-Path $directory.FullName 'run.json'
         if (!(Test-Path -LiteralPath $metadataPath)) { continue } # Incomplete/failed runs have no PASS metadata.
         $meta = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
+        if ($meta.PSObject.Properties.Name -contains 'diagnostic_only' -and $meta.diagnostic_only) {
+            Write-Warning "Skipping diagnostic-only run $($directory.Name); not a capacity acceptance result."
+            continue
+        }
         $bot = Get-Content -LiteralPath (Join-Path $directory.FullName 'bot.json') -Raw | ConvertFrom-Json
         $assets = Get-Content -LiteralPath (Join-Path $directory.FullName 'assets.json') -Raw | ConvertFrom-Json
         if (!$bot.ok -or !$assets.passed) { throw "Invalid successful-run metadata in $($directory.Name)" }

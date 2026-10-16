@@ -253,19 +253,20 @@ drain:
 // encryptFrame 加密單一封包並回傳含長度標頭的完整 frame [2B LE length][encrypted payload]。
 func (s *Session) encryptFrame(data []byte) []byte {
 	if len(data) > 0 {
-		s.log.Debug("TX",
-			zap.String("op", fmt.Sprintf("0x%02X(%d)", data[0], data[0])),
-			zap.Int("len", len(data)),
-		)
+		if entry := s.log.Check(zap.DebugLevel, "TX"); entry != nil {
+			entry.Write(
+				zap.String("op", fmt.Sprintf("0x%02X(%d)", data[0], data[0])),
+				zap.Int("len", len(data)),
+			)
+		}
 	}
 
-	encrypted := make([]byte, len(data))
-	copy(encrypted, data)
-	s.cipher.Encrypt(encrypted)
-
-	totalLen := len(encrypted) + 2
+	// Broadcast payloads may be shared by sessions. Copy once into the final
+	// frame, then encrypt only its payload using this session's rolling key.
+	totalLen := len(data) + 2
 	frame := make([]byte, totalLen)
 	binary.LittleEndian.PutUint16(frame[0:2], uint16(totalLen))
-	copy(frame[2:], encrypted)
+	copy(frame[2:], data)
+	s.cipher.Encrypt(frame[2:])
 	return frame
 }

@@ -1,0 +1,61 @@
+package main
+
+import (
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestWorldObjectsDistinguishUnidentifiedVariants(t *testing.T) {
+	c, err := loadWorldPacketCatalog(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := c.items.Get(20034)
+	objects := []worldObjectHolding{
+		{ObjectID: 1, ItemID: 20034, Name: info.Name, Gfx: uint16(info.InvGfx), Bless: 3, Count: 1},
+		{ObjectID: 2, ItemID: 20034, Name: info.Name, Gfx: uint16(info.InvGfx), Bless: 3, Count: 1},
+	}
+	for i := range objects {
+		objects[i].Candidates = c.candidates(objects[i])
+		objects[i].Ambiguous = len(objects[i].Candidates) > 1
+		if !slices.Contains(objects[i].Candidates, 220034) {
+			t.Fatal("cursed variant not in unidentified candidates")
+		}
+	}
+	actual := map[int32]persistedWorldObject{1: {ItemID: 20034, Count: 1, Bless: 1}, 2: {ItemID: 220034, Count: 1, Bless: 2}}
+	totals := map[int32]int64{20034: 2}
+	if err = c.verifyObjects(0, objects, actual, totals); err != nil {
+		t.Fatal(err)
+	}
+	grouped, err := c.grouped(map[int32]int64{20034: 1, 220034: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = sameWorldCounts("variant group", grouped, totals); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []struct {
+		name string
+		edit func([]worldObjectHolding)
+	}{
+		{"wrong count", func(v []worldObjectHolding) { v[1].Count = 2 }},
+		{"duplicate object", func(v []worldObjectHolding) { v[1].ObjectID = 1 }},
+		{"invented candidate", func(v []worldObjectHolding) { v[1].Candidates = []int32{40308} }},
+		{"hidden ambiguity", func(v []worldObjectHolding) { v[1].Ambiguous = false }},
+		{"wrong gfx", func(v []worldObjectHolding) { v[1].Gfx++ }},
+		{"wrong bless", func(v []worldObjectHolding) { v[1].Bless = 1 }},
+		{"wrong equip", func(v []worldObjectHolding) { v[1].Equipped = true }},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			copyObjects := append([]worldObjectHolding(nil), objects...)
+			change.edit(copyObjects)
+			if c.verifyObjects(0, copyObjects, actual, totals) == nil {
+				t.Fatal("corruption accepted")
+			}
+		})
+	}
+	if c.verifyObjects(0, objects[:1], actual, totals) == nil {
+		t.Fatal("missing object accepted")
+	}
+}

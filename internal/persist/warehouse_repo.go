@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/l1jgo/server/internal/world"
@@ -36,6 +37,8 @@ type WarehouseItem struct {
 
 type WarehouseRepo struct {
 	db *DB
+	// Opt-in bounded phase names and durations; configured before serving requests.
+	ObserveTransferPhase InventoryPhaseObserver
 }
 
 func NewWarehouseRepo(db *DB) *WarehouseRepo {
@@ -168,37 +171,58 @@ func (r *WarehouseRepo) ApplyTransfer(ctx context.Context, req WarehouseTransfer
 		}
 	}
 
-	tx, err := r.db.Pool.Begin(ctx)
-	if err != nil {
+	observer := r.ObserveTransferPhase
+	if observer != nil {
+		started := time.Now()
+		defer func() { observer("warehouse.transfer.total", time.Since(started)) }()
+	}
+	var tx pgx.Tx
+	if err := observeInventoryPhase(observer, "warehouse.transfer.begin", func() error {
+		var err error
+		tx, err = r.db.Pool.Begin(ctx)
+		return err
+	}); err != nil {
 		return result, err
 	}
 	defer tx.Rollback(ctx)
 
 	result.DepositIDs = make([]int32, 0, len(req.Deposits))
 	for _, d := range req.Deposits {
-		id, err := insertWarehouseItemTx(ctx, tx, d)
-		if err != nil {
+		var id int32
+		if err := observeInventoryPhase(observer, "warehouse.transfer.deposit", func() error {
+			var err error
+			id, err = insertWarehouseItemTx(ctx, tx, d)
+			return err
+		}); err != nil {
 			return WarehouseTransferResult{}, err
 		}
 		result.DepositIDs = append(result.DepositIDs, id)
 	}
 	for _, c := range req.StackAdds {
-		if err := addToWarehouseStackTx(ctx, tx, c); err != nil {
+		if err := observeInventoryPhase(observer, "warehouse.transfer.stack", func() error {
+			return addToWarehouseStackTx(ctx, tx, c)
+		}); err != nil {
 			return WarehouseTransferResult{}, err
 		}
 	}
 	result.FullyRemoved = make([]bool, 0, len(req.Withdrawals))
 	for _, c := range req.Withdrawals {
-		removed, err := withdrawFromWarehouseTx(ctx, tx, c)
-		if err != nil {
+		var removed bool
+		if err := observeInventoryPhase(observer, "warehouse.transfer.withdraw", func() error {
+			var err error
+			removed, err = withdrawFromWarehouseTx(ctx, tx, c)
+			return err
+		}); err != nil {
 			return WarehouseTransferResult{}, err
 		}
 		result.FullyRemoved = append(result.FullyRemoved, removed)
 	}
-	if err := saveInventoryTx(ctx, tx, req.CharID, req.Inventory, req.Equipment); err != nil {
+	if err := saveInventoryTxObserved(ctx, tx, req.CharID, req.Inventory, req.Equipment, observer, "warehouse.transfer.inventory"); err != nil {
 		return WarehouseTransferResult{}, err
 	}
-	if err := commitEconomyTx(ctx, tx); err != nil {
+	if err := observeInventoryPhase(observer, "warehouse.transfer.commit", func() error {
+		return commitEconomyTx(ctx, tx)
+	}); err != nil {
 		return WarehouseTransferResult{}, err
 	}
 	return result, nil

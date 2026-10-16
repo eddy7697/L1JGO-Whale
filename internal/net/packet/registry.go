@@ -3,6 +3,7 @@ package packet
 import (
 	"encoding/hex"
 	"fmt"
+	"time"
 
 	"go.uber.org/zap"
 )
@@ -49,8 +50,11 @@ type handlerEntry struct {
 
 // Registry maps opcodes to handlers with state-based access control.
 type Registry struct {
-	handlers map[byte]*handlerEntry
-	log      *zap.Logger
+	// ObserveDispatch is optional game-loop-only timing instrumentation.
+	// It receives only opcode/state/duration, never packet contents or credentials.
+	ObserveDispatch func(byte, SessionState, time.Duration)
+	handlers        map[byte]*handlerEntry
+	log             *zap.Logger
 }
 
 func NewRegistry(log *zap.Logger) *Registry {
@@ -107,10 +111,13 @@ func (reg *Registry) Dispatch(sess any, state SessionState, data []byte) error {
 	}
 
 	r := NewReader(data)
-	if err := reg.safeCall(entry.fn, sess, r, opcode); err != nil {
-		return err
+	if reg.ObserveDispatch == nil {
+		return reg.safeCall(entry.fn, sess, r, opcode)
 	}
-	return nil
+	started := time.Now()
+	err := reg.safeCall(entry.fn, sess, r, opcode)
+	reg.ObserveDispatch(opcode, state, time.Since(started))
+	return err
 }
 
 // safeCall executes a handler with panic recovery to prevent a single

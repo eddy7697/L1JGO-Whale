@@ -42,6 +42,11 @@ func (s *CombatSystem) AddExp(player *world.PlayerInfo, expGain int32) {
 }
 
 func (s *CombatSystem) Update(_ time.Duration) {
+	s.ProcessPending()
+}
+
+// ProcessPending resolves already accepted requests without advancing world time.
+func (s *CombatSystem) ProcessPending() {
 	for _, req := range s.requests {
 		// Inventory or STR/CON may have changed after this request was queued.
 		if p := s.deps.World.GetBySession(req.AttackerSessionID); p != nil && p.Inv != nil && p.Inv.Weight242(world.PlayerMaxWeight(p)) >= 197 {
