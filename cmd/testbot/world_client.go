@@ -74,6 +74,8 @@ type worldClient struct {
 	attackers            map[int32]time.Time // 最近攻擊自己的 NPC → 最後一次 S_ATTACK 時間
 	hpIncreaseSeq        int64               // S_HIT_POINT 數值高於前一值的次數
 	potionAckAt          time.Time           // 上一次喝水的成功證據（該堆疊數量更新／移除）到達時間；失敗不記
+	castAckAt            time.Time           // 上一次施法受理（MP 下降）到達時間；未受理／逾時不記
+	castAckDelay         time.Duration       // 該次施法技能的伺服器冷卻（攻擊與治療共用同一冷卻）
 
 	// 掉落證據：正向背包變動若不是已知取得操作（購買／撿取／領出／交易／賣出），必須與
 	// msg 143（本人撿獲）或 msg 813（隊伍分配且 playerName 為自己）解析出的物品／數量配對。
@@ -697,6 +699,29 @@ func (c *worldClient) markPotionAck() {
 	c.stateMu.Lock()
 	c.potionAckAt = time.Now()
 	c.stateMu.Unlock()
+}
+
+// castAck 回傳上一次施法受理（MP 下降）的到達時間與該技能的伺服器冷卻（零值＝尚無）。
+func (c *worldClient) castAck() (time.Time, time.Duration) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.castAckAt, c.castAckDelay
+}
+
+// markCastAck 在受理證據（MP 下降）到達時記錄；伺服器自處理時間起算全域冷卻，攻擊與治療共用。
+func (c *worldClient) markCastAck(delay time.Duration) {
+	c.stateMu.Lock()
+	c.castAckAt, c.castAckDelay = time.Now(), delay
+	c.stateMu.Unlock()
+}
+
+// castAckDiag 有界的上一筆受理摘要（供施法受理逾時診斷）。
+func (c *worldClient) castAckDiag() string {
+	at, delay := c.castAck()
+	if at.IsZero() {
+		return "上一筆受理：無"
+	}
+	return fmt.Sprintf("上一筆受理 %dms 前（冷卻 %dms）", time.Since(at)/time.Millisecond, delay/time.Millisecond)
 }
 
 // hpIncreases 回傳累計的 HP 上升事件序號。

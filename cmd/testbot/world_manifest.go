@@ -45,6 +45,11 @@ type worldPace struct {
 	CastIntervalMS   int `json:"cast_interval_ms"`    // 兩次施法最小間隔（預設 1500；另受技能 reuse_delay）
 	PotionIntervalMS int `json:"potion_interval_ms"`  // 兩次喝水最小間隔（預設 1000）
 	PotionDelayMS    int `json:"potion_delay_ms"`     // 伺服器治癒藥水使用延遲（預設 500；etcitem 40010 delay_time，自伺服器處理時間起算）
+	// 伺服器全域施法冷卻（PlayerInfo.SkillDelayUntil，自伺服器處理時間起算，攻擊與治療共用）：
+	// CastReuseAttackMS 預設 1000（skill_list.yaml 技能 10 reuse_delay=0 → system/skill.go 以 1000ms 代入）；
+	// CastReuseHealMS 預設 10（技能 1 初級治癒術 reuse_delay=10）。改用其他技能時依 skill_list.yaml 設定。
+	CastReuseAttackMS int `json:"cast_reuse_attack_ms"`
+	CastReuseHealMS   int `json:"cast_reuse_heal_ms"`
 	MaxPacketsPerSec int `json:"max_packets_per_sec"` // 每連線送出上限（預設 20；伺服器 60 即斷線）
 	HealBelowPercent int `json:"heal_below_percent"`  // PvE 血量低於此百分比先補血（預設 50）
 }
@@ -248,6 +253,8 @@ func (m *worldManifest) applyDefaults() error {
 	setDefaultInt(&p.CastIntervalMS, 1500)
 	setDefaultInt(&p.PotionIntervalMS, 1000)
 	setDefaultInt(&p.PotionDelayMS, 500)
+	setDefaultInt(&p.CastReuseAttackMS, 1000)
+	setDefaultInt(&p.CastReuseHealMS, 10)
 	setDefaultInt(&p.MaxPacketsPerSec, 20)
 	setDefaultInt(&p.HealBelowPercent, 50)
 	it := &m.Items

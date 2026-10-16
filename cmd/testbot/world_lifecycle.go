@@ -119,7 +119,6 @@ func (run *worldRun) lifecycleStep(ctx context.Context, c *worldClient, st *acto
 // 回傳 acted=false 表示本次沒有送出任何補血封包（呼叫端記為 idle，不算 completed）。
 func (run *worldRun) recoverHP(ctx context.Context, c *worldClient, st *actorState) (op string, acted bool, lastErr error) {
 	obs := run.clients[c.actor.ObserverIndex]
-	pace := run.m.Pace
 	op = "cast_heal"
 	for n := 0; n < recoverMaxHealsPerSlot; n++ {
 		hp, maxHP, mp, _ := c.vitals()
@@ -129,7 +128,7 @@ func (run *worldRun) recoverHP(ctx context.Context, c *worldClient, st *actorSta
 		}
 		st.recoverHeals++
 		if run.m.Skills.Heal != 0 && mp >= 4 && time.Now().After(st.lowManaUntil) {
-			if !st.pace(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
+			if !run.paceCast(ctx, st, c) {
 				return op, acted, lastErr
 			}
 			c.setOp("cast_heal")

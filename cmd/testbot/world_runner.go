@@ -922,6 +922,29 @@ func pacedWait(ctx context.Context, last *time.Time, min time.Duration) (bool, t
 	return ctx.Err() == nil, waited
 }
 
+// castReuse 回傳技能在伺服器端的全域冷卻（manifest pace.cast_reuse_*_ms；來源見 worldPace）。
+func (run *worldRun) castReuse(skillID int32) time.Duration {
+	if skillID == run.m.Skills.Heal {
+		return time.Duration(run.m.Pace.CastReuseHealMS) * time.Millisecond
+	}
+	return time.Duration(run.m.Pace.CastReuseAttackMS) * time.Millisecond
+}
+
+// paceCast 施法的合法 not-before = max(上次送出＋CastIntervalMS, 上次受理（MP 下降）＋該技能冷卻＋1ms)。
+// 伺服器 SkillDelayUntil 自處理時間起算且攻擊／治療共用（handler/skill.go 與 processSkill 在冷卻內靜默丟棄，不回封包）；
+// 上一次受理若因伺服器停頓晚到，只看送出間隔會撞進冷卻而真逾時。正常回覆（數十 ms）時 1.5s 送出間隔仍主導，不降速；
+// 沒有 ack 記錄時只看送出間隔。等待計入 cooldownWait（合法冷卻）。
+func (run *worldRun) paceCast(ctx context.Context, st *actorState, c *worldClient) bool {
+	interval := time.Duration(run.m.Pace.CastIntervalMS) * time.Millisecond
+	if ack, delay := c.castAck(); !ack.IsZero() {
+		eff := ack.Add(delay + time.Millisecond - interval)
+		if eff.After(st.lastCast) {
+			st.lastCast = eff
+		}
+	}
+	return st.pace(ctx, &st.lastCast, interval)
+}
+
 // pacePotion 喝水的合法 not-before = max(上次送出＋PotionIntervalMS, 上次成功證據＋PotionDelayMS＋1ms)。
 // 伺服器對治癒藥水的使用延遲（handler/item.go hasItemDelay，etcitem 40010 delay_time 500）在 UseConsumable 前靜默 return，
 // 且自伺服器處理時間起算；若上一瓶因伺服器停頓延後數秒才處理並回覆，只看送出間隔會立刻再送而撞進冷卻 → 真逾時。
@@ -1331,7 +1354,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 	manaOK := time.Now().After(st.lowManaUntil)
 	if needHeal {
 		if run.m.Skills.Heal != 0 && manaOK && mp >= 4 {
-			if !st.pace(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
+			if !run.paceCast(ctx, st, c) {
 				return "cast_heal", false, nil
 			}
 			c.setOp("cast_heal")
@@ -1486,7 +1509,7 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 
 	if useSpell {
 		prevCast := st.lastCast
-		if !st.pace(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
+		if !run.paceCast(ctx, st, c) {
 			return "cast_attack", false, nil
 		}
 		// 冷卻等待後重讀自身與目標座標：目標可能已移動／消失，不以過期座標送出會被拒的施法
