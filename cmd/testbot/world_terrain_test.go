@@ -2627,3 +2627,91 @@ func TestWorldPveLongIdleHomeRecoveryRepeatsAndRearmsAfterFailure(t *testing.T) 
 		t.Fatalf("失敗後滿 30 秒應重新排入: failed=%v recovery=%v resync=%d", st.homeFailed, st.needsHomeRecovery, countKind(run, "resync"))
 	}
 }
+
+// MP 受理後伺服器以 msg 280 拒絕（LOS／距離）：第二階段仍須收到拒絕 → rejected，不是逾時。
+// 受理階段結束時不得取消拒絕 waiter。
+func TestWorldCastRejectedAfterManaThroughOpCastAttack(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32022, 32020)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(95); w.WriteD(500) })
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(msgCastFailWorld); w.WriteC(0) })
+	}()
+	started := time.Now()
+	err := run.opCastAttack(c, 10, 555, 32022, 32020)
+	if !errors.Is(err, errRejected) || !strings.Contains(err.Error(), "msg 280") || time.Since(started) > 200*time.Millisecond {
+		t.Fatalf("MP 已扣後的 msg 280 應為 rejected: %v (%v)", err, time.Since(started))
+	}
+}
+
+// 截止已過且成功／拒絕封包已在 waiter 通道中（送出本身跨過截止、或計時器與 buffered 封包同時就緒）：
+// 每個共用截止的等待器都必須回 errTimeout，不得回成功、rejected 或 interrupted。反覆呼叫以覆蓋 select 的隨機分支。
+func TestWorldExpiredDeadlineWithBufferedEvidenceStaysTimeout(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	manaPkt := buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(95); w.WriteD(500) })
+	failPkt := buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(msgCastFailWorld); w.WriteC(0) })
+	actionPkt := buildRaw(opWorldAttack, func(w *packet.Writer) { w.WriteC(18); w.WriteD(c.charID); w.WriteD(555); w.WriteH(1) })
+	effectPkt := buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(c.charID); w.WriteH(744) })
+	diag := func() string { return " [diag]" }
+	for i := 0; i < 20; i++ {
+		past := time.Now().Add(-time.Millisecond)
+		sent := past.Add(-run.cfg.OpTimeout)
+		// waitUntil：成功封包已在通道
+		w := c.expect(predOpcode(opWorldMana))
+		w.ch <- manaPkt
+		if _, err := c.waitUntil(w, past, c.isDead); !errors.Is(err, errTimeout) {
+			t.Fatalf("waitUntil #%d：截止後的成功不得回成功: %v", i, err)
+		}
+		// waitCastOutcome：MP 受理已在通道 ／ 拒絕已在通道
+		tr, mana := c.expectManaDrop()
+		fail := c.expect(predMessage(msgCastFailWorld))
+		mana.ch <- manaPkt
+		if err := run.waitCastOutcome(c, mana, fail, tr, past, sent, diag); !errors.Is(err, errTimeout) {
+			t.Fatalf("waitCastOutcome #%d：截止後的受理不得回成功: %v", i, err)
+		}
+		tr, mana = c.expectManaDrop()
+		fail = c.expect(predMessage(msgCastFailWorld))
+		fail.ch <- failPkt
+		if err := run.waitCastOutcome(c, mana, fail, tr, past, sent, diag); !errors.Is(err, errTimeout) || errors.Is(err, errRejected) {
+			t.Fatalf("waitCastOutcome #%d：截止後的拒絕不得分類 rejected: %v", i, err)
+		}
+		// waitActionOrReject：動作已在通道 ／ 拒絕已在通道
+		action := c.expect(predAttackBy(c.charID, 555, 18))
+		fail = c.expect(predMessage(msgCastFailWorld))
+		action.ch <- actionPkt
+		if _, err := run.waitActionOrReject(c, action, fail, sent, past, func() error { return nil }); !errors.Is(err, errTimeout) {
+			t.Fatalf("waitActionOrReject #%d：截止後的動作不得回成功: %v", i, err)
+		}
+		action = c.expect(predAttackBy(c.charID, 555, 18))
+		fail = c.expect(predMessage(msgCastFailWorld))
+		fail.ch <- failPkt
+		if _, err := run.waitActionOrReject(c, action, fail, sent, past, func() error { return nil }); !errors.Is(err, errTimeout) || errors.Is(err, errRejected) {
+			t.Fatalf("waitActionOrReject #%d：截止後的拒絕不得分類 rejected: %v", i, err)
+		}
+		// waitHealEvidence：三證據齊備（施法前已滿血）已在通道 ／ 拒絕已在通道
+		tr, mana = c.expectManaDrop()
+		fail = c.expect(predMessage(msgCastFailWorld))
+		self := c.expect(predEffectOn(c.charID))
+		mana.ch <- manaPkt
+		self.ch <- effectPkt
+		if err := run.waitHealEvidence(c, mana, fail, self, sent, past, c.hpIncreases(), true, tr); !errors.Is(err, errTimeout) {
+			t.Fatalf("waitHealEvidence #%d：截止後齊備的證據不得回成功: %v", i, err)
+		}
+		tr, mana = c.expectManaDrop()
+		fail = c.expect(predMessage(msgCastFailWorld))
+		self = c.expect(predEffectOn(c.charID))
+		fail.ch <- failPkt
+		if err := run.waitHealEvidence(c, mana, fail, self, sent, past, c.hpIncreases(), true, tr); !errors.Is(err, errTimeout) || errors.Is(err, errRejected) {
+			t.Fatalf("waitHealEvidence #%d：截止後的拒絕不得分類 rejected: %v", i, err)
+		}
+	}
+	if c.sentTotal.Load() != 0 {
+		t.Fatal("等待器測試不送封包")
+	}
+}

@@ -885,10 +885,18 @@ func (c *worldClient) waitUntil(w *pktWaiter, deadlineAt time.Time, stop func() 
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	for {
+		// 迴圈入口與成功收到後都核對截止：計時器與已填入的成功封包同時就緒時，select 可能先選到成功，過期仍是逾時
+		if !time.Now().Before(deadlineAt) {
+			c.cancel(w)
+			return nil, errTimeout
+		}
 		select {
 		case rp, ok := <-w.ch:
 			if !ok {
 				return nil, fmt.Errorf("%w: %v", errClientClosed, c.readErr)
+			}
+			if !time.Now().Before(deadlineAt) {
+				return nil, errTimeout
 			}
 			return rp, nil
 		case <-tick.C:

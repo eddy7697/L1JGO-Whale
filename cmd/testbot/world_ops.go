@@ -659,16 +659,27 @@ func (run *worldRun) waitActionOrReject(c *worldClient, action, fail *pktWaiter,
 	defer deadline.Stop()
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
+	expired := func() bool { return !time.Now().Before(deadlineAt) }
 	for {
+		// 迴圈入口與收到動作／拒絕後都核對截止：過期後到手的證據不得回成功，拒絕也不得在截止後才分類
+		if expired() {
+			return nil, errTimeout
+		}
 		select {
 		case rp, ok := <-action.ch:
 			if !ok {
 				return nil, errClientClosed
 			}
+			if expired() {
+				return nil, errTimeout
+			}
 			return rp, nil
 		case rp, ok := <-fail.ch:
 			if !ok {
 				return nil, errClientClosed
+			}
+			if expired() {
+				return nil, errTimeout
 			}
 			id, _ := parseMessageCode(rp)
 			if id == msgOverweightCast {
@@ -871,6 +882,10 @@ func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaite
 		return fmt.Errorf("%w: msg %d 於送出後 %.0fms", errRejected, id, float64(time.Since(sentAt))/float64(time.Millisecond))
 	}
 	for {
+		// 迴圈入口核對截止：送出本身跨過截止、或計時器與已填入的證據同時就緒，過期一律逾時（拒絕也不在截止後才分類）
+		if expired() {
+			return timeoutErr()
+		}
 		// 已到達的明確拒絕優先於成功判定：三證據與拒絕同時排隊時不得先回 success
 		select {
 		case rp, ok := <-fail.ch:
@@ -899,6 +914,9 @@ func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaite
 		case rp, ok := <-fail.ch:
 			if !ok {
 				return errClientClosed
+			}
+			if expired() {
+				return timeoutErr()
 			}
 			return rejectErr(rp)
 		case <-tick.C:
@@ -952,9 +970,17 @@ const (
 // 每 50ms 核對自身死亡：伺服器對死亡角色的 C_USE_SPELL 在扣 MP 前靜默返回，截止前觀測到即 interrupted；
 // 截止後才觀測到仍是逾時（isDead 持鎖返回後再核對截止）。目標消失在扣 MP 前不影響受理，不改分類，只出現在診斷。
 // 逾時診斷附有界 MP 序列與呼叫端提供的 target／caster／封包軌跡摘要。
+// 受理成功時保留 fail waiter 給第二階段（MP 已扣後伺服器仍可能以 msg 280 拒絕），只有失敗路徑才取消。
 func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter, manaTrack *manaDropTracker, deadlineAt, sentAt time.Time, diag func() string) error {
+	err := run.waitCastAccepted(c, mana, fail, manaTrack, deadlineAt, sentAt, diag)
+	if err != nil {
+		c.cancel(fail)
+	}
+	return err
+}
+
+func (run *worldRun) waitCastAccepted(c *worldClient, mana, fail *pktWaiter, manaTrack *manaDropTracker, deadlineAt, sentAt time.Time, diag func() string) error {
 	defer c.cancel(mana)
-	defer c.cancel(fail)
 	deadline := time.NewTimer(time.Until(deadlineAt))
 	defer deadline.Stop()
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -964,15 +990,25 @@ func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter, mana
 		return fmt.Errorf("等待施法受理: %w [%s]%s%s", errTimeout, manaTrack, diag(), c.recentMessages())
 	}
 	for {
+		// 迴圈入口與收到受理／拒絕後都核對截止：送出跨過截止或計時器與 buffered 封包同時就緒時，過期仍是逾時
+		if expired() {
+			return timeoutErr()
+		}
 		select {
 		case _, ok := <-mana.ch:
 			if !ok {
 				return errClientClosed
 			}
+			if expired() {
+				return timeoutErr()
+			}
 			return nil
 		case rp, ok := <-fail.ch:
 			if !ok {
 				return errClientClosed
+			}
+			if expired() {
+				return timeoutErr()
 			}
 			id, _ := parseMessageCode(rp)
 			switch id {
