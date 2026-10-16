@@ -123,7 +123,12 @@ func (s *State) FollowerCount() int {
 
 // GetNearbyFollowers returns all alive followers visible from the given position (Chebyshev <= 20).
 func (s *State) GetNearbyFollowers(x, y int32, mapID int16) []*FollowerInfo {
-	nearbyIDs := s.npcAoi.GetNearby(x, y, mapID)
+	// No matching entities means the shared NPC grid cannot yield a result.
+	if len(s.followers) == 0 {
+		return nil
+	}
+	s.npcAoiBuf = s.npcAoi.GetNearbyInto(x, y, mapID, s.npcAoiBuf)
+	nearbyIDs := s.npcAoiBuf
 	var result []*FollowerInfo
 	for _, nid := range nearbyIDs {
 		f := s.followers[nid]
@@ -150,7 +155,12 @@ func (s *State) GetNearbyFollowers(x, y int32, mapID int16) []*FollowerInfo {
 }
 
 func (s *State) GetNearbyFollowersInShow(x, y int32, mapID int16, showID int32) []*FollowerInfo {
-	nearbyIDs := s.npcAoi.GetNearby(x, y, mapID)
+	// No matching entities means the shared NPC grid cannot yield a result.
+	if len(s.followers) == 0 {
+		return nil
+	}
+	s.npcAoiBuf = s.npcAoi.GetNearbyInto(x, y, mapID, s.npcAoiBuf)
+	nearbyIDs := s.npcAoiBuf
 	var result []*FollowerInfo
 	for _, nid := range nearbyIDs {
 		f := s.followers[nid]

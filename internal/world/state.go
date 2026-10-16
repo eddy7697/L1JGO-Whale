@@ -665,6 +665,7 @@ type State struct {
 	aoi       *AOIGrid
 	npcAoi    *NpcAOIGrid
 	effectAoi *NpcAOIGrid
+	doorAoi   *NpcAOIGrid
 	entity    *EntityGrid
 
 	npcs    map[int32]*NpcInfo // NPC object ID → NpcInfo
@@ -694,6 +695,7 @@ type State struct {
 	aoiBuf       []uint64
 	npcAoiBuf    []int32
 	effectAoiBuf []int32
+	doorAoiBuf   []int32
 }
 
 // RandomizeWeather 僅供明確啟用的 Go 自動天氣使用；Java 預設不自動變天。
@@ -717,6 +719,7 @@ func NewState() *State {
 		aoi:           NewAOIGrid(),
 		npcAoi:        NewNpcAOIGrid(),
 		effectAoi:     NewNpcAOIGrid(),
+		doorAoi:       NewNpcAOIGrid(),
 		entity:        newEntityGrid(),
 		Parties:       NewPartyManager(),
 		ChatParties:   NewChatPartyManager(),
@@ -1263,8 +1266,11 @@ func (s *State) OccupyEntity(mapID int16, x, y int32, entityID int32) {
 
 // AddDoor registers a door in the world.
 func (s *State) AddDoor(door *DoorInfo) {
+	// Doors are stationary; replacing one must retire the previous index entry.
+	s.RemoveDoor(door.ID)
 	s.doors[door.ID] = door
 	s.doorList = append(s.doorList, door)
+	s.doorAoi.Add(door.ID, door.X, door.Y, door.MapID)
 }
 
 // GetDoor returns a door by its object ID.
@@ -1275,7 +1281,9 @@ func (s *State) GetDoor(id int32) *DoorInfo {
 // GetNearbyDoors returns all doors visible from the given position (Chebyshev <= 20).
 func (s *State) GetNearbyDoors(x, y int32, mapID int16) []*DoorInfo {
 	var result []*DoorInfo
-	for _, door := range s.doors {
+	s.doorAoiBuf = s.doorAoi.GetNearbyInto(x, y, mapID, s.doorAoiBuf)
+	for _, id := range s.doorAoiBuf {
+		door := s.doors[id]
 		if door.MapID != mapID {
 			continue
 		}
@@ -1311,9 +1319,11 @@ func (s *State) GetDoorsByMap(mapID int16) []*DoorInfo {
 
 // RemoveDoor removes a door by its object ID.
 func (s *State) RemoveDoor(id int32) {
-	if _, ok := s.doors[id]; !ok {
+	door, ok := s.doors[id]
+	if !ok {
 		return
 	}
+	s.doorAoi.Remove(id, door.X, door.Y, door.MapID)
 	delete(s.doors, id)
 	for i, d := range s.doorList {
 		if d.ID == id {
@@ -1330,6 +1340,10 @@ func (s *State) DoorCount() int {
 
 // GetNearbyPets returns all alive pets visible from the given position (Chebyshev <= 20).
 func (s *State) GetNearbyPets(x, y int32, mapID int16) []*PetInfo {
+	// No matching entities means the shared NPC grid cannot yield a result.
+	if len(s.pets) == 0 {
+		return nil
+	}
 	s.npcAoiBuf = s.npcAoi.GetNearbyInto(x, y, mapID, s.npcAoiBuf)
 	nearbyIDs := s.npcAoiBuf
 	var result []*PetInfo
@@ -1358,6 +1372,10 @@ func (s *State) GetNearbyPets(x, y int32, mapID int16) []*PetInfo {
 }
 
 func (s *State) GetNearbyPetsInShow(x, y int32, mapID int16, showID int32) []*PetInfo {
+	// No matching entities means the shared NPC grid cannot yield a result.
+	if len(s.pets) == 0 {
+		return nil
+	}
 	s.npcAoiBuf = s.npcAoi.GetNearbyInto(x, y, mapID, s.npcAoiBuf)
 	nearbyIDs := s.npcAoiBuf
 	var result []*PetInfo

@@ -125,7 +125,12 @@ func (s *State) HierarchCount() int {
 
 // GetNearbyHierarchs 回傳指定位置附近的祭司（切比雪夫 <= 20）。
 func (s *State) GetNearbyHierarchs(x, y int32, mapID int16) []*HierarchInfo {
-	nearbyIDs := s.npcAoi.GetNearby(x, y, mapID)
+	// No matching entities means the shared NPC grid cannot yield a result.
+	if len(s.hierarchs) == 0 {
+		return nil
+	}
+	s.npcAoiBuf = s.npcAoi.GetNearbyInto(x, y, mapID, s.npcAoiBuf)
+	nearbyIDs := s.npcAoiBuf
 	var result []*HierarchInfo
 	for _, nid := range nearbyIDs {
 		h := s.hierarchs[nid]
@@ -152,7 +157,12 @@ func (s *State) GetNearbyHierarchs(x, y int32, mapID int16) []*HierarchInfo {
 }
 
 func (s *State) GetNearbyHierarchsInShow(x, y int32, mapID int16, showID int32) []*HierarchInfo {
-	nearbyIDs := s.npcAoi.GetNearby(x, y, mapID)
+	// No matching entities means the shared NPC grid cannot yield a result.
+	if len(s.hierarchs) == 0 {
+		return nil
+	}
+	s.npcAoiBuf = s.npcAoi.GetNearbyInto(x, y, mapID, s.npcAoiBuf)
+	nearbyIDs := s.npcAoiBuf
 	var result []*HierarchInfo
 	for _, nid := range nearbyIDs {
 		h := s.hierarchs[nid]

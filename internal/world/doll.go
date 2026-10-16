@@ -162,7 +162,12 @@ func (s *State) DollCount() int {
 
 // GetNearbyDolls returns all dolls visible from the given position (Chebyshev <= 20).
 func (s *State) GetNearbyDolls(x, y int32, mapID int16) []*DollInfo {
-	nearbyIDs := s.npcAoi.GetNearby(x, y, mapID)
+	// No matching entities means the shared NPC grid cannot yield a result.
+	if len(s.dolls) == 0 {
+		return nil
+	}
+	s.npcAoiBuf = s.npcAoi.GetNearbyInto(x, y, mapID, s.npcAoiBuf)
+	nearbyIDs := s.npcAoiBuf
 	var result []*DollInfo
 	for _, nid := range nearbyIDs {
 		doll := s.dolls[nid]
@@ -189,7 +194,12 @@ func (s *State) GetNearbyDolls(x, y int32, mapID int16) []*DollInfo {
 }
 
 func (s *State) GetNearbyDollsInShow(x, y int32, mapID int16, showID int32) []*DollInfo {
-	nearbyIDs := s.npcAoi.GetNearby(x, y, mapID)
+	// No matching entities means the shared NPC grid cannot yield a result.
+	if len(s.dolls) == 0 {
+		return nil
+	}
+	s.npcAoiBuf = s.npcAoi.GetNearbyInto(x, y, mapID, s.npcAoiBuf)
+	nearbyIDs := s.npcAoiBuf
 	var result []*DollInfo
 	for _, nid := range nearbyIDs {
 		doll := s.dolls[nid]
