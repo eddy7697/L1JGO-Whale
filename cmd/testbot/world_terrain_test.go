@@ -1765,7 +1765,8 @@ func TestWorldEvidenceAfterDeadlineStaysTimeout(t *testing.T) {
 	defer close(obs.packets)
 	action := c.expect(predAttackBy(1001, 555, 18))
 	fail := c.expect(predMessage(msgCastFailWorld))
-	_, err := run.waitActionOrReject(c, action, fail, time.Now().Add(-run.cfg.OpTimeout), func() error { return errTargetLost })
+	sent := time.Now().Add(-run.cfg.OpTimeout)
+	_, err := run.waitActionOrReject(c, action, fail, sent, sent.Add(run.cfg.OpTimeout), func() error { return errTargetLost })
 	if !errors.Is(err, errTimeout) {
 		t.Fatalf("截止後的證據不得改判: %v", err)
 	}
@@ -1773,7 +1774,8 @@ func TestWorldEvidenceAfterDeadlineStaysTimeout(t *testing.T) {
 	action = c.expect(predAttackBy(1001, 555, 18))
 	fail = c.expect(predMessage(msgCastFailWorld))
 	started := time.Now()
-	_, err = run.waitActionOrReject(c, action, fail, time.Now().Add(-200*time.Millisecond), func() error { return nil })
+	sent = time.Now().Add(-200 * time.Millisecond)
+	_, err = run.waitActionOrReject(c, action, fail, sent, sent.Add(run.cfg.OpTimeout), func() error { return nil })
 	if !errors.Is(err, errTimeout) || time.Since(started) > 200*time.Millisecond {
 		t.Fatalf("截止應由送出時間起算: %v (%v)", err, time.Since(started))
 	}
@@ -2296,5 +2298,420 @@ func TestWorldPveLongIdleDiagnosticIsBounded(t *testing.T) {
 	run.pveStep(ctx, c, st)
 	if !st.idleSince.IsZero() {
 		t.Fatalf("找到目標後應重置 idleSince: %v", st.idleSince)
+	}
+}
+
+// ---- 截止一致性測試共用 ----
+
+// startOpAfterSend 在背景執行操作，等到第一個封包送出後回傳結果通道（之後測試再操控死亡／封包時序）。
+func startOpAfterSend(t *testing.T, c *worldClient, op func() error) chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	before := c.sentTotal.Load()
+	go func() { done <- op() }()
+	waitCond(t, "操作送出", func() bool { return c.sentTotal.Load() > before })
+	return done
+}
+
+func awaitOp(t *testing.T, done chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(3 * time.Second):
+		t.Fatal("操作沒有結束")
+		return nil
+	}
+}
+
+func selfDiePacket(c *worldClient) *ReceivedPacket {
+	return buildRaw(opWorldAction, func(w *packet.Writer) { w.WriteD(c.charID); w.WriteC(actionCodeDie) })
+}
+
+// teleportTestRun：pveTestRun 加上傳送卷軸與 home 書籤（opTeleport／lifecycle 回家可送）。
+func teleportTestRun(t *testing.T) (*worldRun, *worldClient, *worldClient, *actorState) {
+	t.Helper()
+	run, c, obs, st := pveTestRun(t, "")
+	run.m.Items.TeleportScroll = 40100
+	c.actor.BookmarkOut, c.actor.BookmarkHome = 1, 2
+	c.mu.Lock()
+	c.inv[21] = &invStack{ObjectID: 21, ItemID: 40100, Name: "傳送卷軸", Count: 10}
+	c.inv[30] = &invStack{ObjectID: 30, ItemID: 1, Name: "武器", Count: 1}
+	c.mu.Unlock()
+	return run, c, obs, st
+}
+
+type deadlineOpCase struct {
+	name string
+	op   func(run *worldRun, c *worldClient) error
+}
+
+func deadlineOpCases() []deadlineOpCase {
+	return []deadlineOpCase{
+		{"potion", func(run *worldRun, c *worldClient) error { return run.opPotion(c) }},
+		{"equip", func(run *worldRun, c *worldClient) error { return run.opEquip(c, 1) }},
+		{"teleport", func(run *worldRun, c *worldClient) error { return run.opTeleport(c, 2, nil) }},
+	}
+}
+
+// 截止後才觀測到死亡：三個單一等待的操作都必須維持 timeout，不得翻案為 interrupted。
+// 以持有 stateMu 跨過截止再標記死亡重現（舊 opPotion／opEquip 在 wait 回逾時後才看 isDead，會改判）。
+func TestWorldLateDeathAfterDeadlineStaysTimeoutForPotionEquipTeleport(t *testing.T) {
+	for _, tc := range deadlineOpCases() {
+		run, c, obs, _ := teleportTestRun(t)
+		run.cfg.OpTimeout = 100 * time.Millisecond
+		done := startOpAfterSend(t, c, func() error { return tc.op(run, c) })
+		c.stateMu.Lock()
+		time.Sleep(2 * run.cfg.OpTimeout)
+		c.dead = true
+		c.stateMu.Unlock()
+		err := awaitOp(t, done)
+		if !errors.Is(err, errTimeout) || errors.Is(err, errInterrupted) {
+			t.Fatalf("%s：截止後才看到死亡不得翻案: %v", tc.name, err)
+		}
+		close(c.packets)
+		close(obs.packets)
+	}
+}
+
+// 截止前觀測到自身死亡：立刻 interrupted，不等滿逾時（舊 opTeleport 沒有死亡監測會等滿 5 秒才回 timeout；
+// 舊 opPotion／opEquip 等滿逾時才改判，耗時等於 OpTimeout）。
+func TestWorldDeathBeforeDeadlineInterruptsPotionEquipTeleportPromptly(t *testing.T) {
+	for _, tc := range deadlineOpCases() {
+		run, c, obs, _ := teleportTestRun(t)
+		run.cfg.OpTimeout = 300 * time.Millisecond
+		started := time.Now()
+		done := startOpAfterSend(t, c, func() error { return tc.op(run, c) })
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- selfDiePacket(c)
+		err := awaitOp(t, done)
+		if !errors.Is(err, errInterrupted) || time.Since(started) > 200*time.Millisecond {
+			t.Fatalf("%s：截止前死亡應立即 interrupted: %v (%v)", tc.name, err, time.Since(started))
+		}
+		close(c.packets)
+		close(obs.packets)
+	}
+}
+
+// 傳送的兩段等待（S_MapID、自身 PutObject）共用送出前建立的同一截止：S_MapID 於 200ms 到達、PutObject 不來，
+// 總耗時必須 < OpTimeout+100ms（舊碼第二段另起 OpTimeout，總耗時約 500ms）。正常兩包齊到仍成功。
+func TestWorldTeleportTwoPhasesShareOneDeadline(t *testing.T) {
+	run, c, obs, _ := teleportTestRun(t)
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.cfg.OpTimeout = 300 * time.Millisecond
+	started := time.Now()
+	done := startOpAfterSend(t, c, func() error { return run.opTeleport(c, 2, nil) })
+	time.Sleep(200 * time.Millisecond)
+	c.packets <- buildRaw(opWorldMapID, func(w *packet.Writer) { w.WriteH(4) })
+	err := awaitOp(t, done)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "PutObject") || time.Since(started) > run.cfg.OpTimeout+100*time.Millisecond {
+		t.Fatalf("第二段不得另起截止: %v (%v)", err, time.Since(started))
+	}
+	// 正常：兩包齊到 → 成功並比對落點
+	done = startOpAfterSend(t, c, func() error {
+		return run.opTeleport(c, 2, &worldLoc{MapID: 4, X: c.actor.X, Y: c.actor.Y})
+	})
+	c.packets <- buildRaw(opWorldMapID, func(w *packet.Writer) { w.WriteH(4) })
+	c.packets <- selfPutObjectPacket(c.actor.X, c.actor.Y)
+	if err := awaitOp(t, done); err != nil {
+		t.Fatalf("正常傳送應成功: %v", err)
+	}
+}
+
+// 治療三證據中最後一項在截止之後才成立（持 stateMu 跨過截止再加 HP 上升）：必須是 timeout，不得回成功。
+func TestWorldHealEvidenceCompletedAfterDeadlineStaysTimeout(t *testing.T) {
+	run, c, obs := healTestRun(t)
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.cfg.OpTimeout = 150 * time.Millisecond
+	done := startOpAfterSend(t, c, func() error { return run.opCastHeal(c, obs, 1) })
+	c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(96); w.WriteD(500) })
+	c.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(c.charID); w.WriteH(744) })
+	waitCond(t, "MP 套用", func() bool { _, _, mp, _ := c.vitals(); return mp == 96 })
+	time.Sleep(20 * time.Millisecond) // 讓等待迴圈進入 tick 分支的狀態讀取
+	c.stateMu.Lock()
+	time.Sleep(2 * run.cfg.OpTimeout)
+	c.hpIncreaseSeq++ // 鎖內跨過截止後才成立的第三項證據
+	c.stateMu.Unlock()
+	err := awaitOp(t, done)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "治療自身證據不足") {
+		t.Fatalf("截止後才齊全的證據不得判成功: %v", err)
+	}
+}
+
+// 施法受理階段（等待 MP 下降）：截止前自身死亡 → 立即 interrupted（舊碼只等 MP／拒絕／計時器，會等滿逾時）。
+func TestWorldCastAcceptanceDeathBeforeDeadlineInterrupts(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.cfg.OpTimeout = 300 * time.Millisecond
+	putMob(c, 555, 32022, 32020)
+	started := time.Now()
+	done := startOpAfterSend(t, c, func() error { return run.opCastAttack(c, 10, 555, 32022, 32020) })
+	time.Sleep(30 * time.Millisecond)
+	c.packets <- selfDiePacket(c)
+	err := awaitOp(t, done)
+	if !errors.Is(err, errInterrupted) || !strings.Contains(err.Error(), "受理前") || time.Since(started) > 200*time.Millisecond {
+		t.Fatalf("受理前死亡應立即 interrupted: %v (%v)", err, time.Since(started))
+	}
+}
+
+// 施法受理階段：截止後才看到死亡仍是 timeout，且未知失敗附既有有界 target／caster 診斷與封包軌跡。
+func TestWorldCastAcceptanceLateDeathStaysTimeoutWithTrace(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.cfg.OpTimeout = 100 * time.Millisecond
+	putMob(c, 555, 32022, 32020)
+	done := startOpAfterSend(t, c, func() error { return run.opCastAttack(c, 10, 555, 32022, 32020) })
+	c.stateMu.Lock()
+	time.Sleep(2 * run.cfg.OpTimeout)
+	c.dead = true
+	c.stateMu.Unlock()
+	err := awaitOp(t, done)
+	if !errors.Is(err, errTimeout) || errors.Is(err, errInterrupted) {
+		t.Fatalf("截止後死亡不得翻案: %v", err)
+	}
+	for _, want := range []string{"等待施法受理", "MP 序列", "送出時", "截止時", "封包:"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("第一階段逾時診斷缺少 %q: %s", want, err)
+		}
+	}
+}
+
+// ---- 無目標離家回家恢復 ----
+
+func moveAwayWithObserver(c, obs *worldClient, dist int32) {
+	c.setPosition(c.actor.X+dist, c.actor.Y, 0)
+	obs.setPosition(c.actor.X+dist+1, c.actor.Y, 0)
+}
+
+func countKind(run *worldRun, kind string) int {
+	evs, _ := run.events.snapshot()
+	n := 0
+	for _, e := range evs {
+		if e.Kind == kind {
+			n++
+		}
+	}
+	return n
+}
+
+// 有可用 observer、連續 30 秒找不到可達目標且已離家：排入既有回家恢復（槽位仍 idle、不送封包），
+// 與 long_idle 三筆診斷上限無關；未滿 30 秒不排；找到目標重設計時；地圖不同即視為離家。
+func TestWorldPveLongIdleAwayFromHomeQueuesHomeRecoveryIndependentOfNoteCap(t *testing.T) {
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	ctx := contextWithTimeout(t)
+	moveAwayWithObserver(c, obs, 22)
+	if op, _, _ := run.pveStep(ctx, c, st); op != "pve_idle" || st.needsHomeRecovery || st.idleSince.IsZero() {
+		t.Fatalf("第一次 idle 只起算: %s recovery=%v since=%v", op, st.needsHomeRecovery, st.idleSince)
+	}
+	st.idleSince = time.Now().Add(-10 * time.Second)
+	if run.pveStep(ctx, c, st); st.needsHomeRecovery {
+		t.Fatal("未滿 30 秒不得排回家")
+	}
+	st.idleSince = time.Now().Add(-31 * time.Second)
+	if op, executed, err := run.pveStep(ctx, c, st); op != "pve_idle" || executed || err != nil || !st.needsHomeRecovery || st.homeFailed {
+		t.Fatalf("離家滿 30 秒應排回家且本槽仍 idle: %s %v %v recovery=%v failed=%v", op, executed, err, st.needsHomeRecovery, st.homeFailed)
+	}
+	if countKind(run, "resync") != 1 || c.sentTotal.Load() != 0 {
+		t.Fatalf("應留 resync 事件且不送封包: resync=%d sent=%d", countKind(run, "resync"), c.sentTotal.Load())
+	}
+	// 診斷上限已耗盡：回家恢復仍會排入（兩者獨立）
+	st.needsHomeRecovery = false
+	st.longIdleNotes = longIdleNoteCap
+	st.idleSince = time.Now().Add(-31 * time.Second)
+	run.pveStep(ctx, c, st)
+	if !st.needsHomeRecovery || countKind(run, "long_idle") > longIdleNoteCap || countKind(run, "resync") != 2 {
+		t.Fatalf("診斷上限耗盡仍應排回家: recovery=%v long_idle=%d resync=%d", st.needsHomeRecovery, countKind(run, "long_idle"), countKind(run, "resync"))
+	}
+	// 在家但地圖不同：視為離家
+	st.needsHomeRecovery = false
+	c.setPosition(c.actor.X, c.actor.Y, 0)
+	obs.setPosition(c.actor.X+1, c.actor.Y, 0)
+	c.stateMu.Lock()
+	c.mapID = 99
+	c.stateMu.Unlock()
+	obs.stateMu.Lock()
+	obs.mapID = 99
+	obs.stateMu.Unlock()
+	st.idleSince = time.Now().Add(-31 * time.Second)
+	run.pveStep(ctx, c, st)
+	if !st.needsHomeRecovery {
+		t.Fatal("地圖不同但座標相同仍是離家，應排回家")
+	}
+	// 在家（同圖同座標）：不排，只留診斷
+	st.needsHomeRecovery = false
+	c.stateMu.Lock()
+	c.mapID = c.actor.MapID
+	c.stateMu.Unlock()
+	obs.stateMu.Lock()
+	obs.mapID = c.actor.MapID
+	obs.stateMu.Unlock()
+	st.longIdleNotes = 0
+	st.idleSince = time.Now().Add(-31 * time.Second)
+	run.pveStep(ctx, c, st)
+	if st.needsHomeRecovery {
+		t.Fatal("在家不排回家")
+	}
+	// 找到目標：idleSince 歸零
+	putMob(c, 556, c.actor.X+1, c.actor.Y)
+	st.lastMove = time.Now().Add(-time.Hour)
+	run.pveStep(ctx, c, st)
+	if !st.idleSince.IsZero() {
+		t.Fatalf("找到目標後應重置 idleSince: %v", st.idleSince)
+	}
+}
+
+// 回家恢復只以 30 秒間隔限速、沒有終身上限：四次「離家 → 排回家 → 真實卷軸封包回家成功」循環都要成立；
+// 回家失敗（錯落點）後 homeFailed=true，再滿 30 秒仍要重新排入；回家成功以權威 PutObject 落點為準。
+func TestWorldPveLongIdleHomeRecoveryRepeatsAndRearmsAfterFailure(t *testing.T) {
+	run, c, obs, st := teleportTestRun(t)
+	defer close(c.packets)
+	defer close(obs.packets)
+	ctx := contextWithTimeout(t)
+	run.cfg.OpTimeout = 500 * time.Millisecond
+	home := func() {
+		c.packets <- buildRaw(opWorldMapID, func(w *packet.Writer) { w.WriteH(4) })
+		c.packets <- selfPutObjectPacket(c.actor.X, c.actor.Y)
+	}
+	for i := 1; i <= 4; i++ {
+		moveAwayWithObserver(c, obs, 22)
+		st.idleSince = time.Now().Add(-31 * time.Second)
+		run.pveStep(ctx, c, st)
+		if !st.needsHomeRecovery {
+			t.Fatalf("第 %d 次離家滿 30 秒應排回家（不得有終身上限）", i)
+		}
+		sentBefore := c.sentTotal.Load()
+		var lop string
+		done := startOpAfterSend(t, c, func() error {
+			var err error
+			lop, _, err = run.lifecycleStep(ctx, c, st)
+			return err
+		})
+		home()
+		if err := awaitOp(t, done); err != nil || lop != "teleport" || c.sentTotal.Load() != sentBefore+1 {
+			t.Fatalf("第 %d 次回家應以真實卷軸封包成功: op=%s err=%v sent=%d", i, lop, err, c.sentTotal.Load()-sentBefore)
+		}
+		if px, py, _ := c.position(); st.needsHomeRecovery || px != c.actor.X || py != c.actor.Y || st.targetID != 0 {
+			t.Fatalf("第 %d 次回家後狀態: recovery=%v pos=(%d,%d)", i, st.needsHomeRecovery, px, py)
+		}
+		obs.setPosition(c.actor.X+1, c.actor.Y, 0)
+		st.needsPostHome = false
+		if countKind(run, "resync") != i {
+			t.Fatalf("每次觸發各留一筆 resync: %d != %d", countKind(run, "resync"), i)
+		}
+	}
+	// 失敗：落點不符 → homeFailed，needsHomeRecovery 仍 true；再滿 30 秒 → 重新打開 homeFailed 並再留 resync
+	moveAwayWithObserver(c, obs, 22)
+	st.idleSince = time.Now().Add(-31 * time.Second)
+	run.pveStep(ctx, c, st)
+	done := startOpAfterSend(t, c, func() error { _, _, err := run.lifecycleStep(ctx, c, st); return err })
+	c.packets <- buildRaw(opWorldMapID, func(w *packet.Writer) { w.WriteH(4) })
+	c.packets <- selfPutObjectPacket(c.actor.X+1, c.actor.Y)
+	if err := awaitOp(t, done); err == nil || !strings.Contains(err.Error(), "不符預期") || !st.homeFailed || !st.needsHomeRecovery {
+		t.Fatalf("錯落點應失敗並標 homeFailed: %v failed=%v recovery=%v", err, st.homeFailed, st.needsHomeRecovery)
+	}
+	moveAwayWithObserver(c, obs, 22)
+	st.idleSince = time.Now().Add(-10 * time.Second)
+	run.pveStep(ctx, c, st)
+	if !st.homeFailed {
+		t.Fatal("未滿 30 秒不得重排")
+	}
+	st.idleSince = time.Now().Add(-31 * time.Second)
+	run.pveStep(ctx, c, st)
+	if st.homeFailed || !st.needsHomeRecovery || countKind(run, "resync") != 6 {
+		t.Fatalf("失敗後滿 30 秒應重新排入: failed=%v recovery=%v resync=%d", st.homeFailed, st.needsHomeRecovery, countKind(run, "resync"))
+	}
+}
+
+// MP 受理後伺服器以 msg 280 拒絕（LOS／距離）：第二階段仍須收到拒絕 → rejected，不是逾時。
+// 受理階段結束時不得取消拒絕 waiter。
+func TestWorldCastRejectedAfterManaThroughOpCastAttack(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32022, 32020)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(95); w.WriteD(500) })
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(msgCastFailWorld); w.WriteC(0) })
+	}()
+	started := time.Now()
+	err := run.opCastAttack(c, 10, 555, 32022, 32020)
+	if !errors.Is(err, errRejected) || !strings.Contains(err.Error(), "msg 280") || time.Since(started) > 200*time.Millisecond {
+		t.Fatalf("MP 已扣後的 msg 280 應為 rejected: %v (%v)", err, time.Since(started))
+	}
+}
+
+// 截止已過且成功／拒絕封包已在 waiter 通道中（送出本身跨過截止、或計時器與 buffered 封包同時就緒）：
+// 每個共用截止的等待器都必須回 errTimeout，不得回成功、rejected 或 interrupted。反覆呼叫以覆蓋 select 的隨機分支。
+func TestWorldExpiredDeadlineWithBufferedEvidenceStaysTimeout(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	manaPkt := buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(95); w.WriteD(500) })
+	failPkt := buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(msgCastFailWorld); w.WriteC(0) })
+	actionPkt := buildRaw(opWorldAttack, func(w *packet.Writer) { w.WriteC(18); w.WriteD(c.charID); w.WriteD(555); w.WriteH(1) })
+	effectPkt := buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(c.charID); w.WriteH(744) })
+	diag := func() string { return " [diag]" }
+	for i := 0; i < 20; i++ {
+		past := time.Now().Add(-time.Millisecond)
+		sent := past.Add(-run.cfg.OpTimeout)
+		// waitUntil：成功封包已在通道
+		w := c.expect(predOpcode(opWorldMana))
+		w.ch <- manaPkt
+		if _, err := c.waitUntil(w, past, c.isDead); !errors.Is(err, errTimeout) {
+			t.Fatalf("waitUntil #%d：截止後的成功不得回成功: %v", i, err)
+		}
+		// waitCastOutcome：MP 受理已在通道 ／ 拒絕已在通道
+		tr, mana := c.expectManaDrop()
+		fail := c.expect(predMessage(msgCastFailWorld))
+		mana.ch <- manaPkt
+		if err := run.waitCastOutcome(c, mana, fail, tr, past, sent, diag); !errors.Is(err, errTimeout) {
+			t.Fatalf("waitCastOutcome #%d：截止後的受理不得回成功: %v", i, err)
+		}
+		tr, mana = c.expectManaDrop()
+		fail = c.expect(predMessage(msgCastFailWorld))
+		fail.ch <- failPkt
+		if err := run.waitCastOutcome(c, mana, fail, tr, past, sent, diag); !errors.Is(err, errTimeout) || errors.Is(err, errRejected) {
+			t.Fatalf("waitCastOutcome #%d：截止後的拒絕不得分類 rejected: %v", i, err)
+		}
+		// waitActionOrReject：動作已在通道 ／ 拒絕已在通道
+		action := c.expect(predAttackBy(c.charID, 555, 18))
+		fail = c.expect(predMessage(msgCastFailWorld))
+		action.ch <- actionPkt
+		if _, err := run.waitActionOrReject(c, action, fail, sent, past, func() error { return nil }); !errors.Is(err, errTimeout) {
+			t.Fatalf("waitActionOrReject #%d：截止後的動作不得回成功: %v", i, err)
+		}
+		action = c.expect(predAttackBy(c.charID, 555, 18))
+		fail = c.expect(predMessage(msgCastFailWorld))
+		fail.ch <- failPkt
+		if _, err := run.waitActionOrReject(c, action, fail, sent, past, func() error { return nil }); !errors.Is(err, errTimeout) || errors.Is(err, errRejected) {
+			t.Fatalf("waitActionOrReject #%d：截止後的拒絕不得分類 rejected: %v", i, err)
+		}
+		// waitHealEvidence：三證據齊備（施法前已滿血）已在通道 ／ 拒絕已在通道
+		tr, mana = c.expectManaDrop()
+		fail = c.expect(predMessage(msgCastFailWorld))
+		self := c.expect(predEffectOn(c.charID))
+		mana.ch <- manaPkt
+		self.ch <- effectPkt
+		if err := run.waitHealEvidence(c, mana, fail, self, sent, past, c.hpIncreases(), true, tr); !errors.Is(err, errTimeout) {
+			t.Fatalf("waitHealEvidence #%d：截止後齊備的證據不得回成功: %v", i, err)
+		}
+		tr, mana = c.expectManaDrop()
+		fail = c.expect(predMessage(msgCastFailWorld))
+		self = c.expect(predEffectOn(c.charID))
+		fail.ch <- failPkt
+		if err := run.waitHealEvidence(c, mana, fail, self, sent, past, c.hpIncreases(), true, tr); !errors.Is(err, errTimeout) || errors.Is(err, errRejected) {
+			t.Fatalf("waitHealEvidence #%d：截止後的拒絕不得分類 rejected: %v", i, err)
+		}
+	}
+	if c.sentTotal.Load() != 0 {
+		t.Fatal("等待器測試不送封包")
 	}
 }
