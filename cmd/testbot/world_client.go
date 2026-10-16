@@ -76,12 +76,13 @@ type worldClient struct {
 	potionAckAt          time.Time           // 上一次喝水的成功證據（該堆疊數量更新／移除）到達時間；失敗不記
 	castAckAt            time.Time           // 上一次施法受理（MP 下降）到達時間；未受理／逾時不記
 	castAckDelay         time.Duration       // 該次施法技能的伺服器冷卻（攻擊與治療共用同一冷卻）
+	assetSeq             uint64              // 資產事件單調序號（stateMu 下遞增）；快照基準與增額歸屬以序號判界，不用時間戳
 
 	// 掉落證據：正向背包變動若不是已知取得操作（購買／撿取／領出／交易／賣出），必須與
 	// msg 143（本人撿獲）或 msg 813（隊伍分配且 playerName 為自己）解析出的物品／數量配對。
 	pendingGains     []gainRecord // 尚未配對的正向變動
 	lootCredits      []lootRecord // 尚未配對的掉落訊息
-	lootMatched      []gainRecord // 已配對（含時間，供購買期間的 credit 判定）
+	lootMatched      []gainRecord // 已配對（保留增額自身的提交序號，供購買期間的 credit 判定）
 	unmatchedGains   int64        // 到期仍無證據的正向變動（最終核對必 fail）
 	unmatchedLoot    int64        // 無對應背包變動的掉落訊息
 	lastOverweightAt time.Time    // 最近收到 msg 110／316／82（超重拒絕）的時間
@@ -501,7 +502,11 @@ func (c *worldClient) applyInventoryDelta(rp *ReceivedPacket, record bool) {
 }
 
 func (c *worldClient) emitAsset(itemID, objID int32, delta, count int64) {
-	if c.ledger == nil || delta == 0 {
+	if delta == 0 {
+		return
+	}
+	c.assetSeq++ // 與 shadow 更新同在 stateMu 下：此序號之前的變動都已含在 balanceSnapshot 的餘額裡
+	if c.ledger == nil {
 		return
 	}
 	op := c.op()
@@ -515,7 +520,7 @@ func (c *worldClient) emitAsset(itemID, objID int32, delta, count int64) {
 		ItemID: itemID, ObjectID: objID, Delta: delta, Count: count,
 	})
 	if delta > 0 && c.needsLootEvidence(op, itemID) {
-		c.addPendingGain(gainRecord{ItemID: itemID, Delta: delta, At: now, Op: op})
+		c.addPendingGain(gainRecord{ItemID: itemID, Delta: delta, At: now, Op: op, Seq: c.assetSeq})
 	}
 }
 
@@ -539,6 +544,7 @@ type gainRecord struct {
 	Delta  int64
 	At     time.Time
 	Op     string
+	Seq    uint64 // 增額提交時的 assetSeq；配對延遲不改變歸屬
 }
 
 type lootRecord struct {
@@ -549,9 +555,11 @@ type lootRecord struct {
 	Raw    string // 原始訊息參數（npcName、itemView、playerName），供報告追溯
 }
 
-// balanceSnapshot 在同一把 stateMu 下取出「已登記帳本」的餘額與起算時間：
-// 之後任何正向變動事件的 At 都不早於此時點，用於購買精確核對，避免 countOf 已更新但 shadow 尚未發佈的競態。
-func (c *worldClient) balanceSnapshot(items ...int32) (counts map[int32]int64, at time.Time) {
+// balanceSnapshot 在同一把 stateMu 下取出「已登記帳本」的餘額與基準序號：
+// 序號 <= 基準的變動都已含在餘額裡，之後的變動序號必 > 基準。用於購買精確核對，避免 countOf 已更新但
+// shadow 尚未發佈的競態；不用時間戳判界，因為同一 tick 內（Windows 時鐘粒度）快照與掉落可能取得相同 time.Now()，
+// 以 !Before 判界會把已含於基準的掉落重算一次（load301 補給逾時），以 After 判界則漏掉快照後同時戳的真掉落。
+func (c *worldClient) balanceSnapshot(items ...int32) (counts map[int32]int64, seq uint64) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	counts = make(map[int32]int64, len(items))
@@ -562,7 +570,7 @@ func (c *worldClient) balanceSnapshot(items ...int32) (counts map[int32]int64, a
 			}
 		}
 	}
-	return counts, time.Now()
+	return counts, c.assetSeq
 }
 
 // lootMatchWindow：掉落訊息與背包變動配對的時間容忍（同一 tick 送出，允許排隊延遲）。
@@ -668,13 +676,14 @@ func (c *worldClient) flushLootMatching() (unmatchedGains, unmatchedLoot int64) 
 	return c.unmatchedGains, c.unmatchedLoot
 }
 
-// explainedGainsSince 回傳 since 之後已配對掉落證據的某物品增額總和（供購買精確核對）。
-func (c *worldClient) explainedGainsSince(itemID int32, since time.Time) int64 {
+// explainedGainsSince 回傳提交序號在 sinceSeq 之後、且已配對掉落證據的某物品增額總和（供購買精確核對）。
+// 以增額自身的提交序號歸屬：證據（msg 143／813）晚到不會把快照前的增額搬到快照後。
+func (c *worldClient) explainedGainsSince(itemID int32, sinceSeq uint64) int64 {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	var total int64
 	for _, g := range c.lootMatched {
-		if g.ItemID == itemID && !g.At.Before(since) {
+		if g.ItemID == itemID && g.Seq > sinceSeq {
 			total += g.Delta
 		}
 	}

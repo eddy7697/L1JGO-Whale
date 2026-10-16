@@ -1611,8 +1611,8 @@ func (run *worldRun) opShopBuyQty(c *worldClient, st *shopState, castleTaxRate i
 	if err := run.openNpc(c, st); err != nil {
 		return err
 	}
-	// 基準餘額與起算時間在同一把鎖下取出（已登記帳本的 shadow），之後任何已證實掉落都從此時點起計，
-	// 不論掉落發生在等待清單期間或送出購買之後。
+	// 基準餘額與基準序號在同一把鎖下取出（已登記帳本的 shadow），之後任何已證實掉落都以提交序號 > 基準計入，
+	// 不論掉落發生在等待清單期間或送出購買之後；已含在基準裡的掉落（即使同一 tick 時間戳）不會重算。
 	before, since := c.balanceSnapshot(it.Gold, it.ShopBuy)
 	goldBefore, itemBefore := before[it.Gold], before[it.ShopBuy]
 	price := shopPaymentForListPrice(it.ShopBuyPrice, qty, castleTaxRate)
