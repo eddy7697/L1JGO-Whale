@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -523,11 +524,66 @@ func (run *worldRun) opAttack(c *worldClient, targetID, tx, ty int32) (int32, er
 	return int32(r.ReadH()), nil
 }
 
-// predManaBelow：S_MANA_POINT 且 MP 低於施法前數值（自然回魔只會增加，不會誤判）。
-func predManaBelow(before int32) func(*ReceivedPacket) bool {
-	return func(rp *ReceivedPacket) bool {
-		return rp.Opcode() == opWorldMana && rp.NewReader().ReadD() < before
+// manaDropTracker 以「有序 MP 下降」為施法受理證據：伺服器對扣魔與自然回魔都送 S_MANA_POINT
+// （regen.go sendMPUpdatePacket、skill.go sendMpUpdate），且全服回魔在同一個 tick（tickCount%80）成批送出。
+// 若回魔落在「送出前快照之後、伺服器扣魔之前」，客戶端會依序看到 before+N、before+N−M；兩者都不低於快照，
+// 舊的「低於送出前快照」判法永遠不受理而假逾時。改為：每個 S_MANA_POINT 與「前一個觀測值」比較，
+// 向下跳變才算扣魔（回魔只會向上），仍不接受任何單獨的動作封包替代。序列有界記錄供第一階段逾時診斷。
+type manaDropTracker struct {
+	mu     sync.Mutex
+	before int32
+	last   int32
+	sentAt time.Time
+	seq    []manaSample
+	full   bool
+}
+
+type manaSample struct {
+	mp int32
+	at time.Duration
+}
+
+const manaTraceCap = 8
+
+func newManaDropTracker(before int32) *manaDropTracker {
+	return &manaDropTracker{before: before, last: before, sentAt: time.Now()}
+}
+
+// pred 由 dispatcher 逐封包呼叫；命中（向下跳變）後等待者即被移除，之後的 MP 封包不再進入。
+func (t *manaDropTracker) pred(rp *ReceivedPacket) bool {
+	if rp.Opcode() != opWorldMana {
+		return false
 	}
+	mp := rp.NewReader().ReadD()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.seq) < manaTraceCap {
+		t.seq = append(t.seq, manaSample{mp: mp, at: time.Since(t.sentAt)})
+	} else {
+		t.full = true
+	}
+	drop := mp < t.last
+	t.last = mp
+	return drop
+}
+
+// String 列出送出前快照與等待期間收到的 MP 序列（相對送出的毫秒），供逾時診斷。
+func (t *manaDropTracker) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var b strings.Builder
+	fmt.Fprintf(&b, "MP 序列 送出前 %d", t.before)
+	if len(t.seq) == 0 {
+		b.WriteString(" → 無 S_MANA_POINT")
+		return b.String()
+	}
+	for _, s := range t.seq {
+		fmt.Fprintf(&b, " → %d(+%dms)", s.mp, s.at/time.Millisecond)
+	}
+	if t.full {
+		b.WriteString(" …")
+	}
+	return b.String()
 }
 
 // opCastAttack 攻擊技能：MP 比施法前減少 ＋ S_ATTACK(18) 的 caster、target 同時符合自身與目標。
@@ -546,7 +602,8 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 	defer c.cancel(tw)
 	sendDiag := c.targetDiag(targetID)
 	_, _, _, presentAtSend := c.objectInfo(targetID)
-	mana := c.expect(predManaBelow(mpBefore))
+	// 目前 MP 與等待者登記在同一臨界區：快照到登記之間若已套用回魔，追蹤器從回魔後的值起算
+	manaTrack, mana := c.expectManaDrop()
 	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
 	action := c.expect(predAttackBy(c.charID, targetID, 18))
 	if err := c.sendUseSpell(skillID, targetID, tx, ty); err != nil {
@@ -556,7 +613,7 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 		return err
 	}
 	sentAt := time.Now()
-	if err := run.waitCastOutcome(c, mana, fail); err != nil {
+	if err := run.waitCastOutcome(c, mana, fail, manaTrack); err != nil {
 		c.cancel(action)
 		return err
 	}
@@ -652,7 +709,7 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	// 送出前都先終止上一次尚未完成者（記 superseded），避免舊 waiter 被這次的 S_ACTION 命中而假 confirmed。
 	run.supersedeHealTrack(c)
 	observerNear := run.observerInRange(c, obs)
-	mana := c.expect(predManaBelow(mpBefore))
+	manaTrack, mana := c.expectManaDrop()
 	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
 	self := c.expect(predEffectOn(c.charID))
 	var seen *pktWaiter
@@ -676,7 +733,7 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	// 三項齊全即成功，不因 observer 中途離開／重生而假逾時；observer 廣播只作覆蓋統計與漏廣播診斷。
 	// 明確拒絕（msg 280／316）或死亡仍分別判為 rejected／interrupted；缺任一自身證據即逾時失敗。
 	hpFullBefore := maxHPBefore > 0 && hpBefore >= maxHPBefore
-	err := run.waitHealEvidence(c, mana, fail, self, sentAt, hpSeqBefore, hpFullBefore)
+	err := run.waitHealEvidence(c, mana, fail, self, sentAt, hpSeqBefore, hpFullBefore, manaTrack)
 	if err != nil {
 		if seen != nil {
 			obs.cancel(seen)
@@ -775,7 +832,7 @@ func (run *worldRun) clearHealTrack(c *worldClient, t *healTrack) {
 }
 
 // waitHealEvidence 在單一 deadline 內同時監看 MP 扣除、自身特效、HP 上升事件、明確拒絕與死亡。
-func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaiter, sentAt time.Time, hpSeqBefore int64, hpFullBefore bool) error {
+func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaiter, sentAt time.Time, hpSeqBefore int64, hpFullBefore bool, manaTrack *manaDropTracker) error {
 	defer c.cancel(mana)
 	defer c.cancel(fail)
 	defer c.cancel(self)
@@ -839,7 +896,7 @@ func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaite
 			return errClientClosed
 		case <-deadline.C:
 			hp, maxHP, _, _ := c.vitals()
-			return fmt.Errorf("治療自身證據不足（MP 扣除=%v 特效=%v HP 上升=%v，HP %d/%d）: %w%s", manaOK, effectOK, hpOK, hp, maxHP, errTimeout, c.recentMessages())
+			return fmt.Errorf("治療自身證據不足（MP 扣除=%v 特效=%v HP 上升=%v，HP %d/%d；%s）: %w%s", manaOK, effectOK, hpOK, hp, maxHP, manaTrack, errTimeout, c.recentMessages())
 		}
 	}
 }
@@ -870,8 +927,9 @@ const (
 	msgOverweightCast   uint16 = 316
 )
 
-// waitCastOutcome 等 MP 扣除或立即拒絕；成功回傳時 fail 等待者保留給呼叫端繼續監看。
-func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter) error {
+// waitCastOutcome 等 MP 扣除（有序下降）或立即拒絕；成功回傳時 fail 等待者保留給呼叫端繼續監看。
+// 逾時附上等待期間的有界 MP 序列：能直接分辨「完全沒有 S_MANA_POINT」與「只有回魔沒有扣魔」。
+func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter, manaTrack *manaDropTracker) error {
 	timer := time.NewTimer(run.cfg.OpTimeout)
 	defer timer.Stop()
 	defer c.cancel(mana)
@@ -900,7 +958,7 @@ func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter) erro
 		return errClientClosed
 	case <-timer.C:
 		c.cancel(fail)
-		return fmt.Errorf("等待施法受理: %w%s", errTimeout, c.recentMessages())
+		return fmt.Errorf("等待施法受理: %w [%s]%s", errTimeout, manaTrack, c.recentMessages())
 	}
 }
 
@@ -1138,6 +1196,31 @@ func predTradeAskReply() func(*ReceivedPacket) bool {
 	}
 }
 
+// tradePartnerTileShared 列出 init 視野中站在 partner 格、且是本次壓測其他 bot（charID 已知）的物件；
+// 空切片表示從 bot 可得的證據看不到歧義（仍可能有非 bot 玩家或視野尚未同步，送出後逾時診斷會再列）。
+func (run *worldRun) tradePartnerTileShared(init, resp *worldClient) []string {
+	rx, ry, _ := resp.position()
+	byID := map[int32]*worldClient{}
+	for _, o := range run.clients {
+		if o != nil && o != init && o != resp && o.charID != 0 {
+			byID[o.charID] = o
+		}
+	}
+	init.mu.Lock()
+	var shared []string
+	for id, obj := range init.objects {
+		if id == init.charID || id == resp.charID || obj.X != rx || obj.Y != ry {
+			continue
+		}
+		if o, ok := byID[id]; ok {
+			shared = append(shared, fmt.Sprintf("%s#%d", o.label, id))
+		}
+	}
+	init.mu.Unlock()
+	sort.Strings(shared)
+	return shared
+}
+
 // tradeAskDiag 在等待 YN 逾時時組診斷（逾時本身不改判）：
 //   - init 是否收到伺服器回覆（「找不到交易對象」→ 幾何；「正在進行交易中」→ 對方狀態過期）；
 //   - resp 是否收到別人的 252（有人在搶對方）；
@@ -1253,10 +1336,75 @@ type shopState struct {
 // 「最近的同 gfx」（且舊實作的距離是以上一次自身 PutObject 落點算的，不是目前位置）會拿到別人的商人，
 // 之後對它送 buy 會因伺服器 HandleNpcAction 的 5 格規則被靜默丟棄而逾時。找不到就回錯誤，不退回最近者猜測。
 func (run *worldRun) resolveNpc(c *worldClient, npc worldNpc) (int32, error) {
+	if npc.ObjectID > 0 {
+		// 已綁定 objectID：只檢查這個 ID 本身，任何不符都失敗，不改選精確座標或同 gfx 的其他候選
+		if err := c.checkPinnedNpc(npc, npc.ObjectID); err != nil {
+			return 0, fmt.Errorf("%s NPC %d pin %w%s", c.label, npc.NpcID, err, c.resolveNpcDiag(npc))
+		}
+		return npc.ObjectID, nil
+	}
 	if id := c.objectAtExact(npc.GfxID, npc.X, npc.Y); id != 0 {
 		return id, nil
 	}
-	return 0, fmt.Errorf("%s 視野內 (%d,%d) 找不到 gfx=%d 的 NPC %d", c.label, npc.X, npc.Y, npc.GfxID, npc.NpcID)
+	return 0, fmt.Errorf("%s 視野內 (%d,%d) 找不到 gfx=%d 的 NPC %d%s", c.label, npc.X, npc.Y, npc.GfxID, npc.NpcID, c.resolveNpcDiag(npc))
+}
+
+// checkPinnedNpc 核對指定 objectID 是否就是 manifest 這個 NPC：同圖、可見、gfx 相同、觀測座標等於 manifest 座標。
+// 只回答「是／不是」，不提供替代候選。
+func (c *worldClient) checkPinnedNpc(npc worldNpc, id int32) error {
+	if cm := c.currentMap(); cm != npc.MapID {
+		return fmt.Errorf("objID %d：目前地圖 %d ≠ NPC 地圖 %d", id, cm, npc.MapID)
+	}
+	ox, oy, gfx, ok := c.objectInfo(id)
+	if !ok {
+		return fmt.Errorf("objID %d 不在視野", id)
+	}
+	if gfx != npc.GfxID {
+		return fmt.Errorf("objID %d gfx=%d ≠ %d", id, gfx, npc.GfxID)
+	}
+	if ox != npc.X || oy != npc.Y {
+		return fmt.Errorf("objID %d 位於 (%d,%d) ≠ manifest 座標 (%d,%d)", id, ox, oy, npc.X, npc.Y)
+	}
+	return nil
+}
+
+// resolveNpcDiag 解析失敗時的唯讀診斷：自身座標／地圖、可見物件數、manifest 座標上實際站著什麼、
+// 同 gfx 但座標不同的可見物件（有界）。只描述資料流狀態，不據此改選任何候選。
+func (c *worldClient) resolveNpcDiag(npc worldNpc) string {
+	px, py, _ := c.position()
+	c.mu.Lock()
+	total := 0
+	var atExact, sameGfx []string
+	for id, obj := range c.objects {
+		if id == c.charID {
+			continue
+		}
+		total++
+		if obj.X == npc.X && obj.Y == npc.Y {
+			atExact = append(atExact, fmt.Sprintf("%s#%d(gfx %d)", obj.Name, id, obj.Gfx))
+		} else if obj.Gfx == npc.GfxID {
+			sameGfx = append(sameGfx, fmt.Sprintf("%s#%d(%d,%d)", obj.Name, id, obj.X, obj.Y))
+		}
+	}
+	c.mu.Unlock()
+	sort.Strings(atExact)
+	sort.Strings(sameGfx)
+	const capList = 6
+	more := ""
+	if len(sameGfx) > capList {
+		more = fmt.Sprintf(" …共 %d", len(sameGfx))
+		sameGfx = sameGfx[:capList]
+	}
+	exact := "無"
+	if len(atExact) > 0 {
+		exact = joinStrings(atExact, " ")
+	}
+	same := "無"
+	if len(sameGfx) > 0 {
+		same = joinStrings(sameGfx, " ") + more
+	}
+	return fmt.Sprintf("（自身 (%d,%d) map %d，NPC 地圖 %d；可見物件 %d；該座標上: %s；同 gfx %d 其他位置: %s）",
+		px, py, c.currentMap(), npc.MapID, total, exact, npc.GfxID, same)
 }
 
 // errNpcStale：快取的 NPC objectID 已不可用（不同圖／不在視野／gfx 不符／即時距離超過 5 格）；沒有送出任何封包。
@@ -1265,6 +1413,9 @@ var errNpcStale = errors.New("NPC 對話目標失效")
 // verifyNpcTarget 在送出 NPC 動作前以即時狀態驗證快取 objectID：同圖、仍在可見物件表、gfx 相同、
 // 以「物件觀測座標」對「自身目前座標」X／Y 各 <= 5（伺服器 HandleNpcAction 的規則，超過即靜默丟棄）。
 func (run *worldRun) verifyNpcTarget(c *worldClient, st *shopState, npc worldNpc) error {
+	if npc.ObjectID > 0 && st.npcObjID != npc.ObjectID {
+		return fmt.Errorf("%w: 快取 objID %d ≠ manifest pin %d", errNpcStale, st.npcObjID, npc.ObjectID)
+	}
 	if cm := c.currentMap(); cm != npc.MapID {
 		return fmt.Errorf("%w: 目前地圖 %d ≠ NPC 地圖 %d", errNpcStale, cm, npc.MapID)
 	}
@@ -1562,6 +1713,14 @@ func (run *worldRun) opTrade(init, resp *worldClient) error {
 		if goldBefore[i] < int64(it.TradeGold) || itemBefore[i] < int64(it.TradeCount) {
 			return fmt.Errorf("%w: %s 金幣／物品不足交易", errSkipped, c.label)
 		}
+	}
+	// 送出前歧義檢查：C_ASK_XCHG 不帶目標，伺服器 findFaceToFace 依 AOI 順序取 init 面前格第一個朝向相反的玩家。
+	// 熱點下 partner 格若還疊著另一個 bot，邀請可能送到第三者，partner 永遠收不到 252 → 真逾時。
+	// 這裡只以 init 視野中「其他 bot 的 charID」為證據（非 bot 的玩家不可判定，仍交給送出後的 tradeAskDiag），
+	// 成立就 pre-send idle（errNoAction：不計 attempt／completed／逾時），本槽不送任何封包。
+	if shared := run.tradePartnerTileShared(init, resp); len(shared) > 0 {
+		rx, ry, _ := resp.position()
+		return fmt.Errorf("%w: partner 格 (%d,%d) 同時站著其他 bot %s，C_ASK_XCHG 無目標欄位可能送錯對象", errNoAction, rx, ry, joinStrings(shared, ","))
 	}
 	// 所有等待者集中登記，任何失敗路徑都取消，不在兩邊的 waiters 留下殘餘
 	var pending []struct {

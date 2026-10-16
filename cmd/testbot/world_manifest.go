@@ -117,6 +117,9 @@ type worldNpc struct {
 	MapID int16  `json:"map_id"`
 	X     int32  `json:"x"`
 	Y     int32  `json:"y"`
+	// ObjectID 可選：由 runner 以 fixture spawn_id 綁定後寫入 bound manifest 的伺服器 objectID。
+	// >0 時解析／驗證只認這個 ID（且仍須可見、gfx／座標／地圖／距離相符），不退回同 gfx 其他 ID；0 走精確座標路徑。
+	ObjectID int32 `json:"object_id,omitempty"`
 	// CastleTaxRate 該 NPC 所在城堡區的稅率（0..50，無城堡為 0）。
 	// 購買實際扣款 = 列表價×數量 + 列表價×數量×稅率/100 + 列表價×數量×15/100（整數除法，Java L1TaxCalculator）。
 	CastleTaxRate int32 `json:"castle_tax_rate,omitempty"`

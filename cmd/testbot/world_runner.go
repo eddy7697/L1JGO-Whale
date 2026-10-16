@@ -1924,6 +1924,17 @@ func (run *worldRun) tradePairLoop(ctx context.Context, a, b *worldClient) {
 		err := run.opTrade(init, resp)
 		init.setOp("idle")
 		resp.setOp("idle")
+		if errors.Is(err, errNoAction) {
+			// 送出前歧義（partner 格疊著其他 bot）：沒有送出任何封包，計 pre-send idle 與 social_preflight_blocked，
+			// 事件 partner_tile_shared；cycle 照常推進（下一槽換發起方再試）
+			run.countPreflight(init, "trade", "partner_tile_shared", &run.socialBlocked, &run.socialBlockedWarmup,
+				fmt.Sprintf("pre-send idle：%v；init %s；partner %s", err, init.whereabouts(), resp.whereabouts()))
+			run.recordSlot(a, "trade", scheduled, started, false, errNoAction)
+			run.recordSlot(b, "trade", scheduled, started, false, errNoAction)
+			initiatorIsA = !initiatorIsA
+			run.advance(s, time.Now(), states[a], states[b])
+			continue
+		}
 		run.finishOp(init, "trade", started, err)
 		run.mirrorOp(resp, "trade", started, err)
 		if errors.Is(err, errClientClosed) {
