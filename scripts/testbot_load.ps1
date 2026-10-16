@@ -12,11 +12,13 @@ param(
     [ValidateRange(200,100000)][int]$MaxEvents = 10000,
     [string]$Label = 'candidate',
     [string]$OutputRoot = '',
+    [switch]$WorldTerrain,
     [switch]$StartupOnly
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $taskRepo = Split-Path $PSScriptRoot -Parent
+if ($WorldTerrain -and $Scenario -ne 'world') { throw 'WorldTerrain requires Scenario world.' }
 if ($Clients % 2 -ne 0) { throw 'Clients must be even.' }
 if ($Label -notmatch '^[a-zA-Z0-9_-]+$') { throw 'Label must contain letters, digits, underscores or hyphens.' }
 $ServerExe = (Resolve-Path -LiteralPath $ServerExe).Path
@@ -92,6 +94,20 @@ try {
         Copy-Item -LiteralPath (Join-Path $taskRuntime 'world-manifest.json') -Destination (Join-Path $taskRun 'world-manifest.json')
         Copy-Item -LiteralPath (Join-Path $taskRuntime 'world-topology.json') -Destination (Join-Path $taskRun 'world-topology.json')
     }
+    if ($WorldTerrain) {
+        $terrainManifest = Get-Content -LiteralPath (Join-Path $taskRuntime 'world-manifest.json') -Raw | ConvertFrom-Json
+        $terrainMaps = @(foreach ($actor in $terrainManifest.actors) {
+            $actor.map_id
+            if ($actor.PSObject.Properties.Name -contains 'teleport_to' -and $null -ne $actor.teleport_to) { $actor.teleport_to.map_id }
+        }) | Sort-Object -Unique
+        $terrainFiles = @('data/yaml/map_list.yaml') + @($terrainMaps | ForEach-Object { "map/$_.txt" })
+        $terrainEvidence = @($terrainFiles | ForEach-Object {
+            $terrainPath = Join-Path $taskRuntime $_
+            if (!(Test-Path -LiteralPath $terrainPath -PathType Leaf)) { throw "Missing world terrain file: $_" }
+            [pscustomobject]@{path=$_;sha256=(Get-FileHash -LiteralPath $terrainPath -Algorithm SHA256).Hash}
+        })
+        [ordered]@{enabled=$true;map_ids=@($terrainMaps);files=$terrainEvidence} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $taskRun 'world-terrain.json') -Encoding UTF8
+    }
     # Reserve an ephemeral loopback port; startup below fails if another process wins the race.
     $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback,0)
     $listener.Start(); $gamePort = $listener.LocalEndpoint.Port; $listener.Stop()
@@ -132,6 +148,7 @@ try {
     $reportPath = Join-Path $taskRun 'bot.json'
     $botArgs = @('-load','-addr',"127.0.0.1:$gamePort",'-clients',$Clients,'-duration',"${DurationSeconds}s",'-warmup',"${WarmupSeconds}s",'-op-timeout',"${OpTimeoutSeconds}s",'-move-interval',"${MoveIntervalMilliseconds}ms",'-scenario',$Scenario,'-account-prefix','load','-max-events',$MaxEvents,'-json',('"'+$reportPath+'"'))
     if ($Scenario -eq 'world') { $botArgs += @('-world-manifest',('"'+(Join-Path $taskRuntime 'world-manifest.json')+'"')) }
+    if ($WorldTerrain) { $botArgs += @('-world-map-root',('"'+$taskRuntime+'"')) }
     $botProcess = Start-Process -FilePath $BotExe -ArgumentList $botArgs -WorkingDirectory $taskRuntime -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $taskRun 'bot.stdout.log') -RedirectStandardError (Join-Path $taskRun 'bot.stderr.log')
     # Windows PowerShell 5.1 needs the native handle retained to report ExitCode after polling.
     $null = $botProcess.Handle
@@ -204,7 +221,7 @@ catch {
 finally {
     # Persist failure evidence too; a crashed workload must never disappear from the matrix.
     $samples | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $taskRun 'server-process.json') -Encoding UTF8
-    [ordered]@{ok=$runOK;startup_only=[bool]$StartupOnly;failure=$failure;label=$Label;scenario=$Scenario;layout=$WorldLayout;clients=$Clients;slots=$Slots;duration_seconds=$DurationSeconds;warmup_seconds=$WarmupSeconds;op_timeout_seconds=$OpTimeoutSeconds;move_interval_ms=$MoveIntervalMilliseconds;max_events=$MaxEvents;server_sha256=(Get-FileHash -LiteralPath $ServerExe -Algorithm SHA256).Hash;bot_sha256=(Get-FileHash -LiteralPath $BotExe -Algorithm SHA256).Hash;fixture_sha256=(Get-FileHash -LiteralPath $fixtureExe -Algorithm SHA256).Hash;logical_cpus=[Environment]::ProcessorCount;postgres_image='postgres:15-alpine';started_utc=$runStarted.ToString('o');completed_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskRun 'run.json') -Encoding UTF8
+    [ordered]@{ok=$runOK;startup_only=[bool]$StartupOnly;failure=$failure;label=$Label;scenario=$Scenario;layout=$WorldLayout;clients=$Clients;slots=$Slots;duration_seconds=$DurationSeconds;warmup_seconds=$WarmupSeconds;op_timeout_seconds=$OpTimeoutSeconds;move_interval_ms=$MoveIntervalMilliseconds;max_events=$MaxEvents;world_terrain=[bool]$WorldTerrain;server_sha256=(Get-FileHash -LiteralPath $ServerExe -Algorithm SHA256).Hash;bot_sha256=(Get-FileHash -LiteralPath $BotExe -Algorithm SHA256).Hash;fixture_sha256=(Get-FileHash -LiteralPath $fixtureExe -Algorithm SHA256).Hash;logical_cpus=[Environment]::ProcessorCount;postgres_image='postgres:15-alpine';started_utc=$runStarted.ToString('o');completed_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskRun 'run.json') -Encoding UTF8
     # Only handles created above are stopped; the normal server is never selected by name.
     if ($null -ne $botProcess) { $botProcess.Refresh(); if (!$botProcess.HasExited) { Stop-Process -Id $botProcess.Id -Force } }
     if ($null -ne $dbStatsProcess) { $dbStatsProcess.Refresh(); if (!$dbStatsProcess.HasExited) { Stop-Process -Id $dbStatsProcess.Id -Force } }
