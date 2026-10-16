@@ -1039,6 +1039,7 @@ func (run *worldRun) singleLoop(ctx context.Context, c *worldClient) {
 		if errors.Is(err, errClientClosed) {
 			return
 		}
+		run.observePveProgress(c, st, executed, err, time.Now())
 		run.recordSlot(c, op, scheduled, started, executed, err)
 		run.advance(s, time.Now(), st)
 	}
@@ -1317,6 +1318,7 @@ type actorState struct {
 	needsHomeRecovery                          bool                // 重生成功後且重生點≠出生點時設定，成功回家才清除
 	needsHealRecovery                          bool                // 重生後先補到 recoverHPPercent
 	needsPostHome                              bool                // 回家後恢復朝向／步數
+	pveNoProgressSince                         time.Time           // successful-slot/reset or recovery-attempt window; target selection is not progress
 	idleSince                                  time.Time           // 有可用 observer 但連續找不到可達目標的起點（找到目標即歸零）
 	longIdleNotes                              int                 // 已留下的 long_idle 診斷筆數（每 actor 上限 longIdleNoteCap）
 	recoverHeals                               int
