@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/l1jgo/server/internal/data"
+	"github.com/l1jgo/server/internal/system"
 	"github.com/l1jgo/server/internal/world"
 )
 
@@ -83,7 +84,37 @@ func TestWorldManifestRealMaps(t *testing.T) {
 				if layout == "hotspot" && hot != n*3/10 {
 					t.Errorf("hotspot%d", hot)
 				}
+				// Exercise the same point-spawn collision search used at startup.
+				// Service NPCs must retain their planned positions even after every
+				// member of each three-monster row has occupied its actual tile.
+				ws := world.NewState()
+				seenMob := false
+				spawnIDs := map[int32]bool{}
 				for _, s := range spawns {
+					if spawnIDs[s.ID] {
+						t.Fatalf("duplicate spawn ID %d", s.ID)
+					}
+					spawnIDs[s.ID] = true
+					if s.Source == "mob" {
+						seenMob = true
+					}
+					if s.Source == "npc" && seenMob {
+						t.Fatal("service NPC follows added monsters")
+					}
+					rule := system.NpcSpawnRule{MapID: s.MapID, X: s.X, Y: s.Y, Count: s.Count}
+					if s.Spread == "point" {
+						rule.Count = 1
+					}
+					for member := 0; member < s.Count; member++ {
+						x, y, ok := system.FindNpcSpawnPoint(rule, ws, m, 0, nil)
+						if !ok {
+							t.Fatalf("fixture spawn %d cannot be placed", s.ID)
+						}
+						if s.Source == "npc" && (x != s.X || y != s.Y) {
+							t.Fatalf("service NPC %d relocated from (%d,%d) to (%d,%d)", s.ID, s.X, s.Y, x, y)
+						}
+						ws.AddNpc(&world.NpcInfo{ID: world.NextNpcID(), MapID: s.MapID, X: x, Y: y})
+					}
 					if !m.IsPassablePoint(s.MapID, s.X, s.Y) {
 						t.Fatalf("blocked spawn%v", s)
 					}

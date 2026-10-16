@@ -360,6 +360,14 @@ func makeWorldManifest(o options) (fixtureManifest, []data.SpawnEntry, error) {
 			return f, nil, fmt.Errorf("no real teleport destination for actor%d", i)
 		}
 	}
+	// Reserve service NPC tiles before placing any added monsters. A point mob
+	// row with Count > 1 still needs collision relocation for its extra members;
+	// interleaving pairs lets those members claim a later pair's merchant tile.
+	// This changes only the order of appended fixture rows, never the original
+	// world rows, NPC templates, counts, AI, respawns, or collision rules.
+	sort.SliceStable(spawns, func(i, j int) bool {
+		return spawns[i].Source == "npc" && spawns[j].Source != "npc"
+	})
 	return f, spawns, nil
 }
 
