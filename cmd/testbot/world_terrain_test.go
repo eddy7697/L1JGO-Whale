@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -580,6 +583,71 @@ func TestWorldPveChaseBeyondOldHomeRadiusWhenObserverNear(t *testing.T) {
 	}
 }
 
+// sentFrame 是測試端從 net.Pipe 另一端擷取到的一個明文客戶端封包（測試 client 沒有 cipher）。
+type sentFrame struct {
+	opcode  byte
+	payload []byte
+}
+
+var sentCaptures sync.Map // *worldClient → *sentCapture
+
+type sentCapture struct {
+	mu     sync.Mutex
+	frames []sentFrame
+}
+
+// newCapturingPipedWorldClient 同 newPipedWorldClient，但保留送出的封包供斷言實際目標 objectID。
+func newCapturingPipedWorldClient(t *testing.T, run *worldRun, actor *worldActor) *worldClient {
+	t.Helper()
+	c := newTestWorldClient(t, nil)
+	c.actor = actor
+	c.charName = "t"
+	server, client := net.Pipe()
+	c.conn = client
+	rec := &sentCapture{}
+	sentCaptures.Store(c, rec)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := server.Read(buf)
+			if err != nil {
+				return
+			}
+			// 每次 Write 是一個完整 frame：[H len][C opcode][payload]
+			if n >= 3 {
+				f := sentFrame{opcode: buf[2], payload: append([]byte(nil), buf[3:n]...)}
+				rec.mu.Lock()
+				rec.frames = append(rec.frames, f)
+				rec.mu.Unlock()
+			}
+		}
+	}()
+	t.Cleanup(func() { server.Close(); client.Close(); sentCaptures.Delete(c) })
+	c.stateMu.Lock()
+	c.mapID = actor.MapID
+	c.stateMu.Unlock()
+	c.setPosition(actor.X, actor.Y, actor.Heading)
+	return c
+}
+
+// sentTargets 回傳指定 opcode 的所有封包第一個 D 欄位（NPC 對話／動作／C_Result 的 objectID）。
+func sentTargets(c *worldClient, opcode byte) []int32 {
+	v, ok := sentCaptures.Load(c)
+	if !ok {
+		return nil
+	}
+	rec := v.(*sentCapture)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	var ids []int32
+	for _, f := range rec.frames {
+		if f.opcode == opcode && len(f.payload) >= 4 {
+			ids = append(ids, int32(binary.LittleEndian.Uint32(f.payload[:4])))
+		}
+	}
+	return ids
+}
+
 // restockTestRun：PvE actor 的補給情境（藥水 5 瓶低於門檻、金幣充足），商人 A 在 manifest 座標、B 為鄰近同 gfx 商人。
 func restockTestRun(t *testing.T) (*worldRun, *worldClient, *actorState, worldNpc) {
 	t.Helper()
@@ -591,7 +659,7 @@ func restockTestRun(t *testing.T) (*worldRun, *worldClient, *actorState, worldNp
 		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, rejectedLag: map[string]*opMetrics{}, detail: newDetailStats(),
 		neutralByOp: map[string]*neutralCounts{}, neutralWarmupByOp: map[string]*neutralCounts{}}
 	run.measure = time.Now().Add(-time.Minute)
-	c := newPipedWorldClient(t, run, a)
+	c := newCapturingPipedWorldClient(t, run, a)
 	run.names = c.names
 	run.clients = []*worldClient{c}
 	addStack := func(objID int32, count int32, name string) {
@@ -637,36 +705,51 @@ func TestWorldResolveNpcUsesExactManifestCoordinates(t *testing.T) {
 }
 
 func TestWorldRestockRevalidatesCachedNpcBeforeBuy(t *testing.T) {
-	// 快取的是 B（4343）；bot 站在 (32030,32038)：對 manifest 商人 A 的 y 差 2（可補給），對 B 的 x 差 6 > 5（伺服器會靜默丟棄）
+	// 快取的是 B（4343，座標 ≠ manifest）；bot 站在 (32030,32038)，對 manifest 商人 A 的 y 差 2 可補給。
+	// 送出前驗證必須把目標換成 A：以實際擷取的 C_DIALOG 目標 objectID 證明，而不是看 st.restock
+	// （對話不會有回應 → 真逾時，restockPotions 既有的逾時作廢 st.restock 行為要保留）。
 	run, c, st, npc := restockTestRun(t)
 	defer close(c.packets)
 	c.setPosition(32030, 32038, 0)
 	st.restock = &shopState{npcObjID: 4343, opened: true}
 	op, done, err := run.restockPotions(c, st)
-	if op != "restock" || !done {
-		t.Fatalf("應進入補給: %s %v %v", op, done, err)
+	if op != "restock" || !done || !errors.Is(err, errTimeout) {
+		t.Fatalf("應進入補給並因對話無回應而真逾時: %s %v %v", op, done, err)
 	}
-	// 送出前驗證失敗 → 重新解析成 A，之後才對 A 開對話（清單不會來，逾時屬預期；重點是目標已切換且沒對 B 送出）
-	if st.restock == nil || st.restock.npcObjID != 4242 || st.restock.opened {
-		t.Fatalf("應重新解析成 A 並重開對話: %+v", st.restock)
+	if st.restock != nil {
+		t.Fatalf("逾時後既有行為應作廢對話狀態: %+v", st.restock)
+	}
+	if got := sentTargets(c, packet.C_OPCODE_DIALOG); len(got) != 1 || got[0] != 4242 {
+		t.Fatalf("實際送出的對話目標應只有 A=4242，得 %v", got)
+	}
+	if got := sentTargets(c, packet.C_OPCODE_HACTION); len(got) != 0 {
+		t.Fatalf("對話未成功前不得送出 buy 動作: %v", got)
 	}
 	if run.npcStale.Load() != 1 {
 		t.Fatalf("應記一次 npc_stale: %d", run.npcStale.Load())
 	}
-	if err == nil || !strings.Contains(err.Error(), "4242") {
+	if !strings.Contains(err.Error(), "npc objID 4242") {
 		t.Fatalf("對話逾時診斷應含實際目標 objID: %v", err)
 	}
 	evs, _ := run.events.snapshot()
 	var stale bool
 	for _, e := range evs {
-		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "objID 4343") && strings.Contains(e.Detail, "超過 5 格") {
+		if e.Kind == "npc_stale" && strings.Contains(e.Detail, "objID 4343") && strings.Contains(e.Detail, "≠ manifest") {
 			stale = true
 		}
 	}
 	if !stale {
-		t.Fatalf("應留下含 objID 與座標的 npc_stale 事件: %+v", evs)
+		t.Fatalf("應留下含 objID 與座標不符的 npc_stale 事件: %+v", evs)
 	}
-	_ = npc
+	// 正確 NPC（座標符合）但自身超距：由距離規則拒絕（restockPotions 的 manifest 座標檢查會先攔下同一情況，故直接驗證 verifyNpcTarget）
+	c.setPosition(32030, 32034, 0)
+	if verr := run.verifyNpcTarget(c, &shopState{npcObjID: 4242}, npc); verr == nil || !errors.Is(verr, errNpcStale) || !strings.Contains(verr.Error(), "超過 5 格") {
+		t.Fatalf("正確 NPC 但自身超過 5 格應以距離規則拒絕: %v", verr)
+	}
+	c.setPosition(32030, 32038, 0)
+	if verr := run.verifyNpcTarget(c, &shopState{npcObjID: 4242}, npc); verr != nil {
+		t.Fatalf("正確 NPC 且在範圍內應通過: %v", verr)
+	}
 }
 
 func TestWorldRestockStaleNpcNotVisibleIsIdleNotTimeout(t *testing.T) {
@@ -906,9 +989,12 @@ func TestWorldRestockRejectsSameGfxNpcWithinRangeAtWrongCoordinates(t *testing.T
 	defer close(c.packets)
 	c.setPosition(32033, 32040, 0)
 	st.restock = &shopState{npcObjID: 4343, opened: true}
-	_, _, _ = run.restockPotions(c, st)
-	if st.restock == nil || st.restock.npcObjID != 4242 || run.npcStale.Load() != 1 {
-		t.Fatalf("5 格內的錯誤同 gfx 商人不得沿用: %+v stale=%d", st.restock, run.npcStale.Load())
+	_, _, err := run.restockPotions(c, st)
+	if !errors.Is(err, errTimeout) || st.restock != nil {
+		t.Fatalf("對話無回應應真逾時並作廢狀態: %v %+v", err, st.restock)
+	}
+	if got := sentTargets(c, packet.C_OPCODE_DIALOG); len(got) != 1 || got[0] != 4242 || run.npcStale.Load() != 1 {
+		t.Fatalf("5 格內的錯誤同 gfx 商人不得沿用，實際對話目標應為 A: %v stale=%d", got, run.npcStale.Load())
 	}
 	evs, _ := run.events.snapshot()
 	var seen bool
