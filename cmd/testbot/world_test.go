@@ -1984,3 +1984,16 @@ func TestWorldHealTrackSupersededByAttackCastOrFarObserver(t *testing.T) {
 			run2.healObserverConfirmed.Load(), run2.healBroadcastSuperseded.Load(), run2.selfConfirmedHeals.Load())
 	}
 }
+
+func TestWorldManifestBoundNPCIdentityFields(t *testing.T) {
+	m := exampleWorldManifest()
+	m.Npcs[0].SpawnID = 1000007
+	m.Npcs[0].ObjectID = 200031234
+	got, err := loadWorldManifest(writeManifest(t, m))
+	if err != nil {
+		t.Fatalf("bound fixture manifest must decode with strict field validation: %v", err)
+	}
+	if got.Npcs[0].SpawnID != 1000007 || got.Npcs[0].ObjectID != 200031234 {
+		t.Fatalf("bound NPC identity lost: %+v", got.Npcs[0])
+	}
+}

@@ -111,12 +111,13 @@ type worldMob struct {
 }
 
 type worldNpc struct {
-	Role  string `json:"role"` // merchant / warehouse
-	NpcID int32  `json:"npc_id"`
-	GfxID uint16 `json:"gfx_id"`
-	MapID int16  `json:"map_id"`
-	X     int32  `json:"x"`
-	Y     int32  `json:"y"`
+	SpawnID int32  `json:"spawn_id,omitempty"` // fixture identity metadata; ObjectID remains the runtime target
+	Role    string `json:"role"`               // merchant / warehouse
+	NpcID   int32  `json:"npc_id"`
+	GfxID   uint16 `json:"gfx_id"`
+	MapID   int16  `json:"map_id"`
+	X       int32  `json:"x"`
+	Y       int32  `json:"y"`
 	// ObjectID 可選：由 runner 以 fixture spawn_id 綁定後寫入 bound manifest 的伺服器 objectID。
 	// >0 時解析／驗證只認這個 ID（且仍須可見、gfx／座標／地圖／距離相符），不退回同 gfx 其他 ID；0 走精確座標路徑。
 	ObjectID int32 `json:"object_id,omitempty"`

@@ -287,4 +287,8 @@ load883 與 load162 的施法都在 14:38:51 開始，未等到第一階段 MP �
 
 啟動診斷 `L1JGO_SPAWN_DIAGNOSTICS` 預設關閉，只在生成服務 NPC 時記錄 source／spawn ID、模板、實體 object ID、gfx、名義及實際座標、active 狀態；沒有玩家／密碼欄位，不在遊戲迴圈採樣。輸出使用排他建立，禁止覆寫。runner 的 `-BindWorldNpcs` 等待完整快照，再由 loadfixture `bind-world-npcs` 以 source＋spawn ID 精確綁定，驗證唯一身分、模板／gfx／地圖／名義座標、活躍狀態、最多三格的 point 碰撞移位，以及各需要服務的角色都在五格合法範圍內；稅率按實際 NPC 座標重算。原始 `world-manifest.json` 保留，另存 `world-manifest.bound.json` 與 `spawn-npcs.json`。不選最近 gfx、不更動世界或 fixture 原始生成順序，錯誤／缺少／重複身分在負載前終止。後續 A/B 兩端都加入相同啟動診斷，量測區間沒有此診斷的執行成本。
 
-驗證：go build ./...、go vet ./...、go test ./cmd/l1jgo ./cmd/loadfixture -count=1 -timeout180s 均通過（l1jgo 2.725 秒、loadfixture 33.341 秒）；PowerShell 解析與 diff 空白檢查通過。正式對照將在 before／after 都加入相同、只在啟動時執行的快照功能，並使用同版已綁定 manifest；不將快照差異當效能改善。
+驗證：go build ./...、go vet ./...、go test ./cmd/l1jgo ./cmd/loadfixture -count=1 -timeout 180s 均通過（l1jgo 2.725 秒、loadfixture 33.341 秒）；PowerShell 解析與 diff 空白檢查通過。正式對照將在 before／after 都加入相同、只在啟動時執行的快照功能，並使用同版已綁定 manifest；不將快照差異當效能改善。
+
+### protocol12 啟動整合檢查
+
+`protocol12-before-hotspot-world-1000-fab90f27e41c` 的快照與 450 個服務 NPC 綁定成功，但 bot 嚴格 JSON 解碼拒絕新 `spawn_id` 欄位，負載尚未登入／開始；保留完整啟動證據，不作效能或資產損失結論。新增可選 `SpawnID` metadata 欄位及 strict-decoder 回歸測試，仍以 `ObjectID` 做實際目標驗證、仍拒絕其他未知欄位。正式重跑改用新標籤與 v9 bot，兩版 server／fixture 不變。
