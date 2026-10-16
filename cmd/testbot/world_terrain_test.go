@@ -456,3 +456,37 @@ func TestWorldTerrainDiagnosticsKeepMeasuredRejectionsAfterWarmupFlood(t *testin
 		t.Fatal("diagnostic limits must not truncate preflight totals")
 	}
 }
+
+func TestWorldAttackCastRequiresOwnCasterAndTargetProof(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	run.cfg.OpTimeout = time.Second
+	done := make(chan error, 1)
+	go func() { done <- run.opCastAttack(c, 10, 555, 32022, 32020) }()
+	deadline := time.Now().Add(time.Second)
+	for c.sentTotal.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if c.sentTotal.Load() == 0 {
+		t.Fatal("cast request was not sent")
+	}
+	c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(90); w.WriteD(500) })
+	// A target-only effect has no caster identity. A second player's action is also not our completion.
+	c.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(555); w.WriteH(1) })
+	c.packets <- buildRaw(opWorldAttack, func(w *packet.Writer) { w.WriteC(18); w.WriteD(1002); w.WriteD(555); w.WriteH(1) })
+	select {
+	case err := <-done:
+		t.Fatalf("unattributed or another caster's effect completed our cast: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	c.packets <- buildRaw(opWorldAttack, func(w *packet.Writer) { w.WriteC(18); w.WriteD(c.charID); w.WriteD(555); w.WriteH(1) })
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("own authoritative attack must complete the cast: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("own authoritative attack was not recognized")
+	}
+}

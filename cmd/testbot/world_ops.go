@@ -364,18 +364,8 @@ func predManaBelow(before int32) func(*ReceivedPacket) bool {
 	}
 }
 
-func predAny(preds ...func(*ReceivedPacket) bool) func(*ReceivedPacket) bool {
-	return func(rp *ReceivedPacket) bool {
-		for _, p := range preds {
-			if p(rp) {
-				return true
-			}
-		}
-		return false
-	}
-}
-
-// opCastAttack 攻擊技能：MP 比施法前減少 ＋ 自身收到對該目標的 S_ATTACK(18) 或目標特效 S_EFFECT。
+// opCastAttack 攻擊技能：MP 比施法前減少 ＋ S_ATTACK(18) 的 caster、target 同時符合自身與目標。
+// 目標 S_EFFECT 不含 caster，不能證明這次施法完成（可能是其他玩家的特效）。
 // MP 不足（msg 278）回傳 errLowMana 供 runner 切回近戰。
 func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int32) error {
 	_, _, mpBefore, _ := c.vitals()
@@ -386,7 +376,7 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 	run.supersedeHealTrack(c)
 	mana := c.expect(predManaBelow(mpBefore))
 	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
-	action := c.expect(predAny(predAttackBy(c.charID, targetID, 18), predEffectOn(targetID)))
+	action := c.expect(predAttackBy(c.charID, targetID, 18))
 	if err := c.sendUseSpell(skillID, targetID, tx, ty); err != nil {
 		c.cancel(mana)
 		c.cancel(fail)

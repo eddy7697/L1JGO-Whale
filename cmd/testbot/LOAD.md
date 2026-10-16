@@ -85,3 +85,5 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
 ```
 go run ./cmd/testbot -load -scenario world -world-manifest bin/world-100.json -warmup 5m -duration 20m -json out/world-100.json
 ```
+
+攻擊施法的成功證據為 MP 扣除與 S_ATTACK action 18 的 caster／target 同時符合自身及本次目標。目標 S_EFFECT 不含 caster，不能單獨作為完成證據；此 world fixture 使用技能 10（寒冷戰慄）的單目標主攻擊封包。
