@@ -606,6 +606,8 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 	manaTrack, mana := c.expectManaDrop()
 	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
 	action := c.expect(predAttackBy(c.charID, targetID, 18))
+	// 絕對截止在送出前建立：送出、受理等待與動作等待共用，不因階段切換延長
+	deadlineAt := time.Now().Add(run.cfg.OpTimeout)
 	if err := c.sendUseSpell(skillID, targetID, tx, ty); err != nil {
 		c.cancel(mana)
 		c.cancel(fail)
@@ -613,7 +615,9 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 		return err
 	}
 	sentAt := time.Now()
-	if err := run.waitCastOutcome(c, mana, fail, manaTrack); err != nil {
+	if err := run.waitCastOutcome(c, mana, fail, manaTrack, deadlineAt, sentAt, func() string {
+		return fmt.Sprintf(" [送出時 %s；截止時 %s；封包: %s]", sendDiag, c.targetDiag(targetID), trace.String())
+	}); err != nil {
 		c.cancel(action)
 		return err
 	}
@@ -621,7 +625,7 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 	// 伺服器在扣 MP 後對「目標 nil／死亡／不同圖或 ShowID／隱身／超出 Ranged+2」靜默返回（skill_damage.go executeAttackSkill）：
 	// 其中目標死亡（S_ACTION 8／屍體姿態）與目標移除（S_REMOVE_OBJECT／換圖）有封包證據，據此提前判 target_lost；
 	// 自身死亡判 interrupted；其餘沒有證據的情況保留為真逾時，並附送出／截止時的目標與 caster 狀態與封包軌跡。
-	_, err := run.waitActionOrReject(c, action, fail, sentAt, func() error {
+	_, err := run.waitActionOrReject(c, action, fail, sentAt, deadlineAt, func() error {
 		if c.isDead() {
 			return fmt.Errorf("%w: 施法期間死亡", errInterrupted)
 		}
@@ -647,11 +651,10 @@ var errRejected = errors.New("伺服器明確拒絕")
 
 // waitActionOrReject 同時監看動作證據、明確拒絕訊息與 stop 條件（每 50ms 呼叫，回非 nil 即以該錯誤提前結束）；
 // 回傳拒絕時附上訊息號與耗時。
-func (run *worldRun) waitActionOrReject(c *worldClient, action, fail *pktWaiter, sentAt time.Time, stop func() error) (*ReceivedPacket, error) {
+func (run *worldRun) waitActionOrReject(c *worldClient, action, fail *pktWaiter, sentAt, deadlineAt time.Time, stop func() error) (*ReceivedPacket, error) {
 	defer c.cancel(action)
 	defer c.cancel(fail)
-	// 絕對截止＝送出時間＋OpTimeout（MP 扣除後不重新起算）；tick 與 deadline 同時就緒時過期即逾時，不以截止後的狀態改判
-	deadlineAt := sentAt.Add(run.cfg.OpTimeout)
+	// 絕對截止＝呼叫端送出前建立的 deadlineAt（MP 扣除後不重新起算）；tick 與 deadline 同時就緒時過期即逾時，不以截止後的狀態改判
 	deadline := time.NewTimer(time.Until(deadlineAt))
 	defer deadline.Stop()
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -724,6 +727,8 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 			obs.cancel(seen)
 		}
 	}
+	// 絕對截止在送出前建立：送出與三項證據等待共用；鎖內讀到的狀態在截止後才成立一律是逾時
+	deadlineAt := time.Now().Add(run.cfg.OpTimeout)
 	if err := c.sendUseSpell(skillID, c.charID, x, y); err != nil {
 		cancelAll()
 		return err
@@ -733,7 +738,7 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	// 三項齊全即成功，不因 observer 中途離開／重生而假逾時；observer 廣播只作覆蓋統計與漏廣播診斷。
 	// 明確拒絕（msg 280／316）或死亡仍分別判為 rejected／interrupted；缺任一自身證據即逾時失敗。
 	hpFullBefore := maxHPBefore > 0 && hpBefore >= maxHPBefore
-	err := run.waitHealEvidence(c, mana, fail, self, sentAt, hpSeqBefore, hpFullBefore, manaTrack)
+	err := run.waitHealEvidence(c, mana, fail, self, sentAt, deadlineAt, hpSeqBefore, hpFullBefore, manaTrack)
 	if err != nil {
 		if seen != nil {
 			obs.cancel(seen)
@@ -743,7 +748,7 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	if seen != nil {
 		// 旁觀者證據只是覆蓋診斷，不在操作關鍵路徑：三項自身證據齊全即返回；
 		// 旁觀者等待交給有界的背景追蹤（仍以原操作時間窗為限），報告前統一收尾。
-		run.trackHealBroadcast(c, obs, seen, sentAt, sentAt.Add(run.cfg.OpTimeout))
+		run.trackHealBroadcast(c, obs, seen, sentAt, deadlineAt)
 	} else {
 		run.selfConfirmedHeals.Add(1)
 	}
@@ -832,16 +837,22 @@ func (run *worldRun) clearHealTrack(c *worldClient, t *healTrack) {
 }
 
 // waitHealEvidence 在單一 deadline 內同時監看 MP 扣除、自身特效、HP 上升事件、明確拒絕與死亡。
-func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaiter, sentAt time.Time, hpSeqBefore int64, hpFullBefore bool, manaTrack *manaDropTracker) error {
+func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaiter, sentAt, deadlineAt time.Time, hpSeqBefore int64, hpFullBefore bool, manaTrack *manaDropTracker) error {
 	defer c.cancel(mana)
 	defer c.cancel(fail)
 	defer c.cancel(self)
-	deadline := time.NewTimer(run.cfg.OpTimeout)
+	// 絕對截止＝呼叫端送出前建立；vitals／isDead 持 stateMu 讀取返回後再核對截止，跨過截止才成立的證據或死亡都是逾時
+	deadline := time.NewTimer(time.Until(deadlineAt))
 	defer deadline.Stop()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	manaOK, effectOK := false, false
 	hpOK := hpFullBefore
+	expired := func() bool { return !time.Now().Before(deadlineAt) }
+	timeoutErr := func() error {
+		hp, maxHP, _, _ := c.vitals()
+		return fmt.Errorf("治療自身證據不足（MP 扣除=%v 特效=%v HP 上升=%v，HP %d/%d；%s）: %w%s", manaOK, effectOK, hpOK, hp, maxHP, manaTrack, errTimeout, c.recentMessages())
+	}
 	check := func() bool {
 		if !hpOK {
 			hp, maxHP, _, _ := c.vitals()
@@ -869,7 +880,9 @@ func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaite
 			return rejectErr(rp)
 		default:
 		}
-		if check() {
+		if ok := check(); expired() {
+			return timeoutErr()
+		} else if ok {
 			return nil
 		}
 		select {
@@ -889,14 +902,20 @@ func (run *worldRun) waitHealEvidence(c *worldClient, mana, fail, self *pktWaite
 			}
 			return rejectErr(rp)
 		case <-tick.C:
-			if c.isDead() {
+			if expired() {
+				return timeoutErr()
+			}
+			dead := c.isDead()
+			if expired() {
+				return timeoutErr()
+			}
+			if dead {
 				return fmt.Errorf("%w: 施法期間死亡", errInterrupted)
 			}
 		case <-c.dispatchDone:
 			return errClientClosed
 		case <-deadline.C:
-			hp, maxHP, _, _ := c.vitals()
-			return fmt.Errorf("治療自身證據不足（MP 扣除=%v 特效=%v HP 上升=%v，HP %d/%d；%s）: %w%s", manaOK, effectOK, hpOK, hp, maxHP, manaTrack, errTimeout, c.recentMessages())
+			return timeoutErr()
 		}
 	}
 }
@@ -929,36 +948,56 @@ const (
 
 // waitCastOutcome 等 MP 扣除（有序下降）或立即拒絕；成功回傳時 fail 等待者保留給呼叫端繼續監看。
 // 逾時附上等待期間的有界 MP 序列：能直接分辨「完全沒有 S_MANA_POINT」與「只有回魔沒有扣魔」。
-func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter, manaTrack *manaDropTracker) error {
-	timer := time.NewTimer(run.cfg.OpTimeout)
-	defer timer.Stop()
+// waitCastOutcome 等待施法受理（MP 下降）或受理前的明確拒絕。絕對截止由呼叫端在送出前建立。
+// 每 50ms 核對自身死亡：伺服器對死亡角色的 C_USE_SPELL 在扣 MP 前靜默返回，截止前觀測到即 interrupted；
+// 截止後才觀測到仍是逾時（isDead 持鎖返回後再核對截止）。目標消失在扣 MP 前不影響受理，不改分類，只出現在診斷。
+// 逾時診斷附有界 MP 序列與呼叫端提供的 target／caster／封包軌跡摘要。
+func (run *worldRun) waitCastOutcome(c *worldClient, mana, fail *pktWaiter, manaTrack *manaDropTracker, deadlineAt, sentAt time.Time, diag func() string) error {
 	defer c.cancel(mana)
-	select {
-	case _, ok := <-mana.ch:
-		if !ok {
-			c.cancel(fail)
+	defer c.cancel(fail)
+	deadline := time.NewTimer(time.Until(deadlineAt))
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	expired := func() bool { return !time.Now().Before(deadlineAt) }
+	timeoutErr := func() error {
+		return fmt.Errorf("等待施法受理: %w [%s]%s%s", errTimeout, manaTrack, diag(), c.recentMessages())
+	}
+	for {
+		select {
+		case _, ok := <-mana.ch:
+			if !ok {
+				return errClientClosed
+			}
+			return nil
+		case rp, ok := <-fail.ch:
+			if !ok {
+				return errClientClosed
+			}
+			id, _ := parseMessageCode(rp)
+			switch id {
+			case msgNotEnoughMPWorld:
+				return errLowMana
+			case msgOverweightCast:
+				return fmt.Errorf("%w: 施法被 msg 316 拒絕（負重 %d%%）", errOverweight, c.weightPercent())
+			}
+			return fmt.Errorf("%w: msg %d（施法受理前）", errRejected, id)
+		case <-tick.C:
+			if expired() {
+				return timeoutErr()
+			}
+			dead := c.isDead()
+			if expired() {
+				return timeoutErr()
+			}
+			if dead {
+				return fmt.Errorf("%w: 施法受理前死亡（送出後 %dms）", errInterrupted, time.Since(sentAt)/time.Millisecond)
+			}
+		case <-c.dispatchDone:
 			return errClientClosed
+		case <-deadline.C:
+			return timeoutErr()
 		}
-		return nil
-	case rp, ok := <-fail.ch:
-		c.cancel(fail)
-		if !ok {
-			return errClientClosed
-		}
-		id, _ := parseMessageCode(rp)
-		switch id {
-		case msgNotEnoughMPWorld:
-			return errLowMana
-		case msgOverweightCast:
-			return fmt.Errorf("%w: 施法被 msg 316 拒絕（負重 %d%%）", errOverweight, c.weightPercent())
-		}
-		return fmt.Errorf("%w: msg %d（施法受理前）", errRejected, id)
-	case <-c.dispatchDone:
-		c.cancel(fail)
-		return errClientClosed
-	case <-timer.C:
-		c.cancel(fail)
-		return fmt.Errorf("等待施法受理: %w [%s]%s", errTimeout, manaTrack, c.recentMessages())
 	}
 }
 
@@ -969,12 +1008,15 @@ func (run *worldRun) opPotion(c *worldClient) error {
 		return fmt.Errorf("%w: 沒有治癒藥水 %d", errSkipped, run.m.Items.HealPotion)
 	}
 	w := c.expect(predItemChange(st.ObjectID))
+	deadlineAt := time.Now().Add(run.cfg.OpTimeout) // 送出前建立的絕對截止
 	if err := c.sendUseItem(st.ObjectID); err != nil {
 		c.cancel(w)
 		return err
 	}
-	if _, err := c.wait(w, run.cfg.OpTimeout); err != nil {
-		if c.isDead() {
+	// 等待中每 50ms 核對自身死亡（伺服器對死亡角色的 C_USE_ITEM 靜默返回）：截止前命中才是 interrupted，
+	// 截止後才觀測到的死亡不得把真逾時翻案
+	if _, err := c.waitUntil(w, deadlineAt, c.isDead); err != nil {
+		if errors.Is(err, errStopped) {
 			return fmt.Errorf("%w: 喝水期間死亡", errInterrupted)
 		}
 		hp, maxHP, _, _ := c.vitals()
@@ -999,12 +1041,13 @@ func (run *worldRun) opEquip(c *worldClient, itemID int32) error {
 		return fmt.Errorf("%w: 背包沒有武器 %d", errSkipped, itemID)
 	}
 	w := c.expect(predEquipSlot(st.ObjectID, true))
+	deadlineAt := time.Now().Add(run.cfg.OpTimeout) // 送出前建立的絕對截止
 	if err := c.sendUseItem(st.ObjectID); err != nil {
 		c.cancel(w)
 		return err
 	}
-	if _, err := c.wait(w, run.cfg.OpTimeout); err != nil {
-		if c.isDead() {
+	if _, err := c.waitUntil(w, deadlineAt, c.isDead); err != nil {
+		if errors.Is(err, errStopped) {
 			return fmt.Errorf("%w: 換裝期間死亡", errInterrupted)
 		}
 		return fmt.Errorf("等待裝備確認 obj=%d: %w%s", st.ObjectID, err, c.recentMessages())
@@ -1154,19 +1197,29 @@ func (run *worldRun) opTeleport(c *worldClient, bookmarkID int32, expect *worldL
 	mapW := c.expect(predOpcode(opWorldMapID))
 	putW := c.expect(predSelfPutObject(c.charID))
 	_, _, heading := c.position()
+	// 絕對截止在送出前建立，S_MapID 與自身 PutObject 兩段等待共用、不延長；
+	// 伺服器對死亡角色的卷軸使用靜默返回（HandleUseItem Dead／HP<=0），截止前觀測到自身死亡即 interrupted，截止後不翻案
+	deadlineAt := time.Now().Add(run.cfg.OpTimeout)
 	if err := c.sendUseTeleportScroll(st.ObjectID, c.actor.MapID, bookmarkID); err != nil {
 		c.cancel(mapW)
 		c.cancel(putW)
 		return err
 	}
-	mapRP, err := c.wait(mapW, run.cfg.OpTimeout)
+	sentAt := time.Now()
+	mapRP, err := c.waitUntil(mapW, deadlineAt, c.isDead)
 	if err != nil {
 		c.cancel(putW)
+		if errors.Is(err, errStopped) {
+			return fmt.Errorf("%w: 傳送期間死亡（等待 S_MapID，送出後 %dms）", errInterrupted, time.Since(sentAt)/time.Millisecond)
+		}
 		return fmt.Errorf("等待 S_MapID: %w%s", err, c.recentMessages())
 	}
 	gotMap := int16(mapRP.NewReader().ReadH())
-	rp, err := c.wait(putW, run.cfg.OpTimeout)
+	rp, err := c.waitUntil(putW, deadlineAt, c.isDead)
 	if err != nil {
+		if errors.Is(err, errStopped) {
+			return fmt.Errorf("%w: 傳送期間死亡（等待自身 PutObject，送出後 %dms）", errInterrupted, time.Since(sentAt)/time.Millisecond)
+		}
 		return fmt.Errorf("等待傳送後自身 PutObject: %w", err)
 	}
 	x, y, _, _, _ := parsePutObjectHead(rp)

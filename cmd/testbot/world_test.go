@@ -764,7 +764,7 @@ func TestWorldCastRejectedAfterManaIsNotSuccess(t *testing.T) {
 		c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(msgCastFailWorld); w.WriteC(0) })
 	}()
 	started := time.Now()
-	_, err := run.waitActionOrReject(c, action, fail, started, func() error { return nil })
+	_, err := run.waitActionOrReject(c, action, fail, started, started.Add(run.cfg.OpTimeout), func() error { return nil })
 	if !errors.Is(err, errRejected) {
 		t.Fatalf("msg 280 應分類為 rejected: %v", err)
 	}

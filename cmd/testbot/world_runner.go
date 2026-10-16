@@ -1102,8 +1102,10 @@ func (run *worldRun) noObserver(c *worldClient, st *actorState) (string, bool, e
 	return "move", false, errNoAction
 }
 
-// longIdleAfter／longIdleNoteCap：有可用 observer 卻連續找不到可達目標的診斷門檻與每 actor 上限。
-// 只留事件（observer／自身位置、可見但不可達的活怪數、避開中的目標數），不巡邏、不改目標選擇。
+// longIdleAfter／longIdleNoteCap：有可用 observer 卻連續找不到可達目標的評估間隔與每 actor 診斷上限。
+// 每滿 30 秒評估一次並重設計時：(1) 已離家（地圖或座標不等於出生點）→ 排入既有回家恢復（lifecycleStep 以真實卷軸封包
+// 與權威 PutObject 回家；本槽仍是 idle、不送封包），只以 30 秒間隔限速、沒有次數上限，上次回家失敗（homeFailed）
+// 也在下一次滿 30 秒重新打開；(2) 診斷事件 long_idle 另受 longIdleNoteCap 上限。兩者獨立。不巡邏、不改目標選擇。
 const (
 	longIdleAfter   = 30 * time.Second
 	longIdleNoteCap = 3
@@ -1115,14 +1117,24 @@ func (run *worldRun) noteLongIdle(c *worldClient, st *actorState, obs *worldClie
 		st.idleSince = now
 		return
 	}
-	if now.Sub(st.idleSince) < longIdleAfter || st.longIdleNotes >= longIdleNoteCap {
+	if now.Sub(st.idleSince) < longIdleAfter {
+		return
+	}
+	st.idleSince = now
+	px, py, _ := c.position()
+	cm := c.currentMap()
+	if (cm != c.actor.MapID || px != c.actor.X || py != c.actor.Y) && (!st.needsHomeRecovery || st.homeFailed) {
+		st.needsHomeRecovery = true
+		st.homeFailed = false
+		run.noteAt(c, "pve_idle", "resync", now, fmt.Sprintf("有 observer 但連續 %s 找不到可達目標且已離家：自身 (%d,%d) map %d，出生點 (%d,%d) map %d，可見活怪不可達 %d；改以回家傳送恢復",
+			longIdleAfter, px, py, cm, c.actor.X, c.actor.Y, c.actor.MapID, unreachable))
+	}
+	if st.longIdleNotes >= longIdleNoteCap {
 		return
 	}
 	st.longIdleNotes++
-	st.idleSince = now
-	px, py, _ := c.position()
 	run.noteAt(c, "pve_idle", "long_idle", now, fmt.Sprintf("連續 %s 以上找不到可達目標（第 %d/%d 筆）：自身 (%d,%d) map %d，observer %s，可見活怪不可達 %d，避開中 %d",
-		longIdleAfter, st.longIdleNotes, longIdleNoteCap, px, py, c.currentMap(), obs.whereabouts(), unreachable, len(st.avoidTargets)))
+		longIdleAfter, st.longIdleNotes, longIdleNoteCap, px, py, cm, obs.whereabouts(), unreachable, len(st.avoidTargets)))
 }
 
 // rejectAvoidDuration：被伺服器 LOS／距離拒絕後避開同一目標的時間。

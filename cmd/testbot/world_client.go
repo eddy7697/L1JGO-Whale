@@ -869,8 +869,18 @@ func (c *worldClient) wait(w *pktWaiter, timeout time.Duration) (*ReceivedPacket
 // 絕對截止時間優先：tick 與 deadline 同時就緒時 select 可能先選 tick，若此時已過截止，
 // 不得再以最新的 stop()（例如剛觀測到死亡）把真實逾時改判為 errStopped；stop() 回傳後也再次核對截止。
 func (c *worldClient) waitOrStop(w *pktWaiter, timeout time.Duration, stop func() bool) (*ReceivedPacket, error) {
-	deadlineAt := time.Now().Add(timeout)
-	deadline := time.NewTimer(timeout)
+	return c.waitUntil(w, time.Now().Add(timeout), stop)
+}
+
+// waitUntil 與 waitOrStop 相同，但以呼叫端在送出前建立的絕對截止 deadlineAt 等待：
+// 同一操作的多段等待共用同一截止、不延長；截止已過直接回 errTimeout。
+func (c *worldClient) waitUntil(w *pktWaiter, deadlineAt time.Time, stop func() bool) (*ReceivedPacket, error) {
+	remain := time.Until(deadlineAt)
+	if remain <= 0 {
+		c.cancel(w)
+		return nil, errTimeout
+	}
+	deadline := time.NewTimer(remain)
 	defer deadline.Stop()
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()

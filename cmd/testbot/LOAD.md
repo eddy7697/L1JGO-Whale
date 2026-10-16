@@ -82,7 +82,15 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
   送出前就 pre-send idle（事件 `partner_tile_shared`，同計 `social_preflight_blocked`），不送封包。非 bot 玩家或視野未同步的疊格無法事前判定，
   送出後的 YN 逾時仍是真逾時，`tradeAskDiag` 列出實際 recipient 與兩格物件。
 - PvE 找不到目標：沒有可用 observer 且已離開出生點 → 走既有 noObserver 排入回家恢復（槽位仍計 idle，事件 `resync`）；
-  有 observer 但連續 30 秒找不到可達目標 → 每 actor 最多 3 筆 `long_idle` 事件（observer／自身位置、可見不可達活怪數），不巡邏、不改目標選擇。
+  有 observer 但連續 30 秒找不到可達目標 → 每滿 30 秒評估一次：已離家（地圖或座標 ≠ 出生點）就排入同一個回家恢復（事件 `resync`，
+  本槽仍 idle，回家由 lifecycle 以真實卷軸封包與權威 PutObject 落點完成，只以 30 秒間隔限速、無次數上限，上次回家失敗也會在下一次滿 30 秒重排）；
+  另留每 actor 最多 3 筆 `long_idle` 診斷（observer／自身位置、可見不可達活怪數），兩者獨立；不巡邏、不改目標選擇。
+  （formal6-spread-1000 的 load028/029 離家 22 格、可見怪 0、observer 正常，舊規則只在無 observer 時回家，兩人整場 idle。）
+- 絕對截止：teleport（S_MapID＋自身 PutObject 兩段）、potion、equip、heal 三證據、cast 受理階段與動作階段都以「送出前建立」的同一截止等待，
+  階段切換不延長；等待中每 50ms（heal 20ms）核對自身死亡，截止前觀測到才是 interrupted；持 stateMu 讀取（isDead／vitals）返回後再核對截止，
+  跨過截止後才成立的死亡或證據一律維持 timeout／失敗（舊 potion／equip 在逾時後以 isDead 翻案、舊 teleport 完全不監看死亡、
+  舊 heal 計時自呼叫起且鎖內跨截止可回成功，皆已修正）。cast 受理階段的逾時診斷附有界 MP 序列與送出時／截止時 target 診斷及封包軌跡；
+  目標在扣 MP 前消失不改分類。歷史 timeout 不回改。
 - 喝水節奏：伺服器治癒藥水有使用延遲（`pace.potion_delay_ms`，預設 500，對應 etcitem 40010 delay_time；`handler/item.go` hasItemDelay 在
   UseConsumable 前靜默 return，自伺服器處理時間起算）。bot 的下一瓶 not-before = max(上次送出＋`potion_interval_ms`, 上次成功證據＋delay＋1ms)；
   正常回覆時 1s 送出間隔主導、不降速；只有上一瓶因伺服器停頓延後處理（formal5-spread100 的 7 筆 potion 逾時：前一瓶 2 秒後才被處理，
