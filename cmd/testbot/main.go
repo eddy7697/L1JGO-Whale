@@ -754,6 +754,7 @@ func main() {
 	worldManifestPath := flag.String("world-manifest", "", "world 情境 manifest JSON（搭配 -load -scenario world）")
 	worldEventsPath := flag.String("world-events", "", "world 資產事件 NDJSON 輸出（預設與 -json 同名加 .events.ndjson）")
 	worldExample := flag.Bool("world-manifest-example", false, "輸出 world manifest 範例 JSON 後結束")
+	worldMapRoot := flag.String("world-map-root", "", "伺服器 runtime 根目錄（含 data/yaml/map_list.yaml 與 map/）；給定時 PvE 施法前做地形 LOS 預檢並只走可通行格，缺圖即失敗")
 	flag.Parse()
 
 	if *worldExample {
@@ -773,7 +774,7 @@ func main() {
 			fmt.Println("❌ -scenario world 需要 -world-manifest")
 			os.Exit(1)
 		}
-		os.Exit(runWorldMain(cfg, worldLoadConfig{ManifestPath: *worldManifestPath, EventsPath: *worldEventsPath}))
+		os.Exit(runWorldMain(cfg, worldLoadConfig{ManifestPath: *worldManifestPath, EventsPath: *worldEventsPath, MapRoot: *worldMapRoot}))
 	}
 
 	if *load {

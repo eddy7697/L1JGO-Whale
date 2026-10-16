@@ -71,6 +71,12 @@ type worldRun struct {
 	healBroadcastMissing      atomic.Int64              // 自身證據齊全但起始在視野的 observer 未收到廣播（漏廣播診斷，非失敗）
 	healBroadcastSuperseded   atomic.Int64              // 旁觀者觀察未完成即被同 actor 下一次施法取代（censored，不計 confirmed／missing）
 	diagWG                    sync.WaitGroup            // 背景診斷（旁觀者覆蓋追蹤）收尾，報告前等待
+	terrain                   *worldTerrain             // -world-map-root 地形（nil＝無預檢）
+	losBlocked                atomic.Int64              // 量測期：施法前 LOS 預檢擋下的施法（不送、不計 attempt）
+	losBlockedWarmup          atomic.Int64              // 暖機期同上
+	stepBlocked               atomic.Int64              // 量測期：沒有合法追怪步（地形／回彈遮罩／出生點半徑）而 idle 的槽
+	stepBlockedWarmup         atomic.Int64              // 暖機期同上
+	preflightEvents           atomic.Int64              // 預檢／拒絕診斷事件已輸出數（有上限）
 	homeReturns               atomic.Int64              // 死亡重生後以卷軸回家次數
 	shopPaid                  atomic.Int64              // 購買累計實際扣款
 	shopEarned                atomic.Int64
@@ -100,6 +106,7 @@ type schedStats struct {
 type worldLoadConfig struct {
 	ManifestPath string
 	EventsPath   string // 資產事件 NDJSON；空字串時與 -json 同名加 .events.ndjson
+	MapRoot      string // 伺服器 runtime 根目錄（含 data/yaml/map_list.yaml 與 map/）；空字串表示無地形預檢
 }
 
 func (run *worldRun) measured(at time.Time) bool { return !at.Before(run.measure) }
@@ -457,6 +464,10 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	terrain, err := loadWorldTerrain(wcfg.MapRoot, m)
+	if err != nil {
+		return nil, err
+	}
 	eventsPath := wcfg.EventsPath
 	if eventsPath == "" && cfg.JSONPath != "" {
 		eventsPath = strings.TrimSuffix(cfg.JSONPath, ".json") + ".events.ndjson"
@@ -469,6 +480,7 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 		neutralByOp: map[string]*neutralCounts{}, neutralWarmupByOp: map[string]*neutralCounts{},
 		sched: map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}, actorAchieved: map[int]int64{}, detail: newDetailStats(),
 		startInv: map[int]map[int32]int64{}, startWh: map[int]map[int32]int64{}, endWh: map[int]map[int32]int64{},
+		terrain: terrain,
 	}
 	run.loginMetrics = newOpMetrics(cfg.MaxSamples, 3)
 	run.ledger, err = newAssetLedgerWorld(eventsPath, func(at time.Time) bool {
@@ -479,6 +491,7 @@ func runWorld(cfg *loadConfig, wcfg worldLoadConfig) (*worldReport, error) {
 	}
 
 	report := newWorldReport(cfg, m, wcfg.ManifestPath, eventsPath)
+	report.MapRoot, report.TerrainLoaded = wcfg.MapRoot, terrain != nil
 	report.StartedAt = time.Now().Format(time.RFC3339)
 
 	// 1. 登入（記錄登入延遲）
@@ -1091,6 +1104,84 @@ func (run *worldRun) afterTargetTimeout(c *worldClient, st *actorState, id int32
 	run.note(c, "attack", "stale_target", fmt.Sprintf("目標 %d 攻擊逾時，放棄鎖定並避開 %s", id, rejectAvoidDuration))
 }
 
+// chaseGiveUpStreak：對同一目標連續回彈／無合法步達此次數即避開該目標。
+const chaseGiveUpStreak = 3
+
+// preflightEventCap：預檢／拒絕診斷事件的輸出上限（計數不受限）。
+const preflightEventCap = 200
+
+// castLOS：有地形時回傳靜態視線判定；無地形時視為有視線（維持原行為，由伺服器裁決）。
+func (run *worldRun) castLOS(c *worldClient, px, py, tx, ty int32) bool {
+	if run.terrain == nil {
+		return true
+	}
+	return run.terrain.hasLOS(c.currentMap(), px, py, tx, ty)
+}
+
+// chaseHeading 選一步追怪：位置變了就清掉回彈遮罩（遮罩只對原位置有效）。
+func (run *worldRun) chaseHeading(c *worldClient, st *actorState, px, py, tx, ty int32) (byte, bool) {
+	if st.reboundX != px || st.reboundY != py {
+		st.reboundMask, st.reboundX, st.reboundY = 0, px, py
+	}
+	return pickStep(stepPlan{
+		mapID: c.currentMap(), px: px, py: py, tx: tx, ty: ty,
+		homeX: c.actor.X, homeY: c.actor.Y, maxFromHom: pveChaseRadius,
+		avoidMask: st.reboundMask, wantLOS: true, terrain: run.terrain,
+	})
+}
+
+// afterChaseMove：回彈（仍如實計 rejected）後記住本格該朝向，不盲目重送；
+// 對同一目標連續 3 次回彈即避開該目標。成功一步則清空。
+func (run *worldRun) afterChaseMove(c *worldClient, st *actorState, id int32, px, py int32, heading byte, err error) {
+	switch {
+	case err == nil:
+		st.reboundMask, st.reboundStreak = 0, 0
+	case errors.Is(err, errMoveRejected):
+		if st.reboundTarget != id {
+			st.reboundStreak = 0
+		}
+		st.reboundTarget = id
+		st.reboundStreak++
+		ax, ay, _ := c.position() // 回彈封包已同步的權威座標
+		if ax == px && ay == py {
+			st.reboundMask |= 1 << heading
+		} else {
+			st.reboundMask, st.reboundX, st.reboundY = 0, ax, ay
+		}
+		if st.reboundStreak >= chaseGiveUpStreak {
+			st.reboundStreak, st.reboundMask = 0, 0
+			run.avoidTarget(st, id)
+			st.targetID = 0
+			run.note(c, "move", "stale_target", fmt.Sprintf("追目標 %d 連續 %d 次回彈，避開 %s", id, chaseGiveUpStreak, rejectAvoidDuration))
+		}
+	}
+}
+
+// countPreflight 累計預檢擋下的動作（量測／暖機分開），事件輸出有上限。
+func (run *worldRun) countPreflight(c *worldClient, op, kind string, measured, warmup *atomic.Int64, detail string) {
+	now := time.Now()
+	if !run.measure.IsZero() && run.measured(now) {
+		measured.Add(1)
+	} else {
+		warmup.Add(1)
+	}
+	if run.preflightEvents.Add(1) <= preflightEventCap {
+		run.noteAt(c, op, kind, now, detail)
+	}
+}
+
+// noteCastRejected 在伺服器拒絕施法時留下座標與本地 LOS 判定，供對照是地形還是其他原因（有上限）。
+func (run *worldRun) noteCastRejected(c *worldClient, id int32, px, py, tx, ty int32, err error) {
+	if run.preflightEvents.Add(1) > preflightEventCap {
+		return
+	}
+	los := "n/a"
+	if run.terrain != nil {
+		los = fmt.Sprintf("%v", run.terrain.hasLOS(c.currentMap(), px, py, tx, ty))
+	}
+	run.note(c, "cast_attack", "rejected_detail", fmt.Sprintf("目標 %d 被拒：自身(%d,%d) 目標(%d,%d) 距離 %d 本地LOS=%s：%v", id, px, py, tx, ty, chebyshev(px, py, tx, ty), los, err))
+}
+
 // actorState 跨槽位的角色狀態。
 type actorState struct {
 	lastMove, lastAttack, lastCast, lastPotion time.Time
@@ -1104,6 +1195,11 @@ type actorState struct {
 	restockFailed, restockWarned               bool
 	restockTimeouts                            int
 	attackTimeouts                             int                 // 同一目標連續攻擊逾時
+	reboundMask                                uint8               // 在 reboundX/Y 這格已被回彈的朝向（bit=heading），不盲目重送
+	reboundX, reboundY                         int32               // reboundMask 對應的位置（位置改變即失效）
+	reboundStreak                              int                 // 對同一目標連續回彈次數（3 次即避開該目標）
+	reboundTarget                              int32               // reboundStreak 對應的目標
+	stepBlockedStreak                          int                 // 對同一目標連續無合法步（3 次即避開該目標）
 	avoidTargets                               map[int32]time.Time // 被明確拒絕的目標 → 避開到期時間
 	targetID                                   int32               // 鎖定中的目標（直到死亡／消失／被拒絕）
 	pendingKill                                int32               // 上一槽攻擊後尚待確認死亡的目標
@@ -1232,12 +1328,43 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 	if useSpell {
 		reach = 2
 	}
-	if dist > reach {
-		// 向目標走一步（南北優先，避免走進鄰人與 NPC 格）
+	// 施法距離 2 格但靜態地形無視線：伺服器 canSkillReachTarget 會回 msg 280，不送施法，改走一步靠近（相鄰永遠有視線）
+	losBlocked := useSpell && dist == 2 && !run.castLOS(c, px, py, tx, ty)
+	if losBlocked {
+		run.countPreflight(c, "cast_attack", "los_blocked", &run.losBlocked, &run.losBlockedWarmup,
+			fmt.Sprintf("目標 %d 無視線不施法：自身(%d,%d) 目標(%d,%d) 距離 %d，改走位", id, px, py, tx, ty, dist))
+	}
+	if dist > reach || losBlocked {
 		if !st.pace(ctx, &st.lastMove, time.Duration(pace.MoveStepMS)*time.Millisecond) {
 			return "move", false, nil
 		}
-		heading := headingToward(px, py, tx, ty)
+		// 步距冷卻等待後重讀自身與目標座標再規劃：怪物在冷卻期間移動時不以過期座標踩無效步
+		nx, ny, ok := c.objectPos(id)
+		if !ok {
+			st.targetID = 0
+			return "pve_idle", false, nil
+		}
+		tx, ty = nx, ny
+		px, py, _ = c.position()
+		if chebyshev(px, py, tx, ty) <= 1 {
+			// 已相鄰（怪走過來了）：本槽不走位，下一槽直接攻擊
+			return "move", false, nil
+		}
+		// 向目標走一步：縮短距離、不離出生點超過 chase radius、避開本格已回彈的朝向；有地形時只走靜態可通行且優先有視線的格
+		heading, ok := run.chaseHeading(c, st, px, py, tx, ty)
+		if !ok {
+			run.countPreflight(c, "move", "step_blocked", &run.stepBlocked, &run.stepBlockedWarmup,
+				fmt.Sprintf("目標 %d 沒有合法步：自身(%d,%d) 目標(%d,%d) 距離 %d 回彈遮罩 %08b", id, px, py, tx, ty, dist, st.reboundMask))
+			st.stepBlockedStreak++
+			if st.stepBlockedStreak >= chaseGiveUpStreak {
+				st.stepBlockedStreak = 0
+				run.avoidTarget(st, id)
+				st.targetID = 0
+				run.note(c, "move", "stale_target", fmt.Sprintf("目標 %d 連續 %d 槽無合法步，避開 %s", id, chaseGiveUpStreak, rejectAvoidDuration))
+			}
+			return "move", false, errNoAction
+		}
+		st.stepBlockedStreak = 0
 		mobs := run.pickObserver(c)
 		if mobs == nil {
 			return run.noObserver(c, st)
@@ -1248,23 +1375,40 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 		c.setOp("idle")
 		run.finishOp(c, "move", started, err)
 		run.afterMoveResult(c, st, err)
+		run.afterChaseMove(c, st, id, px, py, heading, err)
 		return "move", true, err
 	}
 
 	if useSpell {
+		prevCast := st.lastCast
 		if !st.pace(ctx, &st.lastCast, time.Duration(pace.CastIntervalMS)*time.Millisecond) {
 			return "cast_attack", false, nil
 		}
+		// 冷卻等待後重讀自身與目標座標：目標可能已移動／消失，不以過期座標送出會被拒的施法
+		nx, ny, ok := c.objectPos(id)
+		px, py, _ = c.position()
+		if !ok {
+			st.lastCast = prevCast
+			st.targetID = 0
+			return "pve_idle", false, nil
+		}
+		if nd := chebyshev(px, py, nx, ny); nd > reach || (nd == 2 && !run.castLOS(c, px, py, nx, ny)) {
+			if nd == 2 {
+				run.countPreflight(c, "cast_attack", "los_blocked", &run.losBlocked, &run.losBlockedWarmup,
+					fmt.Sprintf("冷卻後目標 %d 無視線不施法：自身(%d,%d) 目標(%d,%d)，下一槽走位", id, px, py, nx, ny))
+			}
+			st.lastCast = prevCast
+			return "cast_attack", false, nil
+		}
+		tx, ty = nx, ny
 		c.setOp("cast_attack")
 		started := time.Now()
 		err := run.opCastAttack(c, run.m.Skills.Attack, id, tx, ty)
 		c.setOp("idle")
 		if errors.Is(err, errRejected) {
-			// 多半是隔牆／距離的 LOS 拒絕：短暫避開該目標，改打其他可達目標或靠近再試
-			if st.avoidTargets == nil {
-				st.avoidTargets = map[int32]time.Time{}
-			}
-			st.avoidTargets[id] = time.Now().Add(rejectAvoidDuration)
+			// 伺服器明確拒絕（msg 280 LOS／距離）：短暫避開該目標，並留下含座標與本地 LOS 判定的診斷
+			run.avoidTarget(st, id)
+			run.noteCastRejected(c, id, px, py, tx, ty, err)
 		}
 		if errors.Is(err, errLowMana) {
 			run.markLowMana(c, st, "cast_attack", mp)
@@ -1772,7 +1916,9 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		SelfConfirmedHeals: run.selfConfirmedHeals.Load(), HealObserverConfirmed: run.healObserverConfirmed.Load(), HealBroadcastMissing: run.healBroadcastMissing.Load(),
 		HealBroadcastSuperseded: run.healBroadcastSuperseded.Load(),
 		Restocks:                run.restocks.Load(), RestockQty: run.restockQty.Load(), RestockPaid: run.restockPaid.Load(),
-		Rejected: run.rejected.Load(),
+		Rejected:            run.rejected.Load(),
+		LOSPreflightBlocked: run.losBlocked.Load(), LOSPreflightBlockedWarmup: run.losBlockedWarmup.Load(),
+		StepPreflightBlocked: run.stepBlocked.Load(), StepPreflightBlockedWarmup: run.stepBlockedWarmup.Load(),
 	}
 	run.metricsMu.Lock()
 	for name, m := range run.rejectedLag {

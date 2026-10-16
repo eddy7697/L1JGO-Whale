@@ -765,6 +765,13 @@ func (c *worldClient) setOp(op string) {
 }
 func (c *worldClient) op() string { return c.currentOp.Load().(string) }
 
+// currentMap 回傳 S_WORLD 同步的目前地圖。
+func (c *worldClient) currentMap() int16 {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.mapID
+}
+
 func (c *worldClient) position() (int32, int32, byte) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()

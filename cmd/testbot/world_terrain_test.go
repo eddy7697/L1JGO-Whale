@@ -1,0 +1,427 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/l1jgo/server/internal/net/packet"
+)
+
+// writeTerrainRoot 建立一個 runtime 根目錄：map_list.yaml 只有地圖 4（32000..32063），
+// 地形以 CSV 寫出；blocked 內的格寫 0（完全不可通行、無視線），其餘 31（可走可射）。
+func writeTerrainRoot(t *testing.T, blocked map[[2]int32]bool) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "data", "yaml"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "map"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yaml := "maps:\n  - {map_id: 4, name: terrain test, start_x: 32000, end_x: 32063, start_y: 32000, end_y: 32063}\n"
+	if err := os.WriteFile(filepath.Join(root, "data", "yaml", "map_list.yaml"), []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var sb strings.Builder
+	for y := int32(32000); y <= 32063; y++ {
+		cells := make([]string, 0, 64)
+		for x := int32(32000); x <= 32063; x++ {
+			if blocked[[2]int32{x, y}] {
+				cells = append(cells, "0")
+			} else {
+				cells = append(cells, "31")
+			}
+		}
+		sb.WriteString(strings.Join(cells, ","))
+		sb.WriteString("\n")
+	}
+	if err := os.WriteFile(filepath.Join(root, "map", "4.txt"), []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestWorldTerrainMissingMapFailsClosed(t *testing.T) {
+	m := exampleWorldManifest()
+	// 空 root：沒有 map_list.yaml
+	if _, err := loadWorldTerrain(t.TempDir(), m); err == nil {
+		t.Fatal("缺 map_list.yaml 必須失敗，不得靜默退回無地形")
+	}
+	// 有 yaml 但缺 map/4.txt（LoadMapData 會靜默略過該圖）→ 仍須失敗
+	root := writeTerrainRoot(t, nil)
+	if err := os.Remove(filepath.Join(root, "map", "4.txt")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := loadWorldTerrain(root, m)
+	if err == nil || !strings.Contains(err.Error(), "地形缺少地圖 4") {
+		t.Fatalf("缺 tile 檔應明確失敗: %v", err)
+	}
+	// manifest 用到 yaml 沒列的圖
+	root = writeTerrainRoot(t, nil)
+	m2 := exampleWorldManifest()
+	m2.Actors[1].MapID = 5
+	if _, err := loadWorldTerrain(root, m2); err == nil || !strings.Contains(err.Error(), "地形缺少地圖 5") {
+		t.Fatalf("manifest 引用未載入地圖應失敗: %v", err)
+	}
+	// 出生點在 tile 範圍外
+	m3 := exampleWorldManifest()
+	m3.Actors[0].X = 32100
+	if _, err := loadWorldTerrain(root, m3); err == nil || !strings.Contains(err.Error(), "不在地圖 4 的 tile 範圍") {
+		t.Fatalf("出生點超出 tile 範圍應失敗: %v", err)
+	}
+	// 未給 root：nil 地形、無錯（維持原行為）
+	if tr, err := loadWorldTerrain("", m); err != nil || tr != nil {
+		t.Fatalf("未給 root 應回 nil, nil: %v %v", tr, err)
+	}
+	if tr, err := loadWorldTerrain(root, m); err != nil || tr == nil {
+		t.Fatalf("完整地形應載入成功: %v", err)
+	}
+}
+
+func TestWorldTerrainTrueLOSBlock(t *testing.T) {
+	// 自身 (32020,32020)，目標 (32022,32020)，中間 (32021,32020) 為牆：伺服器 glanceCheck 會判無視線
+	root := writeTerrainRoot(t, map[[2]int32]bool{{32021, 32020}: true})
+	tr, err := loadWorldTerrain(root, exampleWorldManifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.hasLOS(4, 32020, 32020, 32022, 32020) {
+		t.Fatal("隔牆兩格應無視線")
+	}
+	if !tr.hasLOS(4, 32020, 32020, 32022, 32022) {
+		t.Fatal("無牆的對角兩格應有視線")
+	}
+	if !tr.hasLOS(4, 32020, 32020, 32021, 32021) {
+		t.Fatal("相鄰永遠有視線")
+	}
+	// 牆格不可走入，繞行格可走
+	if tr.canStep(4, 32020, 32020, 2) {
+		t.Fatal("朝牆走應不可通行")
+	}
+	if !tr.canStep(4, 32020, 32020, 3) {
+		t.Fatal("往東南繞行應可通行")
+	}
+}
+
+func TestWorldPickStepLegalDetourAndNoPath(t *testing.T) {
+	// 牆在正東，目標在東 2 格：直走不可通行，應選對角繞行（距離 2→1，相鄰即有視線）
+	root := writeTerrainRoot(t, map[[2]int32]bool{{32021, 32020}: true})
+	tr, err := loadWorldTerrain(root, exampleWorldManifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := stepPlan{mapID: 4, px: 32020, py: 32020, tx: 32022, ty: 32020, homeX: 32020, homeY: 32020, maxFromHom: pveChaseRadius, wantLOS: true, terrain: tr}
+	h, ok := pickStep(plan)
+	if !ok || (h != 1 && h != 3) {
+		t.Fatalf("應選東北／東南繞行一步，得 %d ok=%v", h, ok)
+	}
+	// 無地形：直走（headingToward），不再盲目重送已回彈的朝向
+	plain := plan
+	plain.terrain = nil
+	if h, ok := pickStep(plain); !ok || h != 2 {
+		t.Fatalf("無地形應直走東，得 %d ok=%v", h, ok)
+	}
+	plain.avoidMask = 1 << 2
+	if h, ok := pickStep(plain); !ok || h == 2 {
+		t.Fatalf("回彈遮罩後不得重送東，得 %d ok=%v", h, ok)
+	}
+	// 三面牆：東、東北、東南都不可走 → 沒有能縮短距離的合法步 → idle
+	root = writeTerrainRoot(t, map[[2]int32]bool{{32021, 32020}: true, {32021, 32019}: true, {32021, 32021}: true})
+	tr, err = loadWorldTerrain(root, exampleWorldManifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.terrain = tr
+	if h, ok := pickStep(plan); ok {
+		t.Fatalf("無路時不得送出步伐，得 %d", h)
+	}
+	// 出生點半徑：目標在半徑外，步後會超過 radius 的方向不可選
+	far := stepPlan{mapID: 4, px: 32024, py: 32020, tx: 32030, ty: 32020, homeX: 32020, homeY: 32020, maxFromHom: pveChaseRadius, wantLOS: true}
+	if h, ok := pickStep(far); ok {
+		t.Fatalf("超出出生點半徑的步不可選，得 %d", h)
+	}
+}
+
+// pveTestRun 建立 PvE actor（有 observer）與地形，怪物以 S_PUT_OBJECT 餵入可見物件。
+func pveTestRun(t *testing.T, root string) (*worldRun, *worldClient, *worldClient, *actorState) {
+	t.Helper()
+	m := exampleWorldManifest()
+	m.Skills.Attack = 10 // 正式 manifest 的攻擊技能（範例未填）
+	tr, err := loadWorldTerrain(root, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &worldRun{cfg: &loadConfig{OpTimeout: 300 * time.Millisecond}, m: m, events: newEventLog(50), sched: map[string]*schedStats{}, schedWarmup: map[string]*schedStats{}, actorAchieved: map[int]int64{},
+		metrics: map[string]*opMetrics{}, lag: map[string]*opMetrics{}, group: map[string]*opMetrics{}, rejectedLag: map[string]*opMetrics{}, detail: newDetailStats(),
+		neutralByOp: map[string]*neutralCounts{}, neutralWarmupByOp: map[string]*neutralCounts{}, terrain: tr}
+	run.measure = time.Now().Add(-time.Minute)
+	c := newPipedWorldClient(t, run, &m.Actors[0])
+	obs := newPipedWorldClient(t, run, &m.Actors[1])
+	obs.charID = 1002
+	run.clients = []*worldClient{c, obs}
+	c.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(800); w.WriteD(800) })
+	c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(100); w.WriteD(500) })
+	time.Sleep(20 * time.Millisecond)
+	// 藥水充足：不觸發補給分支
+	c.mu.Lock()
+	c.inv[20] = &invStack{ObjectID: 20, ItemID: m.Items.HealPotion, Name: "治癒藥水", Count: 60}
+	c.mu.Unlock()
+	st := run.newActorState(c)
+	return run, c, obs, st
+}
+
+func contextWithTimeout(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func putMob(c *worldClient, id, x, y int32) {
+	c.mu.Lock()
+	c.objects[id] = seenObject{X: x, Y: y, Gfx: 56, Name: "$59"}
+	c.mu.Unlock()
+}
+
+func TestWorldPveLOSBlockedCastBecomesDetourStep(t *testing.T) {
+	// 牆在 (32021,32020)：怪在東 2 格，施法會被伺服器 msg 280 拒絕 → 預檢擋下，改走一步繞行
+	root := writeTerrainRoot(t, map[[2]int32]bool{{32021, 32020}: true})
+	run, c, obs, st := pveTestRun(t, root)
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32022, 32020)
+	st.lastMove = time.Now().Add(-time.Hour)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		// observer 收到移動廣播（任一方向皆接受）
+		obs.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(32020); w.WriteH(32020); w.WriteC(3) })
+	}()
+	op, executed, err := run.pveStep(contextWithTimeout(t), c, st)
+	if op != "move" || !executed || err != nil {
+		t.Fatalf("無視線時應改走位而非施法: op=%s executed=%v err=%v", op, executed, err)
+	}
+	if run.losBlocked.Load() != 1 || run.stepBlocked.Load() != 0 {
+		t.Fatalf("應記一次 LOS 預檢擋下: los=%d step=%d", run.losBlocked.Load(), run.stepBlocked.Load())
+	}
+	px, py, h := c.position()
+	if (h != 1 && h != 3) || px != 32021 {
+		t.Fatalf("應以合法繞行朝向走一步: (%d,%d) heading %d", px, py, h)
+	}
+	if c.sentTotal.Load() == 0 {
+		t.Fatal("應有送出移動封包")
+	}
+	evs, _ := run.events.snapshot()
+	var seen bool
+	for _, e := range evs {
+		if e.Kind == "los_blocked" && e.Phase == "measured" && strings.Contains(e.Detail, "目標 555") {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Fatalf("應留下含座標的 los_blocked 事件: %+v", evs)
+	}
+}
+
+func TestWorldPveNoLegalStepIsIdleNotAttempt(t *testing.T) {
+	// 東、東北、東南皆為牆：無法靠近 2 格外的怪 → idle（errNoAction），不送任何封包；連續 3 槽後避開該目標
+	root := writeTerrainRoot(t, map[[2]int32]bool{{32021, 32020}: true, {32021, 32019}: true, {32021, 32021}: true})
+	run, c, obs, st := pveTestRun(t, root)
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32022, 32020)
+	ctx := contextWithTimeout(t)
+	for i := 0; i < 3; i++ {
+		st.lastMove = time.Now().Add(-time.Hour)
+		op, executed, err := run.pveStep(ctx, c, st)
+		if op != "move" || executed || !errors.Is(err, errNoAction) {
+			t.Fatalf("第 %d 槽無合法步應 idle: op=%s executed=%v err=%v", i, op, executed, err)
+		}
+	}
+	if c.sentTotal.Load() != 0 {
+		t.Fatal("無合法步不得送出封包")
+	}
+	if run.losBlocked.Load() != 3 || run.stepBlocked.Load() != 3 {
+		t.Fatalf("應記 3 次 LOS 預檢與 3 次無合法步: los=%d step=%d", run.losBlocked.Load(), run.stepBlocked.Load())
+	}
+	if st.targetID != 0 || st.avoidTargets[555].IsZero() {
+		t.Fatalf("連續 3 槽無合法步應避開目標: target=%d avoid=%v", st.targetID, st.avoidTargets)
+	}
+	// 無怪可打：pve_idle
+	if op, executed, _ := run.pveStep(ctx, c, st); op != "pve_idle" || executed {
+		t.Fatalf("避開後無其他目標應 pve_idle: %s %v", op, executed)
+	}
+}
+
+func TestWorldPveReboundNotRetriedBlindly(t *testing.T) {
+	// 無地形（伺服器裁決）：怪在東 4 格，第一步朝東被回彈（S_PUT_OBJECT 自身原座標）→ 下一槽不得再送東
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32024, 32020)
+	ctx := contextWithTimeout(t)
+	rebound := func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opPutObject, func(w *packet.Writer) {
+			w.WriteH(32020)
+			w.WriteH(32020)
+			w.WriteD(1001)
+			w.WriteH(0)
+			w.WriteC(0)
+			w.WriteC(2)
+			w.WriteH(0)
+			w.WriteH(0)
+			w.WriteD(0)
+			w.WriteS("t")
+		})
+	}
+	st.lastMove = time.Now().Add(-time.Hour)
+	go rebound()
+	op, executed, err := run.pveStep(ctx, c, st)
+	if op != "move" || !executed || !errors.Is(err, errMoveRejected) {
+		t.Fatalf("第一步應被回彈且如實計 rejected: %s %v %v", op, executed, err)
+	}
+	if st.reboundMask != 1<<2 || st.reboundStreak != 1 {
+		t.Fatalf("回彈後應遮罩朝東: mask=%08b streak=%d", st.reboundMask, st.reboundStreak)
+	}
+	if run.rejected.Load() != 1 {
+		t.Fatalf("回彈仍須計 rejected: %d", run.rejected.Load())
+	}
+	// 第二槽：應改送非東的朝向（東北／東南），observer 確認
+	st.lastMove = time.Now().Add(-time.Hour)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		obs.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(32020); w.WriteH(32020); w.WriteC(1) })
+	}()
+	op, executed, err = run.pveStep(ctx, c, st)
+	if op != "move" || !executed || err != nil {
+		t.Fatalf("第二步應改朝向成功: %s %v %v", op, executed, err)
+	}
+	if _, _, h := c.position(); h == 2 {
+		t.Fatal("回彈後不得盲目重送同一朝向")
+	}
+	if st.reboundMask != 0 || st.reboundStreak != 0 {
+		t.Fatalf("成功一步後應清空回彈狀態: mask=%08b streak=%d", st.reboundMask, st.reboundStreak)
+	}
+	// 連續 3 次回彈 → 避開目標
+	c.setPosition(32020, 32020, 2)
+	for i := 0; i < 3; i++ {
+		st.lastMove = time.Now().Add(-time.Hour)
+		go rebound()
+		if _, _, err := run.pveStep(ctx, c, st); !errors.Is(err, errMoveRejected) {
+			t.Fatalf("第 %d 次回彈: %v", i, err)
+		}
+	}
+	if st.targetID != 0 || st.avoidTargets[555].IsZero() {
+		t.Fatalf("連續 3 次回彈應避開目標: target=%d", st.targetID)
+	}
+	if run.rejected.Load() != 4 {
+		t.Fatalf("每次回彈都如實計 rejected: %d", run.rejected.Load())
+	}
+}
+
+func TestWorldPveTargetMovedAfterCooldownIsNotCast(t *testing.T) {
+	// 冷卻等待期間目標從 2 格（有視線）移到 3 格：重讀座標後不施法、不計 attempt，lastCast 不被消耗
+	run, c, obs, st := pveTestRun(t, writeTerrainRoot(t, nil))
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32022, 32020)
+	st.lastCast = time.Now().Add(-time.Duration(run.m.Pace.CastIntervalMS)*time.Millisecond + 80*time.Millisecond)
+	before := st.lastCast
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		c.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(555); w.WriteH(32022); w.WriteH(32020); w.WriteC(2) }) // 起點＋朝東 → (32023,32020)
+	}()
+	op, executed, err := run.pveStep(contextWithTimeout(t), c, st)
+	if op != "cast_attack" || executed || err != nil {
+		t.Fatalf("目標移出施法距離後不得施法: %s %v %v", op, executed, err)
+	}
+	if c.sentTotal.Load() != 0 {
+		t.Fatal("不得送出施法封包")
+	}
+	if !st.lastCast.Equal(before) {
+		t.Fatal("未施法時不應消耗施法冷卻")
+	}
+	// 冷卻期間目標移到隔牆的 2 格：同樣擋下並計 LOS 預檢
+	run2, c2, obs2, st2 := pveTestRun(t, writeTerrainRoot(t, map[[2]int32]bool{{32021, 32020}: true}))
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	putMob(c2, 555, 32021, 32021) // 原本相鄰
+	st2.lastCast = time.Now().Add(-time.Duration(run2.m.Pace.CastIntervalMS)*time.Millisecond + 80*time.Millisecond)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		c2.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(555); w.WriteH(32021); w.WriteH(32021); w.WriteC(1) }) // 起點＋東北 → (32022,32020)
+	}()
+	op, executed, _ = run2.pveStep(contextWithTimeout(t), c2, st2)
+	if op != "cast_attack" || executed || c2.sentTotal.Load() != 0 || run2.losBlocked.Load() != 1 {
+		t.Fatalf("冷卻後隔牆目標不得施法且應計 LOS 預檢: %s %v sent=%d los=%d", op, executed, c2.sentTotal.Load(), run2.losBlocked.Load())
+	}
+}
+
+func TestWorldPveCastRejectedLeavesCoordinateDiagnostic(t *testing.T) {
+	// 地形說有視線但伺服器仍回 msg 280：如實計 rejected、避開目標並留下含座標與本地 LOS 的診斷
+	run, c, obs, st := pveTestRun(t, writeTerrainRoot(t, nil))
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32022, 32020)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opMessageCode, func(w *packet.Writer) { w.WriteH(msgCastFailWorld); w.WriteC(0) })
+	}()
+	op, executed, err := run.pveStep(contextWithTimeout(t), c, st)
+	if op != "cast_attack" || !executed || !errors.Is(err, errRejected) {
+		t.Fatalf("伺服器拒絕應如實計 rejected: %s %v %v", op, executed, err)
+	}
+	if run.rejected.Load() != 1 || st.avoidTargets[555].IsZero() {
+		t.Fatal("拒絕應計 rejected 並避開目標")
+	}
+	evs, _ := run.events.snapshot()
+	var detail string
+	for _, e := range evs {
+		if e.Kind == "rejected_detail" {
+			detail = e.Detail
+		}
+	}
+	if !strings.Contains(detail, "自身(32020,32020) 目標(32022,32020)") || !strings.Contains(detail, "本地LOS=true") {
+		t.Fatalf("應留下座標與本地 LOS 診斷: %q (%d events)", detail, len(evs))
+	}
+}
+
+func TestWorldPveChaseRereadsTargetAfterMoveCooldown(t *testing.T) {
+	// 冷卻開始時怪在東 4 格；等待期間怪移到北 3 格 → 重讀後朝北走，而非照舊朝東
+	run, c, obs, st := pveTestRun(t, writeTerrainRoot(t, nil))
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32024, 32020)
+	st.lastMove = time.Now().Add(-time.Duration(run.m.Pace.MoveStepMS)*time.Millisecond + 80*time.Millisecond)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		c.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(555); w.WriteH(32020); w.WriteH(32018); w.WriteC(0) }) // → (32020,32017)
+		time.Sleep(120 * time.Millisecond)
+		obs.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(32020); w.WriteH(32020); w.WriteC(0) })
+	}()
+	op, executed, err := run.pveStep(contextWithTimeout(t), c, st)
+	if op != "move" || !executed || err != nil {
+		t.Fatalf("應以新座標走一步: %s %v %v", op, executed, err)
+	}
+	if px, py, h := c.position(); h != 0 || px != 32020 || py != 32019 {
+		t.Fatalf("冷卻後應朝北（新目標位置）而非舊的東: (%d,%d) heading %d", px, py, h)
+	}
+	// 冷卻期間怪走到相鄰：不走位、不送封包
+	run2, c2, obs2, st2 := pveTestRun(t, "")
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	putMob(c2, 555, 32024, 32020)
+	st2.lastMove = time.Now().Add(-time.Duration(run2.m.Pace.MoveStepMS)*time.Millisecond + 80*time.Millisecond)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		c2.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(555); w.WriteH(32022); w.WriteH(32020); w.WriteC(6) }) // → (32021,32020)
+	}()
+	op, executed, err = run2.pveStep(contextWithTimeout(t), c2, st2)
+	if op != "move" || executed || err != nil || c2.sentTotal.Load() != 0 {
+		t.Fatalf("怪已相鄰時不應踩無效步: %s %v %v sent=%d", op, executed, err, c2.sentTotal.Load())
+	}
+}

@@ -68,6 +68,12 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
 - manifest 欄位與預設值見 `world_manifest.go`（`exampleWorldManifest`）。actor 的 `observer_index` 負責收移動／施法／聊天廣播；
   trade／social 需 `partner_index`；npc／warehouse 需 `shop_npc`／`warehouse_npc`；move 可用 `bookmark_out`／`bookmark_home` 做書籤傳送。
 - 每連線單一 dispatcher goroutine 收包：先更新狀態、再分發給所有 `expect` 的等待者，observer 與 actor 不競爭讀取。
+- `-world-map-root <runtime 根目錄>`（含 `data/yaml/map_list.yaml` 與 `map/`）：PvE 施法前以伺服器同一套地形資料做靜態 LOS 預檢
+  （`HasLineOfSight`），無視線不送施法改走位；追怪步只選 `IsPassable` 且步後不離出生點超過 4 格的朝向，並優先有視線的格；
+  本格已回彈的朝向不盲目重送，對同一目標連續 3 次回彈／無合法步即避開 20 秒。預檢擋下的動作不送請求、不計 attempt／success，
+  分別記 `los_preflight_blocked`／`step_preflight_blocked`（另列暖機數）。伺服器仍拒絕的施法照舊計 rejected 並留 `rejected_detail`
+  （座標＋本地 LOS）。有給 root 但 manifest 用到的任何地圖缺 yaml 或 tile 檔、出生點不在 tile 範圍 → 啟動即失敗（不靜默退回）。
+  未給 root 時由伺服器裁決（原行為），但出生點半徑與回彈遮罩規則仍生效。
 - 排程：`scheduled_at` 時間軸獨立於操作完成時間；前一操作過長時略過槽位而不追趕，報告 `schedule.<role>` 的 offered／achieved／missed／idle 與 `lag.<op>`。
 - 節奏：移動 ≥ 200ms、近戰 ≥ 1300ms、施法 ≥ 1500ms、藥水 ≥ 1000ms，每連線 ≤ 20 pps（`pace`）。MP 不足記 `resource` 事件並改近戰 30 秒。
 - 資產：所有背包變動（含 warmup、掉落、消耗、商店、手續費）寫入 `<json>.events.ndjson`，報告含 `asset_aggregates`、`asset_checks`、每位 actor 的 `holdings`（背包與倉庫）。
