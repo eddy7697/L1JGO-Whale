@@ -602,8 +602,8 @@ func (run *worldRun) opCastAttack(c *worldClient, skillID, targetID, tx, ty int3
 	defer c.cancel(tw)
 	sendDiag := c.targetDiag(targetID)
 	_, _, _, presentAtSend := c.objectInfo(targetID)
-	manaTrack := newManaDropTracker(mpBefore)
-	mana := c.expect(manaTrack.pred)
+	// 目前 MP 與等待者登記在同一臨界區：快照到登記之間若已套用回魔，追蹤器從回魔後的值起算
+	manaTrack, mana := c.expectManaDrop()
 	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
 	action := c.expect(predAttackBy(c.charID, targetID, 18))
 	if err := c.sendUseSpell(skillID, targetID, tx, ty); err != nil {
@@ -709,8 +709,7 @@ func (run *worldRun) opCastHeal(c, obs *worldClient, skillID int32) error {
 	// 送出前都先終止上一次尚未完成者（記 superseded），避免舊 waiter 被這次的 S_ACTION 命中而假 confirmed。
 	run.supersedeHealTrack(c)
 	observerNear := run.observerInRange(c, obs)
-	manaTrack := newManaDropTracker(mpBefore)
-	mana := c.expect(manaTrack.pred)
+	manaTrack, mana := c.expectManaDrop()
 	fail := c.expect(predMessage(msgNotEnoughMPWorld, msgCastFailWorld, msgOverweightCast))
 	self := c.expect(predEffectOn(c.charID))
 	var seen *pktWaiter

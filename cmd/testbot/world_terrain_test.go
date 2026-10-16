@@ -2006,3 +2006,46 @@ func TestWorldResolveNpcPinnedObjectIDNeverFallsBack(t *testing.T) {
 		t.Fatalf("object_id 省略時走原精確座標路徑: %d %v", id, err)
 	}
 }
+
+// 回魔在「vitals 快照之後、等待者登記之前」已被 dispatcher 套用：追蹤器必須以登記當下的 MP 起算，
+// 否則 108 已套用、追蹤器仍從 100 起算，後來的 105 又會漏判。攻擊／治療共用 expectManaDrop。
+func TestWorldManaTrackerStartsFromMPAtRegistration(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	// 直接驗證臨界區語意：回魔 108 套用後登記，before=108，105 即為下降
+	c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(108); w.WriteD(500) })
+	waitCond(t, "108 套用", func() bool { _, _, mp, _ := c.vitals(); return mp == 108 })
+	tr, w := c.expectManaDrop()
+	if tr.before != 108 {
+		t.Fatalf("追蹤器應以登記當下 MP 起算: %d", tr.before)
+	}
+	c.cancel(w)
+	if !tr.pred(buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(105); w.WriteD(500) })) {
+		t.Fatal("108 之後的 105 是扣魔")
+	}
+	// 端對端（攻擊）：回魔先套用，施法只看到 105 ＋ 動作 → 成功
+	putMob(c, 555, 32022, 32020)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(105); w.WriteD(500) })
+		c.packets <- buildRaw(opWorldAttack, func(w *packet.Writer) { w.WriteC(18); w.WriteD(c.charID); w.WriteD(555); w.WriteH(1) })
+	}()
+	if err := run.opCastAttack(c, 10, 555, 32022, 32020); err != nil {
+		t.Fatalf("回魔先套用後的扣魔應受理: %v", err)
+	}
+	// 端對端（治療）：同上
+	run2, c2, obs2, _ := pveTestRun(t, "")
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	c2.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(108); w.WriteD(500) })
+	waitCond(t, "108 套用", func() bool { _, _, mp, _ := c2.vitals(); return mp == 108 })
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c2.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(105); w.WriteD(500) })
+		c2.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(c2.charID); w.WriteH(744) })
+	}()
+	if err := run2.opCastHeal(c2, nil, 11); err != nil {
+		t.Fatalf("治療：回魔先套用後的扣魔應受理: %v", err)
+	}
+}

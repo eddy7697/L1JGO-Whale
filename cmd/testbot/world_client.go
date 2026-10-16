@@ -801,13 +801,28 @@ func (c *worldClient) failAllWaiters() {
 
 // expect 註冊一次性等待；必須在送出請求前呼叫，避免回應先到而漏接。
 func (c *worldClient) expect(pred func(*ReceivedPacket) bool) *pktWaiter {
-	w := &pktWaiter{pred: pred, ch: make(chan *ReceivedPacket, 1)}
 	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.expectLocked(pred)
+}
+
+// expectLocked 登記等待者；呼叫端必須已持有 stateMu（dispatcher 在同一把鎖下套用狀態並比對等待者，
+// 所以在此臨界區讀到的狀態與等待者開始生效的時點一致）。
+func (c *worldClient) expectLocked(pred func(*ReceivedPacket) bool) *pktWaiter {
+	w := &pktWaiter{pred: pred, ch: make(chan *ReceivedPacket, 1)}
 	c.nextWait++
 	w.id = c.nextWait
 	c.waiters[w.id] = w
-	c.stateMu.Unlock()
 	return w
+}
+
+// expectManaDrop 在同一個 stateMu 臨界區讀取目前 MP 並登記有序下降追蹤器：
+// 若回魔已由 dispatcher 套用到 c.mp 但等待者尚未登記，追蹤器仍會從套用後的值起算，之後的扣魔不會漏判。
+func (c *worldClient) expectManaDrop() (*manaDropTracker, *pktWaiter) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	t := newManaDropTracker(c.mp)
+	return t, c.expectLocked(t.pred)
 }
 
 // cancel 移除尚未命中的等待。
