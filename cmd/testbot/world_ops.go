@@ -305,8 +305,10 @@ func (d *ownDropTracker) pred(rp *ReceivedPacket) bool {
 			d.armed.Store(true)
 		}
 	case opRemoveItem:
-		if rp.NewReader().ReadD() == d.stackObjID {
-			d.armed.Store(true) // 整疊丟光時伺服器改送移除
+		// 只有本次丟出後預期數量為 0 時，整疊移除才是本次丟棄的證據；
+		// 丟 1 瓶卻整疊消失（expectCount>0）不是正常路徑，不得當成扣 1 證據去匹配地面物。
+		if d.expectCount == 0 && rp.NewReader().ReadD() == d.stackObjID {
+			d.armed.Store(true)
 		}
 	case opPutObject:
 		if !d.armed.Load() {
@@ -967,17 +969,34 @@ func (run *worldRun) opTeleport(c *worldClient, bookmarkID int32, expect *worldL
 }
 
 // opChat 一般聊天：observer 收到 S_SAY 且 sender 為自己、含唯一序號。
+// predTradeAskReply：伺服器對 C_ASK_XCHG 的兩種拒絕回覆（S_MESSAGE type 9）：
+// 「找不到交易對象。」（findFaceToFace 為 nil）與「<名字> 正在進行交易中。」（對方 TradePartnerID 過期）。
+// 只比對這兩條，避免先到的無關 global／system chat 搶走一次性等待者而讓真正的拒絕訊息遺失。
+func predTradeAskReply() func(*ReceivedPacket) bool {
+	return func(rp *ReceivedPacket) bool {
+		if rp.Opcode() != opGlobalChat {
+			return false
+		}
+		r := rp.NewReader()
+		if r.ReadC() != 9 {
+			return false
+		}
+		text := r.ReadS()
+		return strings.Contains(text, "找不到交易對象") || strings.Contains(text, "正在進行交易中")
+	}
+}
+
 // tradeAskDiag 在等待 YN 逾時時組診斷（逾時本身不改判）：
 //   - init 是否收到伺服器回覆（「找不到交易對象」→ 幾何；「正在進行交易中」→ 對方狀態過期）；
 //   - resp 是否收到別人的 252（有人在搶對方）；
 //   - 掃 run.clients 的邀請小環，列出本次 ASK 之後收到來自 init.charName 的 252 的實際 recipient；
 //   - 雙方對 init 格與 partner 格的物件觀測（疊格第三者）與雙方自認座標／朝向／地圖／死亡／連線。
 func (run *worldRun) tradeAskDiag(init, resp *worldClient, since time.Time, askReply, otherAsk *pktWaiter) string {
-	reply := "無伺服器回覆"
+	reply := "未捕捉交易拒絕訊息"
 	if rp := init.fired(askReply); rp != nil {
 		r := rp.NewReader()
 		_ = r.ReadC()
-		reply = "init 收到回覆「" + r.ReadS() + "」"
+		reply = "init 收到交易拒絕「" + r.ReadS() + "」"
 	}
 	other := ""
 	if rp := resp.fired(otherAsk); rp != nil {
@@ -1418,7 +1437,7 @@ func (run *worldRun) opTrade(init, resp *worldClient) error {
 	}))
 	// 逾時診斷用等待者（不影響成功判據）：init 收到的伺服器回覆（找不到對象／對方交易中）、
 	// resp 收到的「別人」的交易邀請。用等待者而非 recent 環：熱點下 32 格環在 5 秒內必然轉掉。
-	askReply := track(init, init.expect(predOpcode(opGlobalChat)))
+	askReply := track(init, init.expect(predTradeAskReply()))
 	otherAsk := track(resp, resp.expect(func(rp *ReceivedPacket) bool {
 		if rp.Opcode() != opYesNo {
 			return false

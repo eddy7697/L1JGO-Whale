@@ -1061,8 +1061,11 @@ func TestWorldTradeAskTimeoutDiagnosticsNameRecipientReplyAndStacking(t *testing
 	init.mu.Unlock()
 	go func() {
 		time.Sleep(40 * time.Millisecond)
-		// 本次 ASK 之後：YN 實際發給了第三者 C；init 收到伺服器回覆；之後 100 個無關封包把 recent 環轉掉
+		// 本次 ASK 之後：YN 實際發給了第三者 C；init 先收到一則無關 global chat（不得搶走等待者），
+		// 再收到真正的交易拒絕回覆；之後 100 個無關封包把 recent 環轉掉
 		third.packets <- yesNoPacket(252, "A")
+		init.packets <- globalChatPacket("系統公告：無關訊息")
+		init.packets <- buildRaw(opGlobalChat, func(w *packet.Writer) { w.WriteC(2); w.WriteS("找不到交易對象。") }) // type 不是 9 也不算
 		init.packets <- globalChatPacket("找不到交易對象。")
 		for i := 0; i < 100; i++ {
 			init.packets <- buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(500); w.WriteD(500) })
@@ -1092,8 +1095,31 @@ func TestWorldTradeAskTimeoutDiagnosticsNameRecipientReplyAndStacking(t *testing
 	defer close(resp2.packets)
 	defer close(third2.packets)
 	err = run2.opTrade(init2, resp2)
-	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "無伺服器回覆") || !strings.Contains(err.Error(), "本次 ASK 後無任何 client 收到 init 的 252") {
-		t.Fatalf("靜默逾時應標明無回覆、無 recipient: %v", err)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "未捕捉交易拒絕訊息") || !strings.Contains(err.Error(), "本次 ASK 後無任何 client 收到 init 的 252") {
+		t.Fatalf("靜默逾時應標明未捕捉拒絕訊息、無 recipient: %v", err)
+	}
+	// 另一種拒絕回覆（對方交易中）也要被捕捉
+	run3, init3, resp3, third3 := tradeTestRun(t)
+	defer close(init3.packets)
+	defer close(resp3.packets)
+	defer close(third3.packets)
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		init3.packets <- globalChatPacket("B 正在進行交易中。")
+	}()
+	err = run3.opTrade(init3, resp3)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "init 收到交易拒絕「B 正在進行交易中。」") {
+		t.Fatalf("對方交易中的回覆應被捕捉: %v", err)
+	}
+}
+
+func TestWorldTradeAskReplyPredicateMatchesOnlyTradeRejections(t *testing.T) {
+	pred := predTradeAskReply()
+	if !pred(globalChatPacket("找不到交易對象。")) || !pred(globalChatPacket("B 正在進行交易中。")) {
+		t.Fatal("兩種交易拒絕回覆都應命中")
+	}
+	if pred(globalChatPacket("系統公告")) || pred(buildRaw(opGlobalChat, func(w *packet.Writer) { w.WriteC(2); w.WriteS("找不到交易對象。") })) || pred(sayPacket(1, "找不到交易對象。")) {
+		t.Fatal("無關 global chat、非 type 9、非 S_MESSAGE 不得命中")
 	}
 }
 
@@ -1157,5 +1183,44 @@ func TestWorldChatTimeoutDiagnosticsReportSelfEcho(t *testing.T) {
 	}
 	if waiterCount(c) != 0 || waiterCount(obs) != 0 {
 		t.Fatalf("成功後不得留下等待者: c=%d obs=%d", waiterCount(c), waiterCount(obs))
+	}
+}
+
+func TestWorldDropPickupWholeStackRemovalIsNotDecrementEvidence(t *testing.T) {
+	// 丟 1 瓶（stack 60 → 預期 59）卻收到整疊移除：不是本次丟棄的證據，之後的同格地面物不得匹配 → 逾時、不送 pickup
+	run, c := dropPickupTestRun(t)
+	defer close(c.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opRemoveItem, func(w *packet.Writer) { w.WriteD(20) })
+		c.packets <- groundItemPacket(9002, 32020, 32020, "治癒藥水")
+	}()
+	sentBefore := c.sentTotal.Load()
+	err := run.opDropPickup(c)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "尚未收到自身 stack 扣除證據") {
+		t.Fatalf("整疊消失不得當成扣 1 證據: %v", err)
+	}
+	if c.sentTotal.Load()-sentBefore != 1 {
+		t.Fatalf("不得送出 pickup: sent=%d", c.sentTotal.Load()-sentBefore)
+	}
+	// 狀態機層面：expectCount==0 時整疊移除才是證據
+	d := &ownDropTracker{stackObjID: 20, expectCount: 0, selfID: 1001, name: "治癒藥水", x: 32020, y: 32020}
+	if d.pred(buildRaw(opRemoveItem, func(w *packet.Writer) { w.WriteD(20) })) {
+		t.Fatal("移除封包本身不是地面物，不應回 true")
+	}
+	if !d.armed.Load() || !d.pred(groundItemPacket(9001, 32020, 32020, "治癒藥水")) {
+		t.Fatal("預期扣完時整疊移除應 arm，之後腳下地面物應匹配")
+	}
+	d2 := &ownDropTracker{stackObjID: 20, expectCount: 59, selfID: 1001, name: "治癒藥水", x: 32020, y: 32020}
+	d2.pred(buildRaw(opRemoveItem, func(w *packet.Writer) { w.WriteD(20) }))
+	if d2.armed.Load() || d2.pred(groundItemPacket(9001, 32020, 32020, "治癒藥水")) {
+		t.Fatal("預期 59 瓶時整疊移除不得 arm")
+	}
+	d2.pred(itemCountPacket(20, 59, "治癒藥水 (59)"))
+	if !d2.armed.Load() {
+		t.Fatal("正常的 60→59 count update 仍應 arm")
+	}
+	if !d2.pred(groundItemPacket(9001, 32020, 32020, "治癒藥水")) {
+		t.Fatal("arm 後腳下地面物應匹配")
 	}
 }
