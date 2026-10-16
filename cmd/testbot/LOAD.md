@@ -77,7 +77,10 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
   未給 root 時由伺服器裁決（原行為），但 observer 範圍與回彈遮罩規則仍生效。
 - social 送出前合法檢查：chat 需同圖、存活、連線中且 ≤15 格的真實旁觀者（固定 observer 或其他同圖 bot），party 只認固定 partner
   且須同圖、存活、連線中、≤7 格（伺服器 952 規則）；不成立就 pre-send idle（記 `social_preflight_blocked`、事件 `no_observer`／`partner_unavailable`），
-  cycle 照常推進；送出後的錯誤仍照原規則計。
+  cycle 照常推進；送出後的錯誤仍照原規則計。交易同理：C_ASK_XCHG 不帶目標，伺服器 `findFaceToFace` 依 AOI 順序取 init 面前格第一個
+  朝向相反的玩家（與 Java 相同，不改伺服器），partner 格若疊著另一個 bot（以 init 視野中其他 bot 的 charID 為證據）邀請可能送到第三者；
+  送出前就 pre-send idle（事件 `partner_tile_shared`，同計 `social_preflight_blocked`），不送封包。非 bot 玩家或視野未同步的疊格無法事前判定，
+  送出後的 YN 逾時仍是真逾時，`tradeAskDiag` 列出實際 recipient 與兩格物件。
 - 等待中的狀態證據（不延長 5 秒、不以「MP 已扣」或「事後找不到目標」當成功或中立）：移動等待每 50ms 核對，自身死亡 → interrupted，
   旁觀者死亡／換圖／離開 15 格／斷線 → `observer_lost`（座標標為不可信並回家同步；與 interrupted 合併受 1% 門檻）；旁觀者仍合格而廣播沒來才是真逾時。
   攻擊／施法等待：自身死亡 → interrupted；目標 S_ACTION 8／屍體姿態或 S_REMOVE_OBJECT／換圖消失 → `target_lost`（伺服器對這些情況在扣 MP 後靜默返回）；
@@ -106,4 +109,7 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
 go run ./cmd/testbot -load -scenario world -world-manifest bin/world-100.json -warmup 5m -duration 20m -json out/world-100.json
 ```
 
-攻擊施法的成功證據為 MP 扣除與 S_ATTACK action 18 的 caster／target 同時符合自身及本次目標。目標 S_EFFECT 不含 caster，不能單獨作為完成證據；此 world fixture 使用技能 10（寒冷戰慄）的單目標主攻擊封包。
+攻擊施法的成功證據為 MP 扣除與 S_ATTACK action 18 的 caster／target 同時符合自身及本次目標。MP 扣除以「有序下降」判定：每個 S_MANA_POINT
+與前一個觀測值比較，向下跳變才算扣魔；伺服器對自然回魔也送 S_MANA_POINT，且全服回魔在同一 tick（`regen.go` tickCount%80，每 16 秒）成批送出，
+若回魔落在送出前快照與伺服器扣魔之間（客戶端看到 before+N、before+N−M），舊的「低於送出前快照」判法會永遠不受理而假逾時。
+MP 下降不能替代動作證據；第一階段逾時診斷附有界 MP 序列（送出前快照與每個 S_MANA_POINT 的值／相對毫秒）。治療共用同一規則。目標 S_EFFECT 不含 caster，不能單獨作為完成證據；此 world fixture 使用技能 10（寒冷戰慄）的單目標主攻擊封包。

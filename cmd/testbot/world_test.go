@@ -456,11 +456,35 @@ func TestWorldItemIndexDisambiguatesByBlessOnly(t *testing.T) {
 }
 
 func TestWorldPredManaBelowAndStatusParse(t *testing.T) {
-	if !predManaBelow(100)(buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(90); w.WriteD(500) })) {
+	mana := func(mp int32) *ReceivedPacket {
+		return buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(mp); w.WriteD(500) })
+	}
+	if !newManaDropTracker(100).pred(mana(90)) {
 		t.Fatal("MP 減少應命中")
 	}
-	if predManaBelow(100)(buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(110); w.WriteD(500) })) {
+	if newManaDropTracker(100).pred(mana(110)) {
 		t.Fatal("自然回魔不應命中")
+	}
+	// 回魔後扣魔：110 不命中、105 相對前一個觀測值是下降 → 命中；序列保留供診斷
+	tr := newManaDropTracker(100)
+	if tr.pred(mana(110)) || !tr.pred(mana(105)) {
+		t.Fatal("有序下降才是扣魔證據")
+	}
+	if s := tr.String(); !strings.Contains(s, "送出前 100") || !strings.Contains(s, "110(+") || !strings.Contains(s, "105(+") {
+		t.Fatalf("MP 序列診斷: %s", s)
+	}
+	// 相等不算下降；非 MP 封包不算
+	tr2 := newManaDropTracker(100)
+	if tr2.pred(mana(100)) || tr2.pred(buildRaw(opWorldHP, func(w *packet.Writer) { w.WriteD(1); w.WriteD(1) })) {
+		t.Fatal("相等或非 MP 封包不得命中")
+	}
+	// 序列有界
+	tr3 := newManaDropTracker(100)
+	for i := int32(0); i < manaTraceCap+3; i++ {
+		tr3.pred(mana(200 + i))
+	}
+	if !strings.HasSuffix(tr3.String(), " …") {
+		t.Fatalf("超過上限應標示截斷: %s", tr3.String())
 	}
 	c := newTestWorldClient(t, nil)
 	defer close(c.packets)

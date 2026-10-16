@@ -1056,9 +1056,9 @@ func TestWorldTradeAskTimeoutDiagnosticsNameRecipientReplyAndStacking(t *testing
 	resp.packets <- yesNoPacket(252, "A")
 	third.packets <- yesNoPacket(252, "Z")
 	time.Sleep(30 * time.Millisecond)
-	// 疊格第三者：init 的視野裡 partner 格 (32021,32030) 有 C
+	// 疊格第三者：init 的視野裡 partner 格 (32021,32030) 有非 bot 的玩家 C（送出前檢查只認 bot charID，不擋；仍進事後診斷）
 	init.mu.Lock()
-	init.objects[1003] = seenObject{X: 32021, Y: 32030, Gfx: 1, Name: "C"}
+	init.objects[2003] = seenObject{X: 32021, Y: 32030, Gfx: 1, Name: "C"}
 	init.mu.Unlock()
 	go func() {
 		time.Sleep(40 * time.Millisecond)
@@ -1079,7 +1079,7 @@ func TestWorldTradeAskTimeoutDiagnosticsNameRecipientReplyAndStacking(t *testing
 		t.Fatalf("YN 未到仍須為真逾時: %v", err)
 	}
 	msg := err.Error()
-	for _, want := range []string{"找不到交易對象", "實際收到 252 邀請: load000@", "resp 收到 X 的交易詢問", "C#1003", "dead=false"} {
+	for _, want := range []string{"找不到交易對象", "實際收到 252 邀請: load000@", "resp 收到 X 的交易詢問", "C#2003", "dead=false"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("診斷缺少 %q: %s", want, msg)
 		}
@@ -1812,5 +1812,147 @@ func TestWorldEvidenceAfterDeadlineStaysTimeout(t *testing.T) {
 	}
 	if !tr.full.Load() || len(tr.lines) != targetTraceMax {
 		t.Fatalf("軌跡應在 %d 筆後封頂: full=%v n=%d", targetTraceMax, tr.full.Load(), len(tr.lines))
+	}
+}
+
+// 回魔先於扣魔：快照 100，伺服器先送回魔 108 再送扣魔後的 105。兩包都不低於快照，
+// 但第二包相對前一包是向下跳變，就是扣魔證據；第二階段仍須 caster／target 的 S_ATTACK 才算成功。
+func TestWorldCastAcceptanceSurvivesRegenBeforeDeduction(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32022, 32020)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(108); w.WriteD(500) })
+		time.Sleep(10 * time.Millisecond)
+		c.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(105); w.WriteD(500) })
+		time.Sleep(10 * time.Millisecond)
+		c.packets <- buildRaw(opWorldAttack, func(w *packet.Writer) { w.WriteC(18); w.WriteD(c.charID); w.WriteD(555); w.WriteH(1) })
+	}()
+	started := time.Now()
+	if err := run.opCastAttack(c, 10, 555, 32022, 32020); err != nil || time.Since(started) > 200*time.Millisecond {
+		t.Fatalf("回魔後再扣魔（100→108→105）＋攻擊動作應成功: %v (%v)", err, time.Since(started))
+	}
+	// 只有向上（回魔）沒有向下：不是受理；第一階段逾時診斷要列出有界 MP 序列
+	run2, c2, obs2, _ := pveTestRun(t, "")
+	defer close(c2.packets)
+	defer close(obs2.packets)
+	putMob(c2, 555, 32022, 32020)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c2.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(108); w.WriteD(500) })
+		c2.packets <- buildRaw(opWorldAttack, func(w *packet.Writer) { w.WriteC(18); w.WriteD(c2.charID); w.WriteD(555); w.WriteH(1) })
+	}()
+	started = time.Now()
+	err := run2.opCastAttack(c2, 10, 555, 32022, 32020)
+	if !errors.Is(err, errTimeout) || time.Since(started) < run2.cfg.OpTimeout {
+		t.Fatalf("沒有向下跳變不得受理，須真逾時: %v", err)
+	}
+	for _, want := range []string{"等待施法受理", "MP 序列 送出前 100", "108(+"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("第一階段逾時診斷缺少 %q: %v", want, err)
+		}
+	}
+	// 回魔後扣魔但沒有攻擊動作：受理了，但第二階段仍是真逾時（不以 MP 下降替代動作證據）
+	run3, c3, obs3, _ := pveTestRun(t, "")
+	defer close(c3.packets)
+	defer close(obs3.packets)
+	putMob(c3, 555, 32022, 32020)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c3.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(108); w.WriteD(500) })
+		c3.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(105); w.WriteD(500) })
+	}()
+	started = time.Now()
+	err = run3.opCastAttack(c3, 10, 555, 32022, 32020)
+	if !errors.Is(err, errTimeout) || time.Since(started) < run3.cfg.OpTimeout || !strings.Contains(err.Error(), "MP 已扣但未收到") {
+		t.Fatalf("MP 下降不能取代動作證據: %v", err)
+	}
+	// 治療共用同一受理規則：100→108→105 ＋ 自身特效 ＋ HP 滿 → 成功
+	run4, c4, obs4, _ := pveTestRun(t, "")
+	defer close(c4.packets)
+	defer close(obs4.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c4.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(108); w.WriteD(500) })
+		c4.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(105); w.WriteD(500) })
+		c4.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(c4.charID); w.WriteH(744) })
+	}()
+	if err := run4.opCastHeal(c4, nil, 11); err != nil {
+		t.Fatalf("治療在回魔後扣魔也應受理: %v", err)
+	}
+	// 治療只有回魔：逾時診斷同樣列 MP 序列
+	run5, c5, obs5, _ := pveTestRun(t, "")
+	defer close(c5.packets)
+	defer close(obs5.packets)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		c5.packets <- buildRaw(opWorldMana, func(w *packet.Writer) { w.WriteD(108); w.WriteD(500) })
+		c5.packets <- buildRaw(opWorldEffect, func(w *packet.Writer) { w.WriteD(c5.charID); w.WriteH(744) })
+	}()
+	err = run5.opCastHeal(c5, nil, 11)
+	if !errors.Is(err, errTimeout) || !strings.Contains(err.Error(), "MP 扣除=false") || !strings.Contains(err.Error(), "MP 序列 送出前 100") {
+		t.Fatalf("治療缺 MP 下降須逾時並附 MP 序列: %v", err)
+	}
+}
+
+// 交易送出前：partner 格若還站著另一個 bot（伺服器 findFaceToFace 以 AOI 順序取第一個面對面玩家，
+// C_ASK_XCHG 不帶目標），就不送出，回 errNoAction 並附第三者；不是成功也不是逾時。
+func TestWorldTradePreflightBlocksSharedPartnerTile(t *testing.T) {
+	run, init, resp, third := tradeTestRun(t)
+	defer close(init.packets)
+	defer close(resp.packets)
+	defer close(third.packets)
+	rx, ry, _ := resp.position()
+	init.mu.Lock()
+	init.objects[1003] = seenObject{X: rx, Y: ry, Gfx: 1, Name: "C"}
+	init.mu.Unlock()
+	started := time.Now()
+	err := run.opTrade(init, resp)
+	if !errors.Is(err, errNoAction) || time.Since(started) > 100*time.Millisecond {
+		t.Fatalf("partner 格有另一個 bot 時應送出前 idle: %v (%v)", err, time.Since(started))
+	}
+	for _, want := range []string{"partner 格", "load000", "#1003"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("歧義說明缺少 %q: %v", want, err)
+		}
+	}
+	if waiterCount(init) != 0 || waiterCount(resp) != 0 {
+		t.Fatalf("送出前 idle 不得留下等待者: init=%d resp=%d", waiterCount(init), waiterCount(resp))
+	}
+	// partner 本人在自己的格上不算歧義；非 bot 物件（怪／未知玩家）也不擋（只能靠事後診斷）
+	run2, init2, resp2, third2 := tradeTestRun(t)
+	defer close(init2.packets)
+	defer close(resp2.packets)
+	defer close(third2.packets)
+	init2.mu.Lock()
+	init2.objects[resp2.charID] = seenObject{X: rx, Y: ry, Gfx: 1, Name: "B"}
+	init2.objects[45156] = seenObject{X: rx, Y: ry, Gfx: 56, Name: "$59"}
+	init2.mu.Unlock()
+	if err := run2.opTrade(init2, resp2); !errors.Is(err, errTimeout) {
+		t.Fatalf("只有 partner 與怪時應照常送出並等待: %v", err)
+	}
+}
+
+// NPC 解析失敗的診斷：自身地圖／座標、精確座標上的物件、同 gfx 的其他可見物件（有界），絕不退回最近者
+func TestWorldResolveNpcFailureListsCandidatesWithoutGuessing(t *testing.T) {
+	run, c, obs, _ := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	npc := worldNpc{NpcID: 60001, GfxID: 10669, MapID: 4, X: 34110, Y: 32685}
+	c.mu.Lock()
+	c.objects[4242] = seenObject{X: 34111, Y: 32685, Gfx: 10669, Name: "商人"}
+	c.objects[4343] = seenObject{X: 34110, Y: 32688, Gfx: 10669, Name: "商人"}
+	c.objects[4444] = seenObject{X: 34110, Y: 32685, Gfx: 56, Name: "$59"}
+	c.mu.Unlock()
+	id, err := run.resolveNpc(c, npc)
+	if id != 0 || err == nil {
+		t.Fatalf("座標不符不得猜最近者: id=%d err=%v", id, err)
+	}
+	for _, want := range []string{"自身 (32020,32020) map 4", "可見物件 3", "該座標上: $59#4444", "同 gfx 10669 其他位置: 商人#4242(34111,32685) 商人#4343(34110,32688)"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("解析失敗診斷缺少 %q: %v", want, err)
+		}
 	}
 }
