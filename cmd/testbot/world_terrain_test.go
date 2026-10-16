@@ -1476,9 +1476,26 @@ func TestWorldResolveNpcToleratesServerRelocationButNotNeighbours(t *testing.T) 
 	c.mu.Lock()
 	delete(c.objects, 5000)
 	c.mu.Unlock()
-	if _, err := run.resolveNpc(c, m.Npcs[0]); err == nil || !strings.Contains(err.Error(), "鄰近商人的影像") {
+	// 上下鄰居等距（2 格）→ 歧義；即使不等距也會因更接近鄰居名義座標被拒。兩種都是 fail-closed
+	if _, err := run.resolveNpc(c, m.Npcs[0]); err == nil || !(strings.Contains(err.Error(), "等距候選") || strings.Contains(err.Error(), "鄰近商人的影像")) {
 		t.Fatalf("只剩鄰居時不得認領: %v", err)
 	}
+	// 只剩一個鄰居影像（右側 5002，距離 3）：非等距，必須因更接近其自身名義座標而被拒
+	c.mu.Lock()
+	saved := map[int32]seenObject{}
+	for _, id := range []int32{5001, 5003, 5004} {
+		saved[id] = c.objects[id]
+		delete(c.objects, id)
+	}
+	c.mu.Unlock()
+	if _, err := run.resolveNpc(c, m.Npcs[0]); err == nil || !strings.Contains(err.Error(), "鄰近商人的影像") {
+		t.Fatalf("單一鄰居影像不得認領: %v", err)
+	}
+	c.mu.Lock()
+	for id, obj := range saved {
+		c.objects[id] = obj
+	}
+	c.mu.Unlock()
 	// 半徑 3 外的物件不算候選
 	put(5006, 33200, 32224, 1513)
 	if _, err := run.resolveNpc(c, m.Npcs[0]); err == nil {
