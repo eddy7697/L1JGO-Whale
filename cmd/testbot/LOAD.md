@@ -78,6 +78,10 @@ go run ./cmd/testbot -load -clients 32 -scenario mixed -warmup 10s -duration 60s
 - social 送出前合法檢查：chat 需同圖、存活、連線中且 ≤15 格的真實旁觀者（固定 observer 或其他同圖 bot），party 只認固定 partner
   且須同圖、存活、連線中、≤7 格（伺服器 952 規則）；不成立就 pre-send idle（記 `social_preflight_blocked`、事件 `no_observer`／`partner_unavailable`），
   cycle 照常推進；送出後的錯誤仍照原規則計。
+- 等待中的狀態證據（不延長 5 秒、不以「MP 已扣」或「事後找不到目標」當成功或中立）：移動等待每 50ms 核對，自身死亡 → interrupted，
+  旁觀者死亡／換圖／離開 15 格／斷線 → `observer_lost`（座標標為不可信並回家同步；與 interrupted 合併受 1% 門檻）；旁觀者仍合格而廣播沒來才是真逾時。
+  攻擊／施法等待：自身死亡 → interrupted；目標 S_ACTION 8／屍體姿態或 S_REMOVE_OBJECT／換圖消失 → `target_lost`（伺服器對這些情況在扣 MP 後靜默返回）；
+  其餘保留真逾時，錯誤附送出／截止時目標存在／死亡／座標／距離、caster 狀態與等待期間提及目標的封包軌跡（最多 8 筆）。
 - 逾時診斷（不改判、不延長 5 秒）：trade 等 YN 逾時附上 init 收到的伺服器回覆、resp 收到的他人邀請、
   掃各 client 的 4 筆交易邀請小環找出本次 ASK 後實際收到 init 邀請的 recipient、雙方對彼此格子的物件觀測與座標／朝向／死亡／連線；
   chat 逾時附上 sender 是否收到自己的 S_SAY echo（伺服器對一般聊天會回送本人）與等待起始／逾時時雙方狀態。

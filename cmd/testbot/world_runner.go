@@ -63,7 +63,8 @@ type worldRun struct {
 	restocks, restockQty       atomic.Int64              // 補給購買次數／瓶數
 	restockPaid                atomic.Int64              // 補給實際扣款（含稅）
 	detail                     *detailStats              // 每 actor／每分鐘統計
-	targetLost                 atomic.Int64              // 施法／攻擊受理後目標被他人擊殺
+	targetLost                 atomic.Int64              // 施法／攻擊受理後目標被他人擊殺或移出視野
+	observerLost               atomic.Int64              // 等待移動廣播期間旁觀者死亡／換圖／離開範圍（有狀態證據）
 	observerFallbacks          atomic.Int64              // observer 不在視野而改用自身證據的次數（施法／朝向）
 	alternateObservers         atomic.Int64              // 固定 observer 不可用、改由其他同圖 bot 收到廣播確認的次數
 	selfConfirmedHeals         atomic.Int64              // 無旁觀者、以 MP 扣除＋自身特效＋HP 上升／滿血三項權威證據確認的治療
@@ -145,6 +146,13 @@ func (run *worldRun) finishOp(c *worldClient, op string, startedAt time.Time, er
 		run.addNeutral(op, measured, func(n *neutralCounts) { n.Interrupted++ })
 		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "interrupted", Detail: err.Error()})
 		return
+	case errors.Is(err, errObserverLost):
+		// 旁觀者在等待中失去見證能力（死亡／換圖／離開範圍／斷線，有實際狀態證據）：不計成功／失敗，
+		// 另計 observer_lost 並與死亡中斷同受 1% 門檻；座標由呼叫端標為不可信並回家同步。
+		run.observerLost.Add(1)
+		run.addNeutral(op, measured, func(n *neutralCounts) { n.ObserverLost++ })
+		run.events.add(loadEvent{At: startedAt.Format(time.RFC3339Nano), Client: c.label, Op: op, Phase: run.phase(startedAt), Kind: "observer_lost", Detail: err.Error()})
+		return
 	case errors.Is(err, errTargetLost):
 		// 目標被同伴先殺死：不計成功／失敗，另計 target_lost，下一槽立刻換目標
 		run.targetLost.Add(1)
@@ -198,6 +206,8 @@ type neutralCounts struct {
 	Interrupted int64 `json:"interrupted"`
 	TargetLost  int64 `json:"target_lost"`
 	Overweight  int64 `json:"overweight"`
+	// ObserverLost：等待移動廣播期間旁觀者失去見證能力（有狀態證據），與 Interrupted 合併受 1% 門檻。
+	ObserverLost int64 `json:"observer_lost"`
 }
 
 // addNeutral 依操作開始時間分期（量測／暖機）累計中性結果，容量門檻只用量測期、分子分母同窗。
@@ -400,7 +410,7 @@ func (run *worldRun) mirrorOp(c *worldClient, op string, startedAt time.Time, er
 	outcome := outcomeSuccess
 	switch {
 	case err == nil:
-	case errors.Is(err, errInterrupted), errors.Is(err, errTargetLost), errors.Is(err, errOverweight), errors.Is(err, errRejected):
+	case errors.Is(err, errInterrupted), errors.Is(err, errTargetLost), errors.Is(err, errOverweight), errors.Is(err, errRejected), errors.Is(err, errObserverLost):
 		return
 	case errors.Is(err, errTimeout):
 		outcome = outcomeTimeout
@@ -1990,6 +2000,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		LootDestroyed: run.destroyed.Load(), ResourceExhaustedEvents: run.lowResource.Load(),
 		Interrupted: run.interrupted.Load(), ObserverFallbacks: run.observerFallbacks.Load(), HomeReturns: run.homeReturns.Load(),
 		TargetLost: run.targetLost.Load(), Overweight: run.overweight.Load(), AlternateObservers: run.alternateObservers.Load(),
+		ObserverLost:       run.observerLost.Load(),
 		SelfConfirmedHeals: run.selfConfirmedHeals.Load(), HealObserverConfirmed: run.healObserverConfirmed.Load(), HealBroadcastMissing: run.healBroadcastMissing.Load(),
 		HealBroadcastSuperseded: run.healBroadcastSuperseded.Load(),
 		Restocks:                run.restocks.Load(), RestockQty: run.restockQty.Load(), RestockPaid: run.restockPaid.Load(),
@@ -2112,10 +2123,10 @@ func (run *worldRun) capacity(r *worldReport) (status string, pass bool, reasons
 	}
 	var interruptedMeasured int64
 	for _, n := range r.Neutral {
-		interruptedMeasured += n.Interrupted
+		interruptedMeasured += n.Interrupted + n.ObserverLost
 	}
 	if totalOps > 0 && interruptedMeasured*100 > totalOps {
-		reasons = append(reasons, fmt.Sprintf("量測期死亡中斷 %d 次超過量測期操作數 %d 的 1%%", interruptedMeasured, totalOps))
+		reasons = append(reasons, fmt.Sprintf("量測期死亡中斷＋旁觀者失效 %d 次超過量測期操作數 %d 的 1%%", interruptedMeasured, totalOps))
 	}
 	// 拒絕比例逐操作判定：分母 = 該操作 success + errors + timeouts + rejected，不以全體移動量稀釋施法拒絕
 	for _, name := range sortedNeutralKeys(r.Neutral) {

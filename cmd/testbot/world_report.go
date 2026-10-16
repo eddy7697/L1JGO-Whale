@@ -124,7 +124,8 @@ type worldTotals struct {
 	// HealBroadcastSuperseded：旁觀者觀察尚未完成即被同一 actor 的下一次施法取代（censored），不計 confirmed／missing。
 	HealBroadcastSuperseded int64 `json:"heal_broadcast_superseded"`
 	HomeReturns             int64 `json:"home_returns"`            // 死亡重生後以卷軸回出生點次數
-	TargetLost              int64 `json:"target_lost"`             // 受理後目標已被他人擊殺（不計成功／失敗）
+	TargetLost              int64 `json:"target_lost"`             // 受理後目標已被他人擊殺或移出視野（不計成功／失敗）
+	ObserverLost            int64 `json:"observer_lost"`           // 等待移動廣播期間旁觀者死亡／換圖／離開範圍（有狀態證據；與 interrupted 合併受 1% 門檻）
 	UnmatchedLootMessages   int64 `json:"unmatched_loot_messages"` // 有 msg 143／813 但無對應背包變動（資訊）
 	Overweight              int64 `json:"overweight"`              // 超重被 msg 110／316 拒絕（不計成功／失敗，需清理）
 	Restocks                int64 `json:"restocks"`                // 補給購買次數
