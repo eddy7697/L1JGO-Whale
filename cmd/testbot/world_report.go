@@ -130,12 +130,16 @@ type worldTotals struct {
 	RestockPaid             int64 `json:"restock_paid_gold"`
 	Rejected                int64 `json:"rejected"` // 受理後被系統訊息明確拒絕（msg 280 LOS 等；不計成功／失敗，計入容量門檻）
 	// LOSPreflightBlocked／StepPreflightBlocked：有 -world-map-root 時，施法前靜態 LOS 預檢擋下的施法、
-	// 以及沒有合法追怪步（地形不可通行／本格回彈遮罩／出生點半徑）而 idle 的槽。沒送出任何請求，不計 attempt／success；
+	// 以及沒有合法追怪步（地形不可通行／本格回彈遮罩／observer 範圍）而 idle 的槽。沒送出任何請求，不計 attempt／success；
 	// 另列暖機期數字供對照。
 	LOSPreflightBlocked        int64 `json:"los_preflight_blocked"`
 	LOSPreflightBlockedWarmup  int64 `json:"los_preflight_blocked_warmup"`
 	StepPreflightBlocked       int64 `json:"step_preflight_blocked"`
 	StepPreflightBlockedWarmup int64 `json:"step_preflight_blocked_warmup"`
+	// NoReachableTarget：有活怪可見但全部在 observer 追怪範圍（14+reach）外、或沒有可用 observer 而無法追的 idle 槽；
+	// 不避開目標、不計 stale_target，純粹是 idle 的歸因（計入 idle 門檻，不另放寬）。
+	NoReachableTarget       int64 `json:"no_reachable_target"`
+	NoReachableTargetWarmup int64 `json:"no_reachable_target_warmup"`
 }
 
 func newWorldReport(cfg *loadConfig, m *worldManifest, manifestPath, eventsPath string) *worldReport {

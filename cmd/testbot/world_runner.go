@@ -74,8 +74,10 @@ type worldRun struct {
 	terrain                    *worldTerrain             // -world-map-root 地形（nil＝無預檢）
 	losBlocked                 atomic.Int64              // 量測期：施法前 LOS 預檢擋下的施法（不送、不計 attempt）
 	losBlockedWarmup           atomic.Int64              // 暖機期同上
-	stepBlocked                atomic.Int64              // 量測期：沒有合法追怪步（地形／回彈遮罩／出生點半徑）而 idle 的槽
+	stepBlocked                atomic.Int64              // 量測期：沒有合法追怪步（地形／回彈遮罩／observer 範圍）而 idle 的槽
 	stepBlockedWarmup          atomic.Int64              // 暖機期同上
+	noReachableTarget          atomic.Int64              // 量測期：有活怪可見但全部超出 observer 追怪範圍而 idle 的槽（不避開、不計 stale）
+	noReachableTargetWarmup    atomic.Int64              // 暖機期同上
 	preflightEvents            atomic.Int64              // 量測期預檢診斷額度
 	preflightEventsWarmup      atomic.Int64              // 暖機期預檢診斷額度
 	rejectedDetailEvents       atomic.Int64              // 量測期拒絕座標診斷額度，獨立於預檢
@@ -1084,8 +1086,10 @@ func (run *worldRun) noObserver(c *worldClient, st *actorState) (string, bool, e
 // rejectAvoidDuration：被伺服器 LOS／距離拒絕後避開同一目標的時間。
 const rejectAvoidDuration = 20 * time.Second
 
-// pveChaseRadius：PvE 追怪離出生點的最大距離；超過即回家，確保 observer（15 格）與補給商人（5 格）都在規則內。
-const pveChaseRadius = 4
+// chaseObserverMaxDist：追怪步後與確認移動的 observer 的最大距離（observer 證據範圍 15 留 1 格）。
+// 取代原本「離出生點 4 格」的靜態限制：怪物會漂移，固定半徑讓 bot 停在邊界、所有目標永遠不可達。
+// 補給商人 5 格的需求由補給流程自行以回家傳送處理；死亡／失同步恢復流程不變。
+const chaseObserverMaxDist = worldObserverMaxDist - 1
 
 func (run *worldRun) avoidTarget(st *actorState, id int32) {
 	if st.avoidTargets == nil {
@@ -1121,16 +1125,33 @@ func (run *worldRun) castLOS(c *worldClient, px, py, tx, ty int32) bool {
 	return run.terrain.hasLOS(c.currentMap(), px, py, tx, ty)
 }
 
-// chaseHeading 選一步追怪：位置變了就清掉回彈遮罩（遮罩只對原位置有效）。
-func (run *worldRun) chaseHeading(c *worldClient, st *actorState, px, py, tx, ty int32) (byte, bool) {
+// chaseHeading 選一步追怪：位置變了就清掉回彈遮罩（遮罩只對原位置有效）；
+// 步後必須仍在確認移動的 observer（obs）目前位置 chaseObserverMaxDist 格內。
+func (run *worldRun) chaseHeading(c, obs *worldClient, st *actorState, px, py, tx, ty int32) (byte, bool) {
 	if st.reboundX != px || st.reboundY != py {
 		st.reboundMask, st.reboundX, st.reboundY = 0, px, py
 	}
+	ox, oy, _ := obs.position()
 	return pickStep(stepPlan{
 		mapID: c.currentMap(), px: px, py: py, tx: tx, ty: ty,
-		homeX: c.actor.X, homeY: c.actor.Y, maxFromHom: pveChaseRadius,
+		anchorX: ox, anchorY: oy, maxFromAnchor: chaseObserverMaxDist,
 		avoidMask: st.reboundMask, wantLOS: true, terrain: run.terrain,
 	})
+}
+
+// reachableFrom 回傳「目標是否可在規則內接戰」的判定：自身已在 reach 內可直接攻擊；
+// 否則必須有可用 observer，且目標在 observer 的 chaseObserverMaxDist+reach 內（追到該處仍能被確認）。
+func (run *worldRun) reachableFrom(c, obs *worldClient, px, py, reach int32) func(x, y int32) bool {
+	var ox, oy int32
+	if obs != nil {
+		ox, oy, _ = obs.position()
+	}
+	return func(x, y int32) bool {
+		if chebyshev(px, py, x, y) <= reach {
+			return true
+		}
+		return obs != nil && chebyshev(ox, oy, x, y) <= chaseObserverMaxDist+reach
+	}
 }
 
 // afterChaseMove：回彈（仍如實計 rejected）後記住本格該朝向，不盲目重送；
@@ -1303,42 +1324,49 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 	if st.posUnverified {
 		return "pve_idle", false, nil
 	}
-	// 鎖定目標：沿用現有目標直到死亡／消失／被拒絕，不每槽換怪把多隻引到同一對
-	id, tx, ty, found := int32(0), int32(0), int32(0), false
-	if st.targetID != 0 {
-		if until, skip := st.avoidTargets[st.targetID]; skip && time.Now().Before(until) {
-			st.targetID = 0
-		} else if x, y, ok := c.objectPos(st.targetID); ok {
-			id, tx, ty, found = st.targetID, x, y, true
-		} else {
-			st.targetID = 0
-		}
-	}
-	if !found {
-		id, tx, ty, found = c.nearestMob(run.m.mobGfx(), st.avoidTargets)
-		if !found {
-			return "pve_idle", false, nil
-		}
-		st.targetID = id
-	}
-	px, py, _ := c.position()
-	dist := chebyshev(px, py, tx, ty)
-	// 目標超過伺服器攻擊接受範圍（已知目標 > 20 格會被靜默忽略）或已離出生點太遠：放棄該目標回家，不原地重送
-	if dist > 20 || chebyshev(px, py, c.actor.X, c.actor.Y) > pveChaseRadius {
-		run.avoidTarget(st, id)
-		st.targetID = 0
-		if chebyshev(px, py, c.actor.X, c.actor.Y) > pveChaseRadius && !st.needsHomeRecovery {
-			st.needsHomeRecovery = true
-			st.homeFailed = false
-			run.note(c, "move", "resync", fmt.Sprintf("追怪離出生點 %d 格超過 %d，回家重整", chebyshev(px, py, c.actor.X, c.actor.Y), pveChaseRadius))
-		}
-		return "pve_idle", false, nil
-	}
 	useSpell := run.m.Skills.Attack != 0 && manaOK && mp >= 10
 	// 施法可在 2 格內；近戰需靠到 1 格（2 格的近戰會被判 MISS）。
 	reach := int32(1)
 	if useSpell {
 		reach = 2
+	}
+	px, py, _ := c.position()
+	// 可達性以確認移動的 observer 目前位置為錨：追到目標 reach 內的落點仍須在 observer 證據範圍內。
+	// 沒有可用 observer 時只能打已在 reach 內的目標（追怪需要移動證據）。
+	obs := run.pickObserver(c)
+	reachable := run.reachableFrom(c, obs, px, py, reach)
+	// 鎖定目標：沿用現有目標直到死亡／消失／被拒絕／越出可達範圍，不每槽換怪把多隻引到同一對
+	id, tx, ty, found := int32(0), int32(0), int32(0), false
+	if st.targetID != 0 {
+		if until, skip := st.avoidTargets[st.targetID]; skip && time.Now().Before(until) {
+			st.targetID = 0
+		} else if x, y, ok := c.objectPos(st.targetID); ok && reachable(x, y) {
+			id, tx, ty, found = st.targetID, x, y, true
+		} else {
+			st.targetID = 0 // 消失或漂出可達範圍：解除鎖定，不避開（它可能再晃回來）
+		}
+	}
+	if !found {
+		var unreachable int
+		id, tx, ty, found, unreachable = c.nearestReachableMob(run.m.mobGfx(), st.avoidTargets, reachable)
+		if !found {
+			if unreachable > 0 {
+				detail := fmt.Sprintf("可見 %d 隻活怪全部超出 observer 追怪範圍（%d+%d 格）或無 observer，本槽 idle", unreachable, chaseObserverMaxDist, reach)
+				if obs == nil {
+					detail = fmt.Sprintf("可見 %d 隻活怪但沒有可用 observer 確認移動，只能等目標進入 %d 格", unreachable, reach)
+				}
+				run.countPreflight(c, "pve_idle", "no_reachable_target", &run.noReachableTarget, &run.noReachableTargetWarmup, detail)
+			}
+			return "pve_idle", false, nil
+		}
+		st.targetID = id
+	}
+	dist := chebyshev(px, py, tx, ty)
+	// 目標超過伺服器攻擊接受範圍（已知目標 > 20 格會被靜默忽略）：放棄該目標，不原地重送
+	if dist > 20 {
+		run.avoidTarget(st, id)
+		st.targetID = 0
+		return "pve_idle", false, nil
 	}
 	// 施法距離 2 格但靜態地形無視線：伺服器 canSkillReachTarget 會回 msg 280，不送施法，改走一步靠近（相鄰永遠有視線）
 	losBlocked := useSpell && dist == 2 && !run.castLOS(c, px, py, tx, ty)
@@ -1362,11 +1390,16 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 			// 已相鄰（怪走過來了）：本槽不走位，下一槽直接攻擊
 			return "move", false, nil
 		}
-		// 向目標走一步：縮短距離、不離出生點超過 chase radius、避開本格已回彈的朝向；有地形時只走靜態可通行且優先有視線的格
-		heading, ok := run.chaseHeading(c, st, px, py, tx, ty)
+		// 冷卻後重選 observer（它也可能移動／死亡）；沒有就不發可量測移動
+		mobs := run.pickObserver(c)
+		if mobs == nil {
+			return run.noObserver(c, st)
+		}
+		// 向目標走一步：縮短距離、步後仍在 observer 證據範圍內、避開本格已回彈的朝向；有地形時只走靜態可通行且優先有視線的格
+		heading, ok := run.chaseHeading(c, mobs, st, px, py, tx, ty)
 		if !ok {
 			run.countPreflight(c, "move", "step_blocked", &run.stepBlocked, &run.stepBlockedWarmup,
-				fmt.Sprintf("目標 %d 沒有合法步：自身(%d,%d) 目標(%d,%d) 距離 %d 回彈遮罩 %08b", id, px, py, tx, ty, dist, st.reboundMask))
+				fmt.Sprintf("目標 %d 沒有合法步：自身(%d,%d) 目標(%d,%d) 距離 %d 回彈遮罩 %08b observer %s", id, px, py, tx, ty, dist, st.reboundMask, mobs.label))
 			st.stepBlockedStreak++
 			if st.stepBlockedStreak >= chaseGiveUpStreak {
 				st.stepBlockedStreak = 0
@@ -1377,10 +1410,6 @@ func (run *worldRun) pveStep(ctx context.Context, c *worldClient, st *actorState
 			return "move", false, errNoAction
 		}
 		st.stepBlockedStreak = 0
-		mobs := run.pickObserver(c)
-		if mobs == nil {
-			return run.noObserver(c, st)
-		}
 		c.setOp("move")
 		started := time.Now()
 		err := run.opMove(c, mobs, heading)
@@ -1931,6 +1960,7 @@ func (run *worldRun) fillReport(r *worldReport, window time.Duration, finishedAt
 		Rejected:            run.rejected.Load(),
 		LOSPreflightBlocked: run.losBlocked.Load(), LOSPreflightBlockedWarmup: run.losBlockedWarmup.Load(),
 		StepPreflightBlocked: run.stepBlocked.Load(), StepPreflightBlockedWarmup: run.stepBlockedWarmup.Load(),
+		NoReachableTarget: run.noReachableTarget.Load(), NoReachableTargetWarmup: run.noReachableTargetWarmup.Load(),
 	}
 	run.metricsMu.Lock()
 	for name, m := range run.rejectedLag {

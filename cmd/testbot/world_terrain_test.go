@@ -115,7 +115,7 @@ func TestWorldPickStepLegalDetourAndNoPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan := stepPlan{mapID: 4, px: 32020, py: 32020, tx: 32022, ty: 32020, homeX: 32020, homeY: 32020, maxFromHom: pveChaseRadius, wantLOS: true, terrain: tr}
+	plan := stepPlan{mapID: 4, px: 32020, py: 32020, tx: 32022, ty: 32020, anchorX: 32020, anchorY: 32020, maxFromAnchor: chaseObserverMaxDist, wantLOS: true, terrain: tr}
 	h, ok := pickStep(plan)
 	if !ok || (h != 1 && h != 3) {
 		t.Fatalf("應選東北／東南繞行一步，得 %d ok=%v", h, ok)
@@ -140,10 +140,15 @@ func TestWorldPickStepLegalDetourAndNoPath(t *testing.T) {
 	if h, ok := pickStep(plan); ok {
 		t.Fatalf("無路時不得送出步伐，得 %d", h)
 	}
-	// 出生點半徑：目標在半徑外，步後會超過 radius 的方向不可選
-	far := stepPlan{mapID: 4, px: 32024, py: 32020, tx: 32030, ty: 32020, homeX: 32020, homeY: 32020, maxFromHom: pveChaseRadius, wantLOS: true}
+	// observer 錨點：步後會離 observer 超過 14 格的方向不可選（移動證據必須仍由 observer 收到）
+	far := stepPlan{mapID: 4, px: 32034, py: 32020, tx: 32040, ty: 32020, anchorX: 32020, anchorY: 32020, maxFromAnchor: chaseObserverMaxDist, wantLOS: true}
 	if h, ok := pickStep(far); ok {
-		t.Fatalf("超出出生點半徑的步不可選，得 %d", h)
+		t.Fatalf("超出 observer 範圍的步不可選，得 %d", h)
+	}
+	// 離出生點 4 格以上但 observer 就在旁邊：允許繼續追（原本的 4 格出生點半徑已移除）
+	near := stepPlan{mapID: 4, px: 32026, py: 32020, tx: 32030, ty: 32020, anchorX: 32025, anchorY: 32020, maxFromAnchor: chaseObserverMaxDist, wantLOS: true}
+	if h, ok := pickStep(near); !ok || h != 2 {
+		t.Fatalf("observer 在旁時應可繼續朝東追，得 %d ok=%v", h, ok)
 	}
 }
 
@@ -488,5 +493,89 @@ func TestWorldAttackCastRequiresOwnCasterAndTargetProof(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("own authoritative attack was not recognized")
+	}
+}
+
+func TestWorldPveUnreachableTargetIsAttributedIdleNotStale(t *testing.T) {
+	// observer 在 (32022,32020)；怪在 (32040,32020)：離 observer 18 > 14+2 → 不選、不避開、不計 stale，記 no_reachable_target
+	run, c, obs, st := pveTestRun(t, "")
+	defer close(c.packets)
+	defer close(obs.packets)
+	putMob(c, 555, 32040, 32020)
+	ctx := contextWithTimeout(t)
+	for i := 0; i < 3; i++ {
+		st.lastMove = time.Now().Add(-time.Hour)
+		op, executed, err := run.pveStep(ctx, c, st)
+		if op != "pve_idle" || executed || err != nil {
+			t.Fatalf("不可達目標應為 pve_idle: %s %v %v", op, executed, err)
+		}
+	}
+	if c.sentTotal.Load() != 0 || st.targetID != 0 || len(st.avoidTargets) != 0 || st.stepBlockedStreak != 0 {
+		t.Fatalf("不可達目標不得送封包／鎖定／避開／計無步: sent=%d target=%d avoid=%v streak=%d", c.sentTotal.Load(), st.targetID, st.avoidTargets, st.stepBlockedStreak)
+	}
+	if run.noReachableTarget.Load() != 3 || run.stepBlocked.Load() != 0 {
+		t.Fatalf("應記 3 次 no_reachable_target 且不計 step_blocked: %d %d", run.noReachableTarget.Load(), run.stepBlocked.Load())
+	}
+	evs, _ := run.events.snapshot()
+	var seen int
+	for _, e := range evs {
+		if e.Kind == "no_reachable_target" {
+			seen++
+		}
+		if e.Kind == "stale_target" {
+			t.Fatalf("不可達目標不得記 stale_target: %+v", e)
+		}
+	}
+	if seen != 3 {
+		t.Fatalf("應留下 3 筆 no_reachable_target 事件: %d", seen)
+	}
+	// 怪晃回 observer 範圍內 (32030,32020)：下一槽鎖定並朝東走一步（observer 確認）
+	c.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(555); w.WriteH(32031); w.WriteH(32020); w.WriteC(6) }) // → (32030,32020)
+	time.Sleep(20 * time.Millisecond)
+	st.lastMove = time.Now().Add(-time.Hour)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		obs.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(32020); w.WriteH(32020); w.WriteC(2) })
+	}()
+	op, executed, err := run.pveStep(ctx, c, st)
+	if op != "move" || !executed || err != nil || st.targetID != 555 {
+		t.Fatalf("目標回到可達範圍應開始追: %s %v %v target=%d", op, executed, err, st.targetID)
+	}
+}
+
+func TestWorldPveChaseBeyondOldHomeRadiusWhenObserverNear(t *testing.T) {
+	// bot 已在出生點東 4 格 (32024,32020)，observer 跟在 (32023,32020)，怪在 (32030,32020)：
+	// 舊的 4 格出生點半徑會卡住；現在以 observer 為錨應可再往東走
+	run, c, obs, st := pveTestRun(t, writeTerrainRoot(t, nil))
+	defer close(c.packets)
+	defer close(obs.packets)
+	c.setPosition(32024, 32020, 2)
+	obs.setPosition(32023, 32020, 2)
+	putMob(c, 555, 32030, 32020)
+	st.lastMove = time.Now().Add(-time.Hour)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		obs.packets <- buildRaw(opMoveObject, func(w *packet.Writer) { w.WriteD(1001); w.WriteH(32024); w.WriteH(32020); w.WriteC(2) })
+	}()
+	op, executed, err := run.pveStep(contextWithTimeout(t), c, st)
+	if op != "move" || !executed || err != nil {
+		t.Fatalf("observer 在旁應可越過舊的 4 格半徑追怪: %s %v %v", op, executed, err)
+	}
+	if px, _, h := c.position(); px != 32025 || h != 2 {
+		t.Fatalf("應朝東走一步到 32025: px=%d heading=%d", px, h)
+	}
+	if st.needsHomeRecovery {
+		t.Fatal("不得再因離出生點超過 4 格而排程回家")
+	}
+	// observer 走遠到 (32010,32020)：怪離 observer 20 > 14+2 → 鎖定解除（不避開）、idle 歸因 no_reachable_target，不送封包
+	obs.setPosition(32010, 32020, 6)
+	st.lastMove = time.Now().Add(-time.Hour)
+	sent := c.sentTotal.Load()
+	op, executed, err = run.pveStep(contextWithTimeout(t), c, st)
+	if op != "pve_idle" || executed || err != nil || c.sentTotal.Load() != sent {
+		t.Fatalf("observer 走遠後目標不可達應 idle 不送: %s %v %v", op, executed, err)
+	}
+	if st.targetID != 0 || len(st.avoidTargets) != 0 || run.noReachableTarget.Load() != 1 {
+		t.Fatalf("應解除鎖定且不避開、記 no_reachable_target: target=%d avoid=%v n=%d", st.targetID, st.avoidTargets, run.noReachableTarget.Load())
 	}
 }

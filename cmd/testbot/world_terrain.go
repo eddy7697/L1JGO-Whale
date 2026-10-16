@@ -65,19 +65,20 @@ func (t *worldTerrain) canStep(mapID int16, x, y int32, heading byte) bool {
 
 // stepPlan 描述一次追怪步伐的選擇條件。
 type stepPlan struct {
-	mapID      int16
-	px, py     int32 // 自身座標
-	tx, ty     int32 // 目標座標
-	homeX      int32 // 出生點（步後不得超過 chase radius）
-	homeY      int32
-	avoidMask  uint8 // 本位置已回彈過的朝向（bit=heading），不盲目重送
-	wantLOS    bool  // 優先選步後對目標有視線的格
-	terrain    *worldTerrain
-	maxFromHom int32
+	mapID         int16
+	px, py        int32 // 自身座標
+	tx, ty        int32 // 目標座標
+	anchorX       int32 // 錨點（確認移動廣播的 observer 目前位置）；步後與錨點距離不得超過 maxFromAnchor
+	anchorY       int32
+	maxFromAnchor int32 // 0 表示不限制
+	avoidMask     uint8 // 本位置已回彈過的朝向（bit=heading），不盲目重送
+	wantLOS       bool  // 優先選步後對目標有視線的格
+	terrain       *worldTerrain
 }
 
-// pickStep 從八個朝向中選出一步：縮短與目標的距離、步後不離出生點超過 chase radius、
-// 不在回彈遮罩內；有地形時還要靜態可通行，並優先選步後有視線的格。沒有合法步回 ok=false。
+// pickStep 從八個朝向中選出一步：縮短與目標的距離、步後與 observer 錨點距離不超過 maxFromAnchor
+// （移動證據仍必須由 observer 收到廣播）、不在回彈遮罩內；有地形時還要靜態可通行，並優先選步後有視線的格。
+// 沒有合法步回 ok=false。
 func pickStep(p stepPlan) (heading byte, ok bool) {
 	cur := chebyshev(p.px, p.py, p.tx, p.ty)
 	var bestScore int64 // 以 ok 判斷是否已有候選，不以哨兵值隱性截斷距離較遠的合法步
@@ -99,7 +100,7 @@ func pickStep(p stepPlan) (heading byte, ok bool) {
 		if d >= cur {
 			continue
 		}
-		if p.maxFromHom > 0 && chebyshev(nx, ny, p.homeX, p.homeY) > p.maxFromHom {
+		if p.maxFromAnchor > 0 && chebyshev(nx, ny, p.anchorX, p.anchorY) > p.maxFromAnchor {
 			continue
 		}
 		los := true

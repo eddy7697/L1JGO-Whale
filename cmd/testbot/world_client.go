@@ -804,6 +804,13 @@ func (c *worldClient) npcDead(id int32) bool {
 
 // nearestMob 在可見物件中找 gfx 屬於 mobGfx 且未死亡、最近者。
 func (c *worldClient) nearestMob(mobGfx map[uint16]bool, avoid map[int32]time.Time) (id int32, x, y int32, ok bool) {
+	id, x, y, ok, _ = c.nearestReachableMob(mobGfx, avoid, nil)
+	return
+}
+
+// nearestReachableMob 同 nearestMob，但只接受 reachable(x,y) 為真的目標（nil 表示不過濾）；
+// unreachable 回傳因此被略過的活怪數（供「無可達目標」的 idle 歸因，不避開、不計 stale）。
+func (c *worldClient) nearestReachableMob(mobGfx map[uint16]bool, avoid map[int32]time.Time, reachable func(x, y int32) bool) (id int32, x, y int32, ok bool, unreachable int) {
 	px, py, _ := c.position()
 	now := time.Now()
 	c.stateMu.Lock()
@@ -821,6 +828,10 @@ func (c *worldClient) nearestMob(mobGfx map[uint16]bool, avoid map[int32]time.Ti
 		}
 		if until, skip := avoid[oid]; skip && now.Before(until) {
 			continue // 最近被伺服器以 LOS／距離拒絕的目標，短暫避開
+		}
+		if reachable != nil && !reachable(obj.X, obj.Y) {
+			unreachable++
+			continue
 		}
 		d := int64(chebyshev(obj.X, obj.Y, px, py))
 		if d < best {
