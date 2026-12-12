@@ -68,19 +68,10 @@ function calc_level_up_mp(class_type, wis)
     return mp
 end
 
--- Death exp penalty: lose 5% of current level's exp range
+-- Eddy L1PcInstance.deathPenalty 以升至下一級所需經驗為基礎。
 function calc_death_exp_penalty(level, exp)
-    if level <= 1 then return 0 end
-    local current = EXP_TABLE[level]
-    local prev = EXP_TABLE[level - 1] or 0
-    if not current then return 0 end
-    local range = current - prev
-    if range <= 0 then return 0 end
-    local penalty = math.floor(range * 5 / 100)
-    -- Don't go below previous level's exp
-    if exp - penalty < prev then
-        penalty = exp - prev
-    end
-    if penalty < 0 then penalty = 0 end
-    return penalty
+    if level < 11 or level > 99 then return 0 end
+    local rate = math.max(5, math.min(10, 54 - level))
+    local need = EXP_TABLE[level + 1] - EXP_TABLE[level]
+    return math.min(exp, math.floor(need * rate / 100))
 end

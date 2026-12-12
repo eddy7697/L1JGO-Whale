@@ -6,8 +6,8 @@ import (
 	"github.com/l1jgo/server/internal/config"
 	coresys "github.com/l1jgo/server/internal/core/system"
 	"github.com/l1jgo/server/internal/data"
+	"github.com/l1jgo/server/internal/handler"
 	"github.com/l1jgo/server/internal/net"
-	"github.com/l1jgo/server/internal/net/packet"
 	"github.com/l1jgo/server/internal/scripting"
 	"github.com/l1jgo/server/internal/world"
 )
@@ -209,19 +209,10 @@ func (s *RegenSystem) houseMPBonus(p *world.PlayerInfo) int32 {
 	return 0
 }
 
-// ---------- Packet helpers ----------
-// These duplicate the minimal packet builders to avoid circular import with handler/.
-
 func sendHPUpdatePacket(sess *net.Session, hp, maxHP int32) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_HIT_POINT)
-	w.WriteD(hp)
-	w.WriteD(maxHP)
-	sess.Send(w.Bytes())
+	handler.SendHpValues(sess, hp, maxHP)
 }
 
 func sendMPUpdatePacket(sess *net.Session, mp, maxMP int32) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_MANA_POINT)
-	w.WriteD(mp)
-	w.WriteD(maxMP)
-	sess.Send(w.Bytes())
+	handler.SendMpValues(sess, mp, maxMP)
 }

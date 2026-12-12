@@ -199,6 +199,10 @@ func sendBraveToAll(target *world.PlayerInfo, deps *Deps, braveType byte, durati
 // Icon mapping is data-driven from buff_icon_map.yaml via deps.BuffIcons.
 // Duration in seconds; 0 = cancel.
 func sendBuffIcon(target *world.PlayerInfo, skillID int32, durationSec uint16, deps *Deps) {
+	SendGodotBuffIcon(target.Session, skillID, int(durationSec), deps)
+	if deps.BuffIcons == nil {
+		return
+	}
 	icon := deps.BuffIcons.Get(skillID)
 	if icon == nil {
 		return
@@ -240,8 +244,8 @@ func sendBuffIcon(target *world.PlayerInfo, skillID int32, durationSec uint16, d
 //  封包建構器
 // ========================================================================
 
-// sendSkillList sends S_SkillList (opcode 164) — tells the client which spells the player knows.
-// Uses S_SkillList format: [C length=32][32 bytes bitmask][C 0x00 terminator].
+// Eddy sends S_AddSkill for both login and newly learned skills.
+// Login38 uses a separate 32-slot bitmap at login.
 func sendSkillList(sess *net.Session, skills []*data.SkillInfo) {
 	var skillSlots [32]byte
 	for _, sk := range skills {
@@ -250,6 +254,14 @@ func sendSkillList(sess *net.Session, skills []*data.SkillInfo) {
 			continue
 		}
 		skillSlots[idx] |= byte(sk.IDBitmask)
+	}
+	if sess.Godot {
+		var slots [28]byte
+		copy(slots[:], skillSlots[:])
+		if slots != [28]byte{} {
+			sendSkillBitmap(sess, slots, 0)
+		}
+		return
 	}
 
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_ADD_SPELL)
@@ -270,21 +282,26 @@ func sendAddSingleSkill(sess *net.Session, skill *data.SkillInfo) {
 		return
 	}
 	skillSlots[idx] = byte(skill.IDBitmask)
+	sendSkillBitmap(sess, skillSlots, skill.SkillLevel)
+}
 
-	hasLevel5to8 := idx >= 4 && idx <= 7
-	hasLevel9to10 := idx >= 8 && idx <= 9
-
+func sendSkillBitmap(sess *net.Session, skillSlots [28]byte, level int) {
+	// Login38 uses the individual skill level even for a zero bitmask.
+	// Eddy instead chooses the page from the populated bitmap.
+	middle, high := level >= 5 && level <= 8, level >= 9 && level <= 10
+	if sess.Godot {
+		middle = skillSlots[4]|skillSlots[5]|skillSlots[6]|skillSlots[7] != 0
+		high = skillSlots[8]|skillSlots[9] != 0
+	}
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_ADD_SPELL)
-	if hasLevel9to10 {
+	if high {
 		w.WriteC(100)
-	} else if hasLevel5to8 {
+	} else if middle {
 		w.WriteC(50)
 	} else {
 		w.WriteC(32)
 	}
-	for _, b := range skillSlots {
-		w.WriteC(b)
-	}
+	w.WriteBytes(skillSlots[:])
 	w.WriteD(0)
 	w.WriteD(0)
 	sess.Send(w.Bytes())

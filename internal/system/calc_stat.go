@@ -158,3 +158,25 @@ func ExpPenaltyRateLikeJava(level int16, divisors []int) float64 {
 	}
 	return 1.0 / float64(table[idx])
 }
+
+// Match CalcStat's class caps against base stats. Temporary equipment and
+// buff bonuses must neither reduce growth nor become permanent at logout.
+func applyLevelGrowth(p *world.PlayerInfo, hp, mp int32, deps *handler.Deps) {
+	class := int(p.ClassType)
+	if deps.Config != nil && class >= 0 && class < len(deps.Config.Character.MaxHP) {
+		baseHP := p.MaxHP - int32(p.EquipBonuses.AddHP)
+		baseMP := p.MaxMP - int32(p.EquipBonuses.AddMP)
+		for _, b := range p.ActiveBuffs {
+			baseHP -= b.DeltaMaxHP
+			baseMP -= b.DeltaMaxMP
+		}
+		if limit := deps.Config.Character.MaxHP[class]; limit > 0 {
+			hp = min(hp, max(0, limit-baseHP))
+		}
+		if limit := deps.Config.Character.MaxMP[class]; limit > 0 {
+			mp = min(mp, max(0, limit-baseMP))
+		}
+	}
+	p.MaxHP += hp
+	p.MaxMP += mp
+}

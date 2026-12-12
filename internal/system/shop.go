@@ -45,7 +45,8 @@ func (s *ShopSystem) BuyFromNpc(sess *net.Session, r *packet.Reader, count int, 
 	}
 
 	// 計算總花費
-	var totalCost int64
+	tax := handler.ShopTaxFor(s.deps.Castle, shop.NpcID)
+	var totalCost, totalPayment int64
 	type resolvedItem struct {
 		itemID int32
 		weight int32
@@ -78,6 +79,15 @@ func (s *ShopSystem) BuyFromNpc(sess *net.Session, r *packet.Reader, count int, 
 		if price > math.MaxInt32-totalCost {
 			return
 		}
+		unitPrice, ok := tax.UnitPrice(si.SellingPrice)
+		if !ok {
+			return
+		}
+		payment := int64(unitPrice) * int64(o.qty)
+		if payment > math.MaxInt32-totalPayment {
+			return
+		}
+		totalPayment += payment
 		totalCost += price
 		quantities[si.ItemID] += packed
 		if quantities[si.ItemID] > math.MaxInt32 {
@@ -101,20 +111,8 @@ func (s *ShopSystem) BuyFromNpc(sess *net.Session, r *packet.Reader, count int, 
 		return
 	}
 
-	// 計算稅金（Java: L1TaxCalculator）
-	var castleID int32
-	var taxRate int32
-	if s.deps.Castle != nil && npc != nil {
-		castleID = s.deps.Castle.GetCastleIDByNpcLocation(npc.X, npc.Y, npc.MapID)
-		if castleID > 0 {
-			taxRate = s.deps.Castle.GetTaxRate(castleID)
-		}
-	}
-
-	// 稅金計算（整數除法，匹配 Java）
-	if taxRate < 0 || taxRate > 100 {
-		return
-	}
+	// Eddy L1Shop.payCastleTax / payDiadTax 仍以稅前合計分配城堡收入。
+	castleID, taxRate := tax.CastleID, tax.CastleRate
 	// 城堡稅 = totalCost × taxRate / 100
 	// 國稅 = 城堡稅 × 10 / 100（即城堡稅的 10%，歸阿頓城堡 #7）
 	// 戰爭稅 = totalCost × 15 / 100（固定 15%）
@@ -123,13 +121,7 @@ func (s *ShopSystem) BuyFromNpc(sess *net.Session, r *packet.Reader, count int, 
 	nationalTax := castleTax * 10 / 100
 	warTax := totalCost * 15 / 100
 	diadTax := warTax * 10 / 100
-	totalTax := castleTax + warTax // 城堡稅含國稅，戰爭稅含迪亞得稅
-
-	// 玩家需支付 = 原價 + 總稅金
-	totalPayment := totalCost + totalTax
-	if totalPayment < 0 || totalPayment > math.MaxInt32 {
-		return
-	}
+	totalTax := totalPayment - totalCost
 
 	// 檢查金幣
 	currentGold := int64(player.Inv.GetAdena())
@@ -292,7 +284,7 @@ func (s *ShopSystem) SellToNpc(sess *net.Session, r *packet.Reader, count int, p
 				break
 			}
 		}
-		if !found || purchPrice < 0 {
+		if !found || purchPrice < 0 || invItem.EnchantLvl != 0 {
 			continue
 		}
 

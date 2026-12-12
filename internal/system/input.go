@@ -25,6 +25,7 @@ type InputSystem struct {
 	accountRepo  *persist.AccountRepo
 	charRepo     *persist.CharacterRepo
 	itemRepo     *persist.ItemRepo
+	items        *data.ItemTable
 	buffRepo     *persist.BuffRepo
 	worldState   *world.State
 	mapData      *data.MapDataTable
@@ -73,6 +74,8 @@ func (s *InputSystem) SetHauntedHouse(hh handler.HauntedHouseManager) {
 func (s *InputSystem) SetQuestWorld(qw handler.QuestWorldManager) {
 	s.questWorld = qw
 }
+
+func (s *InputSystem) SetItemTable(items *data.ItemTable) { s.items = items }
 
 func (s *InputSystem) SetLoginSystem(login *LoginSystem) { s.login = login }
 
@@ -184,29 +187,7 @@ func (s *InputSystem) handleDisconnect(sess *net.Session) {
 	if player != nil {
 		clearPlayerTomb(s.worldState, player)
 
-		// Clean up trade if in progress — restore partner's items (items are deducted on add-to-trade)
-		if player.TradePartnerID != 0 {
-			partner := s.worldState.GetByCharID(player.TradePartnerID)
-			if partner != nil {
-				// Restore partner's deducted trade items back to their inventory
-				restoreTradeItemsOnDisconnect(partner)
-				if partner.TradeWindowOpen {
-					sendTradeStatusPacket(partner.Session, 1) // 1 = cancelled
-				}
-				partner.TradePartnerID = 0
-				partner.TradeWindowOpen = false
-				partner.TradeOk = false
-				partner.TradeItems = nil
-				partner.TradeGold = 0
-			}
-			// Disconnecting player's items are lost (they disconnected mid-trade)
-			// Items were already deducted but player is gone — restore to inventory for DB save
-			restoreTradeItemsOnDisconnect(player)
-			player.TradePartnerID = 0
-			player.TradeWindowOpen = false
-			player.TradeItems = nil
-			player.TradeGold = 0
-		}
+		s.cancelDisconnectedTrade(player)
 
 		// 決鬥中斷線：清除對手的決鬥狀態
 		handler.ClearDuelOnDisconnect(player, s.worldState)
@@ -501,78 +482,16 @@ func (s *InputSystem) SessionCount() int {
 	return len(s.store.Raw())
 }
 
-// --- Disconnect cleanup packet helpers ---
-// These duplicate minimal packet building from handler/ to avoid circular imports.
-
-// restoreTradeItemsOnDisconnect restores deducted trade items/gold back to a player's inventory.
-func restoreTradeItemsOnDisconnect(p *world.PlayerInfo) {
-	for _, item := range p.TradeItems {
-		existing := p.Inv.FindByItemID(item.ItemID)
-		wasExisting := existing != nil && item.Stackable
-
-		objID := int32(0)
-		if !item.Stackable {
-			objID = item.ObjectID
-		}
-		newItem := p.Inv.AddItemWithID(objID, item.ItemID, item.Count, item.Name, item.InvGfx, item.Weight, item.Stackable, item.Bless)
-		copyInventoryItemState(newItem, item)
-		if wasExisting {
-			sendChangeItemUsePacket(p.Session, newItem)
-		} else {
-			sendAddItemPacket(p.Session, newItem)
-		}
+// Return both reservations before persisting the disconnected player.
+// The online partner gets the same inventory packets as a normal cancellation.
+func (s *InputSystem) cancelDisconnectedTrade(player *world.PlayerInfo) {
+	if player.TradePartnerID == 0 {
+		return
 	}
-
-	// Restore gold
-	if p.TradeGold > 0 {
-		adena := p.Inv.FindByItemID(world.AdenaItemID)
-		if adena != nil {
-			adena.Count += p.TradeGold
-			sendChangeItemUsePacket(p.Session, adena)
-		} else {
-			newItem := p.Inv.AddItem(world.AdenaItemID, p.TradeGold, "金幣", 0, 0, true, 0)
-			sendAddItemPacket(p.Session, newItem)
-		}
+	if partner := s.worldState.GetByCharID(player.TradePartnerID); partner != nil {
+		cancelPlayerTrade(partner, s.items)
 	}
-}
-
-// sendTradeStatusPacket sends S_TRADESTATUS (opcode 112).
-func sendTradeStatusPacket(sess *net.Session, status byte) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_TRADESTATUS)
-	w.WriteC(status)
-	sess.Send(w.Bytes())
-}
-
-// sendChangeItemUsePacket sends S_CHANGE_ITEM_USE (opcode 24) — update stack count.
-func sendChangeItemUsePacket(sess *net.Session, item *world.InvItem) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_CHANGE_ITEM_USE)
-	w.WriteD(item.ObjectID)
-	w.WriteS(item.Name)
-	w.WriteD(item.Count)
-	w.WriteC(0)
-	sess.Send(w.Bytes())
-}
-
-// sendAddItemPacket sends S_ADD_ITEM (opcode 15) — single item add to inventory.
-// Matches handler/shop.go sendAddItem format.
-func sendAddItemPacket(sess *net.Session, item *world.InvItem) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_ADD_ITEM)
-	w.WriteD(item.ObjectID)
-	w.WriteH(world.ItemDescID(item.ItemID)) // descId — Java: switch(itemId) for material items
-	w.WriteC(item.UseType)
-	w.WriteC(0) // charge count
-	w.WriteH(uint16(item.InvGfx))
-	w.WriteC(world.EffectiveBless(item)) // bless: 3=unidentified
-	w.WriteD(item.Count)
-	w.WriteC(0) // itemStatusX
-	w.WriteS(item.Name)
-	w.WriteC(0) // status bytes length
-	// 尾部固定 11 bytes（Java: S_AddItem 格式）
-	w.WriteC(10) // 固定值 0x0A
-	w.WriteH(0)
-	w.WriteD(0)
-	w.WriteD(0)
-	sess.Send(w.Bytes())
+	cancelPlayerTrade(player, s.items)
 }
 
 // sendHpMeterPacket sends S_HPMeter (opcode 237). 0xFF = clear HP bar.

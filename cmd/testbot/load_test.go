@@ -457,7 +457,7 @@ func fakeTradeServer(t *testing.T, peerA, peerB *fakePeer) error {
 		return errors.New("expected C_ATTR")
 	}
 	r := packet.NewReader(ans)
-	if mode := r.ReadH(); mode != 252 || r.ReadC() != 1 {
+	if mode := r.ReadH(); mode != 252 || r.ReadD() != 2 || r.ReadH() != 252 || r.ReadH() != 1 {
 		return errors.New("bad trade answer")
 	}
 	for _, p := range []*fakePeer{peerA, peerB} {

@@ -51,7 +51,7 @@ func TestEconomyTransfersPostgresRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	for _, file := range []string{"001_phase1.sql", "002_items.sql", "005_warehouse.sql", "006_wal.sql", "008_item_objid.sql", "010_durability.sql", "021_attr_enchant.sql", "025_inns.sql", "028_charge_count.sql", "029_warehouse_item_state.sql", "030_item_last_used.sql", "040_accessory_enchant.sql", "041_economy_inventory_checkpoint.sql"} {
+	for _, file := range []string{"001_phase1.sql", "002_items.sql", "005_warehouse.sql", "006_wal.sql", "008_item_objid.sql", "010_durability.sql", "021_attr_enchant.sql", "025_inns.sql", "028_charge_count.sql", "029_warehouse_item_state.sql", "030_item_last_used.sql", "040_accessory_enchant.sql", "041_economy_inventory_checkpoint.sql", "042_inventory_order.sql"} {
 		b, err := os.ReadFile(filepath.Join("..", "persist", "migrations", file))
 		if err != nil {
 			t.Fatal(err)

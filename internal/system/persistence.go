@@ -176,14 +176,6 @@ func (s *PersistenceSystem) savePlayer(p *world.PlayerInfo, dirtyOnly bool) (boo
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	var playerErr error
-	recordError := func(step string, err error) {
-		if err == nil {
-			return
-		}
-		s.log.Error(step, zap.String("name", p.Name), zap.Error(err))
-		playerErr = errors.Join(playerErr, fmt.Errorf("%s (%s): %w", step, p.Name, err))
-	}
 
 	// 儲存時必須扣除裝備加成和 buff 加成，只保存基礎值。
 	// 否則重新登入時 InitEquipStats / loadAndRestoreBuffs 會重複疊加，造成屬性膨脹。
@@ -200,7 +192,8 @@ func (s *PersistenceSystem) savePlayer(p *world.PlayerInfo, dirtyOnly bool) (boo
 		bMaxHP += b.DeltaMaxHP
 		bMaxMP += b.DeltaMaxMP
 	}
-	row := &persist.CharacterRow{
+	row := persist.CharacterRow{
+		ID:          p.CharID,
 		Name:        p.Name,
 		OriginalStr: p.OriginalStr,
 		OriginalCon: p.OriginalCon,
@@ -233,21 +226,26 @@ func (s *PersistenceSystem) savePlayer(p *world.PlayerInfo, dirtyOnly bool) (boo
 		ElfAttr:     p.ElfAttr,
 		Food:        p.Food,
 	}
-	recordError("自動存檔角色失敗", s.charRepo.SaveCharacter(ctx, row))
-	recordError("自動存檔背包失敗", s.itemRepo.SavePlayerInventory(ctx, p))
-	recordError("自動存檔書籤失敗", s.charRepo.SaveBookmarks(ctx, p.Name, bookmarksToRows(p.Bookmarks)))
-	recordError("自動存檔魔法書失敗", s.charRepo.SaveKnownSpells(ctx, p.Name, p.KnownSpells))
-	if len(p.MapTimeUsed) > 0 {
-		recordError("自動存檔限時地圖時間失敗", s.charRepo.SaveMapTimes(ctx, p.Name, p.MapTimeUsed))
+	// Include pending trade reservations in the same way as disconnect saves.
+	inv, err := p.InventoryForSave()
+	if err == nil {
+		snapshot := persist.PlayerSnapshot{
+			Character:   row,
+			Inventory:   persist.InventorySnapshot{CharID: p.CharID, Inventory: inv, Equipment: &p.Equip},
+			Bookmarks:   bookmarksToRows(p.Bookmarks),
+			KnownSpells: p.KnownSpells,
+			MapTimes:    p.MapTimeUsed,
+			SaveBuffs:   s.buffRepo != nil,
+		}
+		if snapshot.SaveBuffs {
+			snapshot.Buffs = handler.BuffRowsFromPlayer(p)
+		}
+		err = s.charRepo.SavePlayerSnapshot(ctx, snapshot, s.itemRepo.ObserveInventoryPhase)
 	}
-	// Save active buffs (including polymorph state)
-	if s.buffRepo != nil {
-		buffRows := handler.BuffRowsFromPlayer(p)
-		recordError("自動存檔buff失敗", s.buffRepo.SaveBuffs(ctx, p.CharID, buffRows))
-	}
-	if playerErr != nil {
+	if err != nil {
 		p.Dirty = true
-		return false, playerErr
+		s.log.Error("角色存檔失敗", zap.String("name", p.Name), zap.Error(err))
+		return false, fmt.Errorf("角色存檔失敗 (%s): %w", p.Name, err)
 	}
 	p.Dirty = false
 	return true, nil

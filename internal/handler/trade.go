@@ -8,22 +8,22 @@ import (
 	"github.com/l1jgo/server/internal/world"
 )
 
-// yesNoCounter 是 S_Message_YN 交易對話框的全域序號。
-// Java: AtomicInteger(1)，首次 incrementAndGet() 返回 2。
+// Login38 numbers trades from 2. Eddy GameServer.getYesNoCount numbers
+// every S_Message_YN from 1, including non-trade prompts.
 var yesNoCounter atomic.Int32
+var eddyYesNoCounter atomic.Int32
 
 func init() {
 	yesNoCounter.Store(1)
 }
 
 // sendYesNoDialog 發送 S_Message_YN (opcode 219)。
-// Java 格式：
-//   交易（252）：[H 0x0000][D counter][H 0x00fc][S name]  — counter 非零
-//   其他類型：    [H 0x0000][D 0x00000000][H msgType][S args...] — D 固定為 0
+// [H 0][D sequence][H msgType][S args...]
 func sendYesNoDialog(sess *net.Session, msgType uint16, args ...string) {
 	var countVal int32
-	if msgType == 252 {
-		// Java S_Message_YN(String name): 只有交易使用序號
+	if sess.Godot {
+		countVal = eddyYesNoCounter.Add(1)
+	} else if msgType == 252 {
 		countVal = yesNoCounter.Add(1)
 	}
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_YES_NO)
@@ -33,7 +33,7 @@ func sendYesNoDialog(sess *net.Session, msgType uint16, args ...string) {
 	for _, arg := range args {
 		w.WriteS(arg)
 	}
-	sess.Send(w.Bytes())
+	sendAlignedPacket(sess, w)
 }
 
 // SendYesNoDialog 匯出 sendYesNoDialog — 供 system 套件發送 Yes/No 確認對話框。

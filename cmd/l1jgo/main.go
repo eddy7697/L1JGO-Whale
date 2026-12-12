@@ -117,6 +117,9 @@ func run() error {
 		return fmt.Errorf("init logger: %w", err)
 	}
 	defer log.Sync()
+	if len(cfg.UnmappedEddyKeys) > 0 {
+		log.Warn("未套用的 Eddy 設定鍵", zap.Strings("keys", cfg.UnmappedEddyKeys))
+	}
 
 	printBanner(cfg.Server.Name, cfg.Server.ID)
 
@@ -272,7 +275,7 @@ func run() error {
 	}
 	printStat("道具模板", itemTable.Count())
 
-	shopTable, err := data.LoadShopTable("data/yaml/shop_list.yaml")
+	shopTable, err := data.LoadShopTableWithRates("data/yaml/shop_list.yaml", cfg.Rates.ShopSellingPrice, cfg.Rates.ShopPurchasingPrice)
 	if err != nil {
 		return fmt.Errorf("load shop table: %w", err)
 	}
@@ -671,6 +674,7 @@ func run() error {
 	loginSys := system.NewLoginSystem(accountRepo, cfg.Server.MaxOnlineUsers, log)
 	deps.Login = loginSys
 	inputSys.SetLoginSystem(loginSys)
+	inputSys.SetItemTable(itemTable)
 	runner.Register(inputSys)
 	// Phase 1: Event dispatch (double-buffer swap + deliver previous tick's events)
 	runner.Register(system.NewEventDispatchSystem(eventBus))

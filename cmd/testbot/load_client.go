@@ -55,7 +55,7 @@ type invStack struct {
 	Count    int32
 	InvGfx   uint16
 	DescID   uint16 // itemdesc_id（S_AddItem / S_InvList 第二欄）
-	Bless    byte   // 封包 bless：3 = 未鑑定，無法分辨祝福／詛咒版本
+	Bless    byte   // Login38 未鑑定物品以 3 隱藏祝福狀態，Godot 傳實際值
 }
 
 // botClient 是負載模式的無頭客戶端：每連線一個收包 goroutine 獨立解密，
@@ -404,10 +404,14 @@ func (b *botClient) trackInvList(rp *ReceivedPacket) {
 		if statusLen > 0 {
 			_ = r.ReadBytes(statusLen)
 		}
-		_ = r.ReadC()
-		_ = r.ReadH()
-		_ = r.ReadD()
-		_ = r.ReadD()
+		// Entry suffix length excludes its own byte. Login38 uses 10, Godot 23.
+		suffix := int(r.ReadC())
+		if (suffix != 10 && suffix != 23) || r.Remaining() < suffix {
+			return
+		}
+		for i := 0; i < suffix; i++ {
+			_ = r.ReadC()
+		}
 		base := baseItemName(name)
 		b.inv[objID] = &invStack{ObjectID: objID, Name: base, Count: count, InvGfx: gfx, DescID: desc, Bless: bless, ItemID: b.names.lookup(base)}
 	}
@@ -568,16 +572,22 @@ func (b *botClient) sendAskTrade() error {
 	return b.send(packet.NewWriterWithOpcode(packet.C_OPCODE_ASK_XCHG))
 }
 
-// sendTradeAnswer 回覆 S_Message_YN(252) 交易確認：C_Attr [H mode][C yes]。
-func (b *botClient) sendTradeAnswer(yes bool) error {
+// godotAnswer echoes the sequence and message type exactly as CAttr::encode.
+// A one-byte reply would miss regressions where the sequence becomes the answer.
+func godotAnswer(prompt *ReceivedPacket, yes bool) *packet.Writer {
+	r := prompt.NewReader()
+	_ = r.ReadH()
+	seq, kind := r.ReadD(), r.ReadH()
 	w := packet.NewWriterWithOpcode(packet.C_OPCODE_ATTR)
-	w.WriteH(252)
+	w.WriteH(kind)
+	w.WriteD(seq)
+	w.WriteH(kind)
 	if yes {
-		w.WriteC(1)
+		w.WriteH(1)
 	} else {
-		w.WriteC(0)
+		w.WriteH(0)
 	}
-	return b.send(w)
+	return w
 }
 
 func (b *botClient) sendTradeAdd(objectID, count int32) error {

@@ -602,17 +602,18 @@ func (run *loadRun) tradeExchange(init, resp *botClient) error {
 	if err := init.sendAskTrade(); err != nil {
 		return err
 	}
-	if _, err := resp.waitFor(timeout, func(rp *ReceivedPacket) bool {
+	prompt, promptErr := resp.waitFor(timeout, func(rp *ReceivedPacket) bool {
 		if rp.Opcode() != opYesNo {
 			return false
 		}
 		t, name := parseYesNo(rp)
 		return t == 252 && name == init.charName
-	}); err != nil {
-		return fmt.Errorf("等待交易確認視窗: %w%s", err, init.recentChat())
+	})
+	if promptErr != nil {
+		return fmt.Errorf("等待交易確認視窗: %w%s", promptErr, init.recentChat())
 	}
 	// 2. 接受 → 雙方 S_TRADE
-	if err := resp.sendTradeAnswer(true); err != nil {
+	if err := resp.send(godotAnswer(prompt, true)); err != nil {
 		return err
 	}
 	for _, c := range []*botClient{init, resp} {

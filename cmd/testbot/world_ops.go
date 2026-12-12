@@ -126,17 +126,6 @@ func (c *worldClient) sendBuySell(npcObjID int32, resultType byte, id, qty int32
 	return c.sendPkt(w)
 }
 
-func (c *worldClient) sendTradeAnswerW(yes bool) error {
-	w := packet.NewWriterWithOpcode(packet.C_OPCODE_ATTR)
-	w.WriteH(252)
-	if yes {
-		w.WriteC(1)
-	} else {
-		w.WriteC(0)
-	}
-	return c.sendPkt(w)
-}
-
 func (c *worldClient) sendTradeAddW(objectID, count int32) error {
 	w := packet.NewWriterWithOpcode(packet.C_OPCODE_ADD_XCHG)
 	w.WriteD(objectID)
@@ -1643,8 +1632,8 @@ func (run *worldRun) opShopBuyQty(c *worldClient, st *shopState, castleTaxRate i
 	if row == nil {
 		return fmt.Errorf("商店清單沒有 %s（%d 列）", want, len(rows))
 	}
-	if row.Price != it.ShopBuyPrice {
-		return fmt.Errorf("商店列表價 %d 與 manifest shop_buy_price %d 不符", row.Price, it.ShopBuyPrice)
+	if unit := shopPaymentForListPrice(it.ShopBuyPrice, 1, castleTaxRate); int64(row.Price) != unit {
+		return fmt.Errorf("商店列表價 %d 與預期含稅單價 %d 不符", row.Price, unit)
 	}
 	if err := c.sendBuySell(st.npcObjID, 0, row.Index, qty); err != nil {
 		return err
@@ -1873,11 +1862,12 @@ func (run *worldRun) opTrade(init, resp *worldClient) error {
 	if err := init.sendPkt(packet.NewWriterWithOpcode(packet.C_OPCODE_ASK_XCHG)); err != nil {
 		return fail(err)
 	}
-	if _, err := resp.wait(ask, timeout); err != nil {
-		return fail(fmt.Errorf("等待交易確認視窗: %w%s", err, run.tradeAskDiag(init, resp, askStart, askReply, otherAsk)))
+	prompt, promptErr := resp.wait(ask, timeout)
+	if promptErr != nil {
+		return fail(fmt.Errorf("等待交易確認視窗: %w%s", promptErr, run.tradeAskDiag(init, resp, askStart, askReply, otherAsk)))
 	}
 	// 2. 接受 → 雙方 S_TRADE
-	if err := resp.sendTradeAnswerW(true); err != nil {
+	if err := resp.sendPkt(godotAnswer(prompt, true)); err != nil {
 		return fail(err)
 	}
 	for i, c := range pair {

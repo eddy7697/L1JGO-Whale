@@ -90,6 +90,7 @@ func (s *NpcServiceSystem) NpcWeaponEnchant(sess *net.Session, player *world.Pla
 		weapon.DmgByMagic = 0
 		weapon.HitByMagic = 0
 		weapon.DmgMagicExpiry = 0
+		weapon.DmgMagicSkill = 0
 	}
 
 	weapon.DmgByMagic = we.DmgBonus

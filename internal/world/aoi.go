@@ -20,14 +20,51 @@ func toCellCoord(v int32) int32 {
 	return v / cellSize
 }
 
-// AOIGrid tracks which sessions are in which cells.
+type playerCell map[uint64]struct{}
+
+// Most monsters check for nearby players every tick, even on empty maps.
+// Index each occupied cell from the nine possible observer cells. These are
+// references to the original sets, not copies of positions or session IDs.
+type playerNeighborhood struct {
+	cells    [9]playerCell
+	occupied int
+}
+
 type AOIGrid struct {
-	cells map[cellKey]map[uint64]struct{} // cellKey → set of sessionIDs
+	cells  map[cellKey]playerCell
+	nearby map[cellKey]*playerNeighborhood
 }
 
 func NewAOIGrid() *AOIGrid {
 	return &AOIGrid{
-		cells: make(map[cellKey]map[uint64]struct{}),
+		cells:  make(map[cellKey]playerCell),
+		nearby: make(map[cellKey]*playerNeighborhood),
+	}
+}
+
+// Called only on the first arrival or last departure in a cell. Keep the
+// previous dx-major iteration order for equidistant targets in different cells.
+func (g *AOIGrid) indexCell(k cellKey, cell playerCell) {
+	i := 0
+	for dx := int32(-1); dx <= 1; dx++ {
+		for dy := int32(-1); dy <= 1; dy++ {
+			observer := cellKey{mapID: k.mapID, cx: k.cx - dx, cy: k.cy - dy}
+			n := g.nearby[observer]
+			if cell != nil {
+				if n == nil {
+					n = &playerNeighborhood{}
+					g.nearby[observer] = n
+				}
+				n.occupied++
+			} else {
+				n.occupied--
+				if n.occupied == 0 {
+					delete(g.nearby, observer)
+				}
+			}
+			n.cells[i] = cell
+			i++
+		}
 	}
 }
 
@@ -40,8 +77,9 @@ func (g *AOIGrid) Add(sessionID uint64, x, y int32, mapID int16) {
 	k := g.key(x, y, mapID)
 	cell := g.cells[k]
 	if cell == nil {
-		cell = make(map[uint64]struct{})
+		cell = make(playerCell)
 		g.cells[k] = cell
+		g.indexCell(k, cell)
 	}
 	cell[sessionID] = struct{}{}
 }
@@ -54,6 +92,7 @@ func (g *AOIGrid) Remove(sessionID uint64, x, y int32, mapID int16) {
 		delete(cell, sessionID)
 		if len(cell) == 0 {
 			delete(g.cells, k)
+			g.indexCell(k, nil)
 		}
 	}
 }
@@ -72,32 +111,20 @@ func (g *AOIGrid) Move(sessionID uint64, oldX, oldY int32, oldMap int16, newX, n
 // GetNearby returns all session IDs in a 3x3 neighbourhood of cells
 // around the given position. Caller does fine-grained distance filtering.
 func (g *AOIGrid) GetNearby(x, y int32, mapID int16) []uint64 {
-	cx := toCellCoord(x)
-	cy := toCellCoord(y)
-	var result []uint64
-	for dx := int32(-1); dx <= 1; dx++ {
-		for dy := int32(-1); dy <= 1; dy++ {
-			k := cellKey{mapID: mapID, cx: cx + dx, cy: cy + dy}
-			for sid := range g.cells[k] {
-				result = append(result, sid)
-			}
-		}
-	}
-	return result
+	return g.GetNearbyInto(x, y, mapID, nil)
 }
 
 // GetNearbyInto 同 GetNearby，但將結果寫入呼叫方提供的 buffer 以避免分配。
 // 遊戲迴圈為單線程，可安全重用 buffer。
 func (g *AOIGrid) GetNearbyInto(x, y int32, mapID int16, buf []uint64) []uint64 {
 	buf = buf[:0]
-	cx := toCellCoord(x)
-	cy := toCellCoord(y)
-	for dx := int32(-1); dx <= 1; dx++ {
-		for dy := int32(-1); dy <= 1; dy++ {
-			k := cellKey{mapID: mapID, cx: cx + dx, cy: cy + dy}
-			for sid := range g.cells[k] {
-				buf = append(buf, sid)
-			}
+	n := g.nearby[g.key(x, y, mapID)]
+	if n == nil {
+		return buf
+	}
+	for _, cell := range n.cells {
+		for sid := range cell {
+			buf = append(buf, sid)
 		}
 	}
 	return buf

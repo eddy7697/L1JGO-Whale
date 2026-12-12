@@ -631,7 +631,11 @@ func (s *WarehouseSystem) handleWarehouseWithdraw(sess *net.Session, r *packet.R
 			handler.SendItemCountUpdate(sess, item)
 		} else {
 			copyWarehouseCacheState(item, p.wc)
-			handler.SendAddItem(sess, item)
+			var info *data.ItemInfo
+			if s.deps.Items != nil {
+				info = s.deps.Items.Get(item.ItemID)
+			}
+			handler.SendAddItem(sess, item, info)
 		}
 
 		if whType == handler.WhTypeClan {

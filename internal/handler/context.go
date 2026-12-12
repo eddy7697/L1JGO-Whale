@@ -991,6 +991,16 @@ func RegisterAll(reg *packet.Registry, deps *Deps) {
 			HandleWarehousePassword(sess.(*net.Session), r, deps)
 		},
 	)
+	reg.Register(packet.C_OPCODE_INVENTORY_ORDER, inWorldStates,
+		func(sess any, r *packet.Reader) {
+			HandleInventoryOrder(sess.(*net.Session), r, deps)
+		},
+	)
+	reg.Register(packet.C_OPCODE_LOGIN_TO_SERVER_OK, inWorldStates,
+		func(sess any, r *packet.Reader) {
+			HandleChatOptions(sess.(*net.Session), r, deps)
+		},
+	)
 	reg.Register(packet.C_OPCODE_CHAT, inWorldStates,
 		func(sess any, r *packet.Reader) {
 			HandleChat(sess.(*net.Session), r, deps)

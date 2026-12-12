@@ -10,13 +10,13 @@ import (
 
 // worldItemIndex 以封包可見欄位（名稱、inv_gfx、itemdesc_id、bless）辨識物品 ID。
 // 伺服器封包不含 itemID；同名物品（例如 20034 歐西斯頭盔 bless=1 與 220034 bless=2）
-// 只能靠 bless 區分，但未鑑定物品的 bless 一律為 3，此時無法唯一辨識，
+// 可用 bless 區分。Login38 會把未鑑定物品的 bless 隱藏為 3，這時無法唯一辨識，
 // 必須在 holdings 以 object_id 列出候選 ID 交由 DB 核對，不能擅自合併。
 type worldItemIndex struct {
 	byKey map[itemKey][]itemCandidate
 }
 
-// itemKey 只用名稱＋inv_gfx；itemdesc_id 另以兩種合法來源比對（YAML ItemDescID 或 world.ItemDescID）。
+// itemKey 只用名稱＋inv_gfx；itemdesc_id 另以各封包設定可能的值比對。
 type itemKey struct {
 	Name string
 	Gfx  uint16
@@ -25,8 +25,7 @@ type itemKey struct {
 type itemCandidate struct {
 	ID    int32
 	Bless byte
-	// Desc 為封包可能出現的 descID：handler/shop.go 用 YAML itemdesc_id（0 時退回 world.ItemDescID），
-	// system/input.go 的掉落入包只用 world.ItemDescID。
+	// Desc 包含一般說明、特殊材料代碼或缺少說明時的地面圖號。
 	Desc [2]uint16
 }
 
@@ -49,6 +48,11 @@ func buildWorldItemIndex(table *data.ItemTable) *worldItemIndex {
 		worldDesc := world.ItemDescID(id)
 		if yamlDesc == 0 {
 			yamlDesc = worldDesc
+		}
+		// A Godot server may use the ground graphic when neither source
+		// has a description. The DB checker enforces the active profile.
+		if yamlDesc == 0 && worldDesc == 0 {
+			yamlDesc = uint16(info.GrdGfx)
 		}
 		k := itemKey{Name: info.Name, Gfx: uint16(info.InvGfx)}
 		idx.byKey[k] = append(idx.byKey[k], itemCandidate{ID: id, Bless: byte(info.Bless), Desc: [2]uint16{yamlDesc, worldDesc}})

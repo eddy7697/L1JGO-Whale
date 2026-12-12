@@ -2,6 +2,7 @@ package handler
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
@@ -11,14 +12,50 @@ import (
 
 // Chat type constants matching Java C_Chat.
 const (
-	ChatNormal = 0
-	ChatShout  = 2
-	ChatWorld  = 3
-	ChatClan   = 4
-	ChatParty  = 11
-	ChatTrade  = 12
+	ChatNormal    = 0
+	ChatShout     = 2
+	ChatWorld     = 3
+	ChatClan      = 4
+	ChatParty     = 11
+	ChatTrade     = 12
+	ChatPartyOnly = 14
 	// ChatAlliance 定義在 alliance.go（= 15）
 )
+
+// HandleChatOptions decodes Eddy C_LoginToServerOK. Godot also sends
+// {26,0,0} after receiving the player's first S_OwnCharPack.
+func HandleChatOptions(sess *net.Session, r *packet.Reader, deps *Deps) {
+	p := deps.World.GetBySession(sess.ID)
+	if p == nil || r.Remaining() < 2 {
+		return
+	}
+	option, button := r.ReadC(), r.ReadC()
+	off := &p.ChatDisabled
+	if option == 255 {
+		// Two valid banks of combined world/whisper presets, separated by bit 5.
+		switch button &^ 32 {
+		case 90, 91, 94, 95:
+			off.World = button&1 == 0
+			off.Whisper = button&4 == 0
+		}
+		return
+	}
+	if button > 1 {
+		return
+	}
+	switch option {
+	case 0:
+		off.World = button == 0
+	case 2:
+		off.Whisper = button == 0
+	case 6:
+		off.Trade = button == 0
+	case 9:
+		off.Clan = button == 1 // Java uses the opposite polarity for clan chat.
+	case 10:
+		off.Party = button == 0
+	}
+}
 
 // HandleChat processes C_CHAT (opcode 40) — multi-channel chat.
 func HandleChat(sess *net.Session, r *packet.Reader, deps *Deps) {
@@ -34,8 +71,7 @@ func HandleChat(sess *net.Session, r *packet.Reader, deps *Deps) {
 		return
 	}
 
-	// GM commands: intercept "." prefix in normal chat
-	if chatType == ChatNormal && HandleGMCommand(sess, player, text, deps) {
+	if player.Silenced {
 		return
 	}
 	if IsGMChatProhibited(player, deps) {
@@ -43,8 +79,15 @@ func HandleChat(sess *net.Session, r *packet.Reader, deps *Deps) {
 		return
 	}
 
-	// 浮動傷害數字開關（Java: C_Chat 攔截 "dmg" / "DMG" 切換 is_attack_view）
-	if chatType == ChatNormal && (text == "dmg" || text == "DMG") {
+	if chatType == ChatNormal && HandleGMCommand(sess, player, text, deps) {
+		return
+	}
+	if chatType == ChatNormal && text[0] == '$' {
+		chatType, text = ChatTrade, text[1:]
+	}
+
+	// Login38-only floating damage toggle. Eddy sends this text as ordinary chat.
+	if !sess.Godot && chatType == ChatNormal && (text == "dmg" || text == "DMG") {
 		player.AttackView = !player.AttackView
 		if player.AttackView {
 			SendSystemMessage(sess, "傷害數字：開啟")
@@ -60,66 +103,67 @@ func HandleChat(sess *net.Session, r *packet.Reader, deps *Deps) {
 		zap.String("text", text),
 	)
 
+	senderID := player.CharID
+	if player.IsInvisible() {
+		senderID = 0
+	}
 	switch chatType {
 	case ChatNormal:
 		// Normal chat: broadcast to nearby players via S_SAY (opcode 81)
 		msg := fmt.Sprintf("%s: %s", player.Name, text)
-		sendNormalChat(sess, player.CharID, msg)
+		if !IsExcluded(player, player.Name) {
+			sendNormalChat(sess, senderID, msg)
+		}
 		nearby := deps.World.GetNearbyPlayersInShow(player.X, player.Y, player.MapID, sess.ID, player.ShowID)
 		for _, other := range nearby {
 			if !IsExcluded(other, player.Name) {
-				sendNormalChat(other.Session, player.CharID, msg)
+				sendNormalChat(other.Session, senderID, msg)
 			}
 		}
 
 	case ChatShout:
 		// Shout: wider range chat via S_SAY (opcode 81) type 2
 		msg := fmt.Sprintf("<%s> %s", player.Name, text)
-		sendShoutChat(sess, player.CharID, msg, player.X, player.Y)
+		if !IsExcluded(player, player.Name) {
+			sendShoutChat(sess, senderID, msg, player.X, player.Y)
+		}
 		nearby := deps.World.GetNearbyPlayersInShowRange(player.X, player.Y, player.MapID, sess.ID, player.ShowID, 50)
 		for _, other := range nearby {
 			if !IsExcluded(other, player.Name) {
-				sendShoutChat(other.Session, player.CharID, msg, player.X, player.Y)
+				sendShoutChat(other.Session, senderID, msg, player.X, player.Y)
 			}
 		}
 
-	case ChatWorld:
-		if !GMWorldChatEnabled(deps) && !player.IsGM() {
-			return
-		}
-		// Java C_ChatGlobal.java:69-88 阻擋沉默狀態 (SILENCE/AREA_OF_SILENCE/STATUS_POISON_SILENCE) 廣播，GM 不受限。
-		if player.Silenced && !player.IsGM() {
-			return
-		}
-		// World/Global chat requires food and costs food (configurable)
-		if !player.IsGM() {
-			if player.Food < int16(deps.Config.Gameplay.WorldChatMinFood) {
+	case ChatWorld, ChatTrade:
+		gm := player.IsGM()
+		name := player.Name
+		if !gm {
+			cfg := &deps.Config.Gameplay
+			switch {
+			case int(player.Level) < cfg.GlobalChatLevel:
+				SendServerMessageStr(sess, 195, strconv.Itoa(cfg.GlobalChatLevel))
+				return
+			case !GMWorldChatEnabled(deps):
+				SendServerMessage(sess, 510)
+				return
+			case int(player.Food) < cfg.WorldChatMinFood || int(player.Food) < cfg.WorldChatFoodCost:
+				SendServerMessage(sess, 462)
 				return
 			}
-			player.Food -= int16(deps.Config.Gameplay.WorldChatFoodCost)
-			sendPlayerStatus(sess, player)
+			player.Food -= int16(max(0, cfg.WorldChatFoodCost))
+			player.Dirty = true
+			sendFoodUpdate(sess, player.Food)
+		} else if chatType == ChatWorld {
+			name = "******"
 		}
-
-		// World/Global chat: all players via S_MESSAGE (opcode 243)
-		msg := fmt.Sprintf("[%s] %s", player.Name, text)
-		sendGlobalChat(sess, ChatWorld, msg)
+		// Session.encryptFrame copies before encryption. Encode once even for a full world.
+		data := buildGlobalChat(chatType, fmt.Sprintf("[%s] %s", name, text))
 		deps.World.AllPlayers(func(other *world.PlayerInfo) {
-			if other.SessionID != sess.ID && !IsExcluded(other, player.Name) {
-				sendGlobalChat(other.Session, ChatWorld, msg)
+			if !gm && ((chatType == ChatWorld && other.ChatDisabled.World) ||
+				(chatType == ChatTrade && other.ChatDisabled.Trade) || IsExcluded(other, player.Name)) {
+				return
 			}
-		})
-
-	case ChatTrade:
-		if !GMWorldChatEnabled(deps) && !player.IsGM() {
-			return
-		}
-		// Trade chat: all players via S_MESSAGE (opcode 243)
-		msg := fmt.Sprintf("[%s] %s", player.Name, text)
-		sendGlobalChat(sess, ChatTrade, msg)
-		deps.World.AllPlayers(func(other *world.PlayerInfo) {
-			if other.SessionID != sess.ID && !IsExcluded(other, player.Name) {
-				sendGlobalChat(other.Session, ChatTrade, msg)
-			}
+			other.Session.Send(data)
 		})
 
 	case ChatClan:
@@ -131,11 +175,11 @@ func HandleChat(sess *net.Session, r *packet.Reader, deps *Deps) {
 		if clan == nil {
 			return
 		}
-		msg := fmt.Sprintf("{%s} %s", player.Name, text)
+		data := buildGlobalChat(ChatClan, fmt.Sprintf("{%s} %s", player.Name, text))
 		for charID := range clan.Members {
 			member := deps.World.GetByCharID(charID)
-			if member != nil && !IsExcluded(member, player.Name) {
-				sendGlobalChat(member.Session, ChatClan, msg)
+			if member != nil && !member.ChatDisabled.Clan && !IsExcluded(member, player.Name) {
+				member.Session.Send(data)
 			}
 		}
 
@@ -145,11 +189,27 @@ func HandleChat(sess *net.Session, r *packet.Reader, deps *Deps) {
 		if party == nil {
 			return
 		}
-		msg := fmt.Sprintf("((%s)) %s", player.Name, text)
+		data := buildGlobalChat(ChatParty, fmt.Sprintf("(%s) %s", player.Name, text))
 		for _, memberID := range party.Members {
 			member := deps.World.GetByCharID(memberID)
+			if member != nil && !member.ChatDisabled.Party && !IsExcluded(member, player.Name) {
+				member.Session.Send(data)
+			}
+		}
+	case ChatPartyOnly:
+		party := deps.World.ChatParties.GetParty(player.CharID)
+		if party == nil {
+			return
+		}
+		w := packet.NewWriterWithOpcode(packet.S_OPCODE_SAY)
+		w.WriteC(ChatPartyOnly)
+		w.WriteD(senderID)
+		w.WriteS(fmt.Sprintf("(%s) %s", player.Name, text))
+		data := w.Bytes()
+		for _, id := range party.Members {
+			member := deps.World.GetByCharID(id)
 			if member != nil && !IsExcluded(member, player.Name) {
-				sendGlobalChat(member.Session, ChatParty, msg)
+				member.Session.Send(data)
 			}
 		}
 
@@ -188,9 +248,16 @@ func HandleWhisper(sess *net.Session, r *packet.Reader, deps *Deps) {
 		return
 	}
 
+	if minLevel := deps.Config.Gameplay.WhisperChatLevel; int(player.Level) < minLevel {
+		SendServerMessageStr(sess, 404, strconv.Itoa(minLevel))
+		return
+	}
 	target := deps.World.GetByName(targetName)
 	if target == nil {
-		sendServerMessage(sess, 73) // "Character not found"
+		SendServerMessageStr(sess, 73, targetName)
+		return
+	}
+	if target == player {
 		return
 	}
 
@@ -200,7 +267,11 @@ func HandleWhisper(sess *net.Session, r *packet.Reader, deps *Deps) {
 		return
 	}
 
-	// Send to receiver: S_TELL (opcode 67)
+	if target.ChatDisabled.Whisper {
+		SendServerMessageStr(sess, 205, target.Name)
+		return
+	}
+	// Send to receiver: S_TELL (opcode 73)
 	sendWhisperReceive(target.Session, player.Name, text)
 
 	// Send confirmation to sender: S_MESSAGE (opcode 243) type 9
@@ -237,10 +308,14 @@ func sendShoutChat(sess *net.Session, senderID int32, msg string, x, y int32) {
 
 // sendGlobalChat sends S_MESSAGE (opcode 243) — global/clan/trade/whisper-confirm.
 func sendGlobalChat(sess *net.Session, chatType byte, msg string) {
+	sess.Send(buildGlobalChat(chatType, msg))
+}
+
+func buildGlobalChat(chatType byte, msg string) []byte {
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_MESSAGE)
 	w.WriteC(chatType)
 	w.WriteS(msg)
-	sess.Send(w.Bytes())
+	return w.Bytes()
 }
 
 // SendGlobalChat 匯出 sendGlobalChat — 供 system 套件發送全域聊天訊息。
@@ -248,7 +323,7 @@ func SendGlobalChat(sess *net.Session, chatType byte, msg string) {
 	sendGlobalChat(sess, chatType, msg)
 }
 
-// sendWhisperReceive sends S_TELL (opcode 67) — incoming whisper.
+// sendWhisperReceive sends S_TELL (opcode 73) — incoming whisper.
 func sendWhisperReceive(sess *net.Session, senderName, text string) {
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_TELL)
 	w.WriteS(senderName)

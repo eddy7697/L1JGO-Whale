@@ -867,10 +867,7 @@ func appendUint16LE(buf []byte, v uint16) []byte {
 // ---------- Packet helpers (shared with other handler files) ----------
 
 func sendHpUpdate(sess *net.Session, player *world.PlayerInfo) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_HIT_POINT)
-	w.WriteD(player.HP)
-	w.WriteD(player.MaxHP)
-	sess.Send(w.Bytes())
+	SendHpValues(sess, player.HP, player.MaxHP)
 }
 
 // SendHpUpdate 匯出 sendHpUpdate — 供 system 套件發送 HP 更新。
@@ -884,21 +881,47 @@ func SendMpUpdate(sess *net.Session, player *world.PlayerInfo) {
 }
 
 func sendMpUpdate(sess *net.Session, player *world.PlayerInfo) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_MANA_POINT)
-	w.WriteD(player.MP)
-	w.WriteD(player.MaxMP)
-	sess.Send(w.Bytes())
+	SendMpValues(sess, player.MP, player.MaxMP)
+}
+
+// SendHpValues and SendMpValues share the 32-bit limit in Eddy's
+// altsettings.properties. Only the wire value is clamped. A dead player
+// still has zero HP in the simulation.
+func SendHpValues(sess *net.Session, hp, maxHP int32) {
+	sendVitalUpdate(sess, packet.S_OPCODE_HIT_POINT, hp, maxHP, 1)
+}
+
+func SendMpValues(sess *net.Session, mp, maxMP int32) {
+	sendVitalUpdate(sess, packet.S_OPCODE_MANA_POINT, mp, maxMP, 0)
+}
+
+func sendVitalUpdate(sess *net.Session, opcode byte, current, maximum, minimum int32) {
+	if sess.Godot {
+		const limit = 2_000_000_000
+		current = min(max(current, minimum), limit)
+		maximum = min(max(maximum, 1), limit)
+	}
+	w := packet.NewWriterWithOpcode(opcode)
+	w.WriteD(current)
+	w.WriteD(maximum)
+	sendAlignedPacket(sess, w)
 }
 
 // sendBravePacket sends S_SkillBrave (opcode 67) — brave/二段加速 buff.
 // type 0 = cancel, type 1 = brave (勇敢藥水), type 3 = elf brave (精靈餅乾).
 func sendBravePacket(sess *net.Session, charID int32, braveType byte, duration uint16) {
+	SendBravePacket(sess, charID, braveType, duration)
+}
+
+func SendBravePacket(sess *net.Session, charID int32, braveType byte, duration uint16) {
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_SKILLBRAVE)
 	w.WriteD(charID)
 	w.WriteC(braveType)
 	w.WriteH(duration)
-	w.WriteH(0) // padding — Java S_SkillBrave 固定尾碼
-	sess.Send(w.Bytes())
+	if !sess.Godot {
+		w.WriteH(0) // Login38 trailer
+	}
+	sendAlignedPacket(sess, w)
 }
 
 // sendSpeedPacket sends S_SkillHaste (opcode 255) — haste/一段加速 buff.

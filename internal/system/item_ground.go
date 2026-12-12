@@ -260,7 +260,7 @@ func (s *ItemGroundSystem) PickupItem(sess *net.Session, player *world.PlayerInf
 	if wasExisting {
 		handler.SendItemCountUpdate(sess, invItem)
 	} else {
-		handler.SendAddItem(sess, invItem)
+		handler.SendAddItem(sess, invItem, itemInfo)
 	}
 
 	// 更新負重條

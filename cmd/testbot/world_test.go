@@ -85,15 +85,15 @@ func TestWorldManifestBookmarkRequiresScroll(t *testing.T) {
 }
 
 func TestShopPaymentIncludesTaxes(t *testing.T) {
-	// 70008 治癒藥水 37：戰爭稅 37×15/100=5 → 42；城堡稅 10% 再加 3 → 45
+	// 70008 治癒藥水 37：稅率 15% 為 42，合計稅率 25% 為 46
 	if got := shopPaymentForListPrice(37, 1, 0); got != 42 {
 		t.Fatalf("無城堡稅應為 42，得 %d", got)
 	}
-	if got := shopPaymentForListPrice(37, 1, 10); got != 45 {
-		t.Fatalf("城堡稅 10%% 應為 45，得 %d", got)
+	if got := shopPaymentForListPrice(37, 1, 10); got != 46 {
+		t.Fatalf("城堡稅 10%% 應為 46，得 %d", got)
 	}
-	if got := shopPaymentForListPrice(37, 3, 0); got != 111+16 {
-		t.Fatalf("三瓶：111 + 戰爭稅 16 = 127，得 %d", got)
+	if got := shopPaymentForListPrice(37, 3, 0); got != 42*3 {
+		t.Fatalf("三瓶含稅單價 42 × 3 = 126，得 %d", got)
 	}
 }
 
@@ -650,6 +650,44 @@ func TestWorldTradeAddPredicatesDistinguishGoldAndItem(t *testing.T) {
 	}
 	if _, err := c.wait(wi, 50*time.Millisecond); err != errTimeout {
 		t.Fatalf("藥水等待者不得被金幣封包滿足: %v", err)
+	}
+}
+
+func TestWorldInventoryBothSuffixWidths(t *testing.T) {
+	for _, n := range []byte{10, 23} {
+		b := &botClient{names: testNames(), inv: map[int32]*invStack{}}
+		w := packet.NewWriterWithOpcode(opInvList)
+		w.WriteC(2)
+		for i, name := range []string{"金幣", "治癒藥水"} {
+			w.WriteD(int32(91 + i))
+			w.WriteBytes(make([]byte, 7))
+			w.WriteD(int32(8 + i))
+			w.WriteC(0)
+			w.WriteS(name)
+			w.WriteC(1)
+			w.WriteC(44)
+			w.WriteC(n)
+			w.WriteBytes(make([]byte, n))
+		}
+		b.trackInvList(&ReceivedPacket{Raw: w.RawBytes()})
+		if len(b.inv) != 2 || b.inv[92] == nil || b.inv[92].ItemID != 40010 || b.inv[92].Count != 9 {
+			t.Fatalf("suffix %d: %+v", n, b.inv)
+		}
+	}
+}
+
+func TestWorldGodotStatusWeight(t *testing.T) {
+	raw := make([]byte, 53)
+	raw[0], raw[16], raw[24], raw[38], raw[41] = opWorldStatus, 44, 33, 121, 251
+	c := &worldClient{botClient: &botClient{}}
+	c.trackLoginState(&ReceivedPacket{Raw: raw})
+	if c.weight242 != 121 || c.hp != 44 || c.mp != 33 {
+		t.Fatalf("Godot login hp=%d mp=%d weight=%d", c.hp, c.mp, c.weight242)
+	}
+	raw[38] = 88
+	c.handle(&ReceivedPacket{Raw: raw}, false)
+	if c.weight242 != 88 {
+		t.Fatalf("Godot live weight=%d", c.weight242)
 	}
 }
 
@@ -1400,7 +1438,7 @@ func sellListPacket(npcObjID int32) *ReceivedPacket {
 		w.WriteH(1)
 		w.WriteD(29)
 		w.WriteH(2)
-		w.WriteD(37)
+		w.WriteD(42) // 基價 37 加 15% 戰爭稅，按單價取整
 		w.WriteS("治癒藥水")
 		w.WriteC(0)
 		w.WriteH(7)
@@ -1475,12 +1513,8 @@ func runPurchaseWithLoot(t *testing.T, lootBeforeList bool, withMsg bool) error 
 			loot() // 掉落在送出購買之後到達
 			time.Sleep(20 * time.Millisecond)
 		}
-		// 購買 2 瓶：扣 74 + 戰爭稅 11 = 85；藥水 +2
-		base := int32(1000)
-		if lootBeforeList || !lootBeforeList {
-			base = 1045
-		}
-		c.packets <- goldCount(90, base-85)
+		// 兩個時序都已收到掉落的 45 金幣，兩瓶藥水共扣 42 × 2。
+		c.packets <- goldCount(90, 1045-84)
 		c.packets <- potionCount(70, 12)
 	}()
 	c.setOp("shop_buy")
@@ -2078,7 +2112,7 @@ func TestWorldExplainedGainsKeepCommitOrderWhenMessageMatchesAfterSnapshot(t *te
 }
 
 // 端到端：補給購買前，一筆已證實掉落 +45 已入帳（基準 1045），其時間戳不早於購買快照（同 tick）。
-// 舊實作把 45 再算一次，預期金幣 1005 對實際 960 永遠不符而逾時（load301 的失敗型態）；正確行為是精確通過。
+// 舊實作重複計算 45 金幣，預期的 1006 與實際的 961 永遠不符而逾時（load301 的失敗型態）。
 func TestWorldPurchaseExactAfterLootAlreadyCountedInBaseline(t *testing.T) {
 	m := exampleWorldManifest()
 	run := &worldRun{cfg: &loadConfig{OpTimeout: 500 * time.Millisecond}, m: m, events: newEventLog(20), sched: map[string]*schedStats{}, actorAchieved: map[int]int64{},
@@ -2133,15 +2167,15 @@ func TestWorldPurchaseExactAfterLootAlreadyCountedInBaseline(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 		c.packets <- sellListPacket(4242)
 		time.Sleep(40 * time.Millisecond)
-		// 購買 2 瓶：扣 74 + 戰爭稅 11 = 85 → 960；藥水 +2 → 12
-		c.packets <- goldCount(90, 960)
+		// 購買 2 瓶扣 42 × 2，餘額為 961 金幣、12 瓶藥水。
+		c.packets <- goldCount(90, 961)
 		c.packets <- potionCount(70, 12)
 	}()
 	defer c.setOp("idle")
 	if err := run.opShopBuyQty(c, st, 0, 2); err != nil {
-		t.Fatalf("基準已含掉落時購買精確核對應成立（金幣 1045−85=960、藥水 +2）: %v", err)
+		t.Fatalf("基準已含掉落時購買精確核對應成立（金幣 1045−84=961、藥水 +2）: %v", err)
 	}
-	if c.committedCount(40308) != 960 || c.committedCount(40010) != 12 {
+	if c.committedCount(40308) != 961 || c.committedCount(40010) != 12 {
 		t.Fatalf("購買後餘額: 金幣 %d 藥水 %d", c.committedCount(40308), c.committedCount(40010))
 	}
 }

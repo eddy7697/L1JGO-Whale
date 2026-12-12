@@ -363,7 +363,9 @@ func (s *PetSystem) AddPetExp(pet *world.PetInfo, expGain int32) {
 	if expGain <= 0 || s.deps.Scripting == nil {
 		return
 	}
-	pet.Exp += expGain
+	// Java CalcExp.AddExpPet：寵物停在 51 級門檻前一點。
+	maxExp := s.deps.Scripting.ExpForLevel(51) - 1
+	pet.Exp = int32(min(int64(maxExp), int64(pet.Exp)+int64(expGain)))
 
 	maxLevel := int16(50) // Java: 寵物最高 50 級
 	for {
@@ -810,7 +812,7 @@ func (s *PetSystem) givePetCollarItem(sess *net.Session, player *world.PlayerInf
 		return nil
 	}
 	item := player.Inv.AddItem(itemID, 1, collarTmpl.Name, collarTmpl.InvGfx, collarTmpl.Weight, false, 0)
-	handler.SendAddItem(sess, item)
+	handler.SendAddItem(sess, item, collarTmpl)
 	return item
 }
 

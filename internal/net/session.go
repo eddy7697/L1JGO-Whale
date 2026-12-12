@@ -23,8 +23,9 @@ var firstPacket = [11]byte{
 // Session represents a single client connection. Network I/O runs in
 // dedicated goroutines; game state is accessed only from the game loop.
 type Session struct {
-	ID   uint64
-	conn net.Conn
+	ItemDescNoGfxFallback bool // immutable after version negotiation
+	ID                    uint64
+	conn                  net.Conn
 
 	cipher *Cipher
 	state  atomic.Int32 // packet.SessionState stored as int32
@@ -36,6 +37,7 @@ type Session struct {
 	IP          string
 	AccountName string
 	CharName    string
+	Godot       bool // Eddy 3.80c packet layout, selected at version handshake by the game loop
 
 	outBuf [][]byte // buffered packets, flushed by OutputSystem (game loop only)
 

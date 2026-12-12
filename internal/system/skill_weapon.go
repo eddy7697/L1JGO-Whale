@@ -258,6 +258,7 @@ func applySkillWeaponEnchant(weapon *world.InvItem, skill *data.SkillInfo) {
 	case 107:
 		weapon.DmgByMagic = 5
 	}
+	weapon.DmgMagicSkill = skill.SkillID
 	weapon.DmgMagicExpiry = skill.BuffDuration * 5
 }
 
@@ -298,6 +299,7 @@ func (s *SkillSystem) executeTargetedWeaponEnchant(sess *net.Session, player *wo
 		handler.SendWeaponEnchantIcon(sess, 747, uint16(skill.BuffDuration), true)
 	} else if skill.SkillID == 107 {
 		handler.SendWeaponEnchantIcon(sess, 2951, uint16(skill.BuffDuration), true)
+		handler.SendGodotBuffIcon(sess, 107, skill.BuffDuration, s.deps)
 	}
 }
 

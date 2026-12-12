@@ -28,8 +28,10 @@ type persistedWorldObject struct {
 	Identified, Equipped bool
 }
 type worldPacketCatalog struct {
-	items  *data.ItemTable
-	byName map[string][]int32
+	useGroundDesc bool
+	godot         bool
+	items         *data.ItemTable
+	byName        map[string][]int32
 }
 
 func loadWorldPacketCatalog(root string) (*worldPacketCatalog, error) {
@@ -72,6 +74,9 @@ func (c *worldPacketCatalog) candidates(o worldObjectHolding) []int32 {
 		if desc == 0 {
 			desc = fallback
 		}
+		if desc == 0 && fallback == 0 && c.useGroundDesc {
+			desc, fallback = uint16(it.GrdGfx), uint16(it.GrdGfx)
+		}
 		if o.Desc != desc && o.Desc != fallback {
 			continue
 		}
@@ -105,7 +110,9 @@ func (c *worldPacketCatalog) verifyObjects(actor int, objects []worldObjectHoldi
 			return fmt.Errorf("actor%d object%d claimed template%d outside candidates", actor, o.ObjectID, o.ItemID)
 		}
 		effectiveBless := d.Bless
-		if !d.Identified && d.Bless < 128 {
+		// Eddy S_InvList and S_AddItem write the raw blessing separately
+		// from the identification status. Only Login38 masks this value.
+		if !c.godot && !d.Identified && d.Bless < 128 {
 			effectiveBless = 3
 		}
 		if o.Bless != effectiveBless {

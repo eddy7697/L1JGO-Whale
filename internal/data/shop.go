@@ -2,6 +2,7 @@ package data
 
 import (
 	"fmt"
+	"math"
 	"os"
 
 	"gopkg.in/yaml.v3"
@@ -18,7 +19,7 @@ type ShopItem struct {
 
 // Shop holds the sell/buy item lists for one NPC.
 type Shop struct {
-	NpcID      int32
+	NpcID           int32
 	SellingItems    []*ShopItem // items NPC sells to player (selling_price >= 0)
 	PurchasingItems []*ShopItem // items NPC buys from player (purchasing_price >= 0)
 }
@@ -57,6 +58,15 @@ type shopListFile struct {
 
 // LoadShopTable loads NPC shop data from a YAML file.
 func LoadShopTable(path string) (*ShopTable, error) {
+	return LoadShopTableWithRates(path, 1, 1)
+}
+
+// LoadShopTableWithRates 共用同一份啟動時定價的清單，顯示與交易都不再重算倍率。
+// Java L1ShopBuyOrderList.add 以整包定售價，L1Shop.assess 以單件定回收價。
+func LoadShopTableWithRates(path string, sellRate, buyRate float64) (*ShopTable, error) {
+	if !(sellRate > 0 && buyRate > 0) || math.IsInf(sellRate, 0) || math.IsInf(buyRate, 0) {
+		return nil, fmt.Errorf("shop rates must be positive and finite")
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read shop_list: %w", err)
@@ -81,9 +91,19 @@ func LoadShopTable(path string) (*ShopTable, error) {
 				item.PackCount = 1
 			}
 			if item.SellingPrice >= 0 {
+				price := float64(item.SellingPrice) * sellRate
+				if price > math.MaxInt32 {
+					return nil, fmt.Errorf("shop %d item %d selling price overflow", entry.NpcID, item.ItemID)
+				}
+				item.SellingPrice = int32(price)
 				shop.SellingItems = append(shop.SellingItems, item)
 			}
 			if item.PurchasingPrice >= 0 {
+				price := float64(item.PurchasingPrice) * buyRate / float64(item.PackCount)
+				if price > math.MaxInt32 {
+					return nil, fmt.Errorf("shop %d item %d purchasing price overflow", entry.NpcID, item.ItemID)
+				}
+				item.PurchasingPrice = int32(price)
 				shop.PurchasingItems = append(shop.PurchasingItems, item)
 			}
 		}

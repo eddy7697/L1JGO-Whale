@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/l1jgo/server/internal/data"
 	"github.com/l1jgo/server/internal/handler"
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/persist"
@@ -390,85 +391,79 @@ func (s *TradeSystem) addTradeItemToPlayer(receiver *world.PlayerInfo, item *wor
 	if wasExisting {
 		handler.SendItemCountUpdate(receiver.Session, newItem)
 	} else {
-		handler.SendAddItem(receiver.Session, newItem)
+		handler.SendAddItem(receiver.Session, newItem, itemInfo)
 	}
 	handler.SendWeightUpdate(receiver.Session, receiver)
 }
 
 // addGoldToPlayer 將金幣加入接收方（來源已扣除）。
 func (s *TradeSystem) addGoldToPlayer(receiver *world.PlayerInfo, amount int32) {
-	adena := receiver.Inv.FindByItemID(world.AdenaItemID)
-	if adena != nil {
-		adena.Count += amount
-		handler.SendItemCountUpdate(receiver.Session, adena)
-	} else {
-		newItem := receiver.Inv.AddItem(world.AdenaItemID, amount, "金幣", 0, 0, true, 1)
-		handler.SendAddItem(receiver.Session, newItem)
-	}
+	addTradeGold(receiver, amount, s.deps.Items)
 	handler.SendWeightUpdate(receiver.Session, receiver)
+}
+
+func addTradeGold(p *world.PlayerInfo, amount int32, items *data.ItemTable) {
+	if adena := p.Inv.FindByItemID(world.AdenaItemID); adena != nil {
+		adena.Count += amount
+		handler.SendItemCountUpdate(p.Session, adena)
+		return
+	}
+	var info *data.ItemInfo
+	if items != nil {
+		info = items.Get(world.AdenaItemID)
+	}
+	name, gfx, weight, bless := "金幣", int32(0), int32(0), byte(1)
+	if info != nil {
+		name, gfx, weight, bless = info.Name, info.InvGfx, info.Weight, byte(info.Bless)
+	}
+	gold := p.Inv.AddItem(world.AdenaItemID, amount, name, gfx, weight, true, bless)
+	if info != nil {
+		gold.UseType = info.UseTypeID
+	}
+	handler.SendAddItem(p.Session, gold, info)
 }
 
 // cancelTrade 取消交易，歸還物品，清除狀態。
 func (s *TradeSystem) cancelTrade(p1 *world.PlayerInfo, p2 *world.PlayerInfo) {
-	s.restoreTradeItems(p1)
-	if p1.TradeWindowOpen {
-		sendTradeStatus(p1.Session, 1)
-	}
-	clearTradeState(p1)
-
+	cancelPlayerTrade(p1, s.deps.Items)
 	if p2 != nil {
-		s.restoreTradeItems(p2)
-		if p2.TradeWindowOpen {
-			sendTradeStatus(p2.Session, 1)
-		}
-		clearTradeState(p2)
+		cancelPlayerTrade(p2, s.deps.Items)
 	}
-
 	s.deps.Log.Debug("交易已取消", zap.String("player", p1.Name))
 }
 
-// restoreTradeItems 歸還已扣除的交易物品和金幣回玩家背包。
-func (s *TradeSystem) restoreTradeItems(p *world.PlayerInfo) {
+// cancelPlayerTrade 歸還本人的交易物品和金幣，手動取消和斷線共用。
+func cancelPlayerTrade(p *world.PlayerInfo, items *data.ItemTable) {
 	for _, item := range p.TradeItems {
-		itemInfo := s.deps.Items.Get(item.ItemID)
-		stackable := false
-		name := item.Name
-		invGfx := item.InvGfx
-		weight := item.Weight
+		var itemInfo *data.ItemInfo
+		if items != nil {
+			itemInfo = items.Get(item.ItemID)
+		}
+		stackable := item.Stackable
 		if itemInfo != nil {
 			stackable = itemInfo.Stackable || item.ItemID == world.AdenaItemID
-			name = itemInfo.Name
-			invGfx = itemInfo.InvGfx
-			weight = itemInfo.Weight
 		}
-
-		existing := p.Inv.FindByItemID(item.ItemID)
-		wasExisting := existing != nil && stackable
-
+		wasExisting := stackable && p.Inv.FindByItemID(item.ItemID) != nil
 		objID := int32(0)
 		if !stackable {
 			objID = item.ObjectID
 		}
-		newItem := p.Inv.AddItemWithID(objID, item.ItemID, item.Count, name, invGfx, weight, stackable, item.Bless)
+		newItem := p.Inv.AddItemWithID(objID, item.ItemID, item.Count, item.Name, item.InvGfx, item.Weight, stackable, item.Bless)
 		copyInventoryItemState(newItem, item)
 		if wasExisting {
 			handler.SendItemCountUpdate(p.Session, newItem)
 		} else {
-			handler.SendAddItem(p.Session, newItem)
+			handler.SendAddItem(p.Session, newItem, itemInfo)
 		}
 	}
-
 	if p.TradeGold > 0 {
-		adena := p.Inv.FindByItemID(world.AdenaItemID)
-		if adena != nil {
-			adena.Count += p.TradeGold
-			handler.SendItemCountUpdate(p.Session, adena)
-		} else {
-			newItem := p.Inv.AddItem(world.AdenaItemID, p.TradeGold, "金幣", 0, 0, true, 1)
-			handler.SendAddItem(p.Session, newItem)
-		}
+		addTradeGold(p, p.TradeGold, items)
 	}
 	handler.SendWeightUpdate(p.Session, p)
+	if p.TradeWindowOpen {
+		sendTradeStatus(p.Session, 1)
+	}
+	clearTradeState(p)
 }
 
 // clearTradeState 重置所有交易相關欄位。

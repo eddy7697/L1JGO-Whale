@@ -120,6 +120,12 @@ func (s *FishingSystem) Tick(player *world.PlayerInfo) {
 	// 隨機獲得魚
 	fish := rollFishReward()
 	if fish != 0 {
+		// Java FishingTimeController.successFishing：計算 2 × RateXp，不套用擊殺懲罰。
+		if s.deps.Config != nil && s.deps.Scripting != nil && s.deps.Items != nil && s.deps.Items.Get(fish) != nil {
+			if gain := scaledExp(2 * s.deps.Config.Rates.ExpRate); gain > 0 {
+				addExp(player, gain, s.deps)
+			}
+		}
 		// Java FishingTimeController.successFishing: 背包放不下 → 停止釣魚，魚掉地上並保護 10 秒
 		if s.dropFishIfCannotCarry(player, fish) {
 			return

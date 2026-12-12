@@ -792,10 +792,7 @@ func handleNpcDeath(npc *world.NpcInfo, killer *world.PlayerInfo, nearby []*worl
 	expGain := int32(0)
 	if npc.Impl != "L1Guard" {
 		// 事件與日誌沿用「套用倍率後的 NPC 經驗」作為擊殺經驗量。
-		expGain = npc.Exp
-		if deps.Config.Rates.ExpRate > 0 {
-			expGain = int32(float64(expGain) * deps.Config.Rates.ExpRate)
-		}
+		expGain = scaledExp(float64(npc.Exp) * deps.Config.Rates.ExpRate)
 
 		// 經驗、善惡依仇恨與隊伍分配，寵物按自身仇恨份額取得（Java: CalcExp.calcExp）
 		if len(npc.HateList) == 0 && killer != nil && !killer.Dead && npc.Exp > 0 {
@@ -807,6 +804,7 @@ func handleNpcDeath(npc *world.NpcInfo, killer *world.PlayerInfo, nearby []*worl
 
 		// 掉落物品（支援自動分配隊伍）
 		handler.GiveDrops(killer, npc, deps)
+		awardMonsterKarma(killer, npc, deps)
 	}
 
 	// 清空仇恨列表（防止殘留影響重生）
@@ -905,7 +903,10 @@ const (
 // 升級 HP/MP 公式在 Lua（scripts/core/levelup.lua）。
 // 經驗值表在 Lua（scripts/core/tables.lua）。
 func addExp(player *world.PlayerInfo, expGain int32, deps *handler.Deps) {
-	player.Exp += expGain
+	// Eddy ExpTable.MAX_EXP 是 100 級門檻，角色最高為 99 級。
+	const maxExp = 0x6ecf16da
+	player.Exp = int32(min(int64(maxExp), int64(player.Exp)+int64(expGain)))
+	player.Dirty = true
 
 	newLevel := deps.Scripting.LevelFromExp(int(player.Exp))
 	leveledUp := false
@@ -915,8 +916,7 @@ func addExp(player *world.PlayerInfo, expGain int32, deps *handler.Deps) {
 
 		// 透過 Lua 擲骰每級 HP/MP 成長
 		result := deps.Scripting.CalcLevelUp(int(player.ClassType), int(player.Con), int(player.Wis))
-		player.MaxHP += int32(result.HP)
-		player.MaxMP += int32(result.MP)
+		applyLevelGrowth(player, int32(result.HP), int32(result.MP), deps)
 		player.HP = player.MaxHP // 升級時滿血
 		player.MP = player.MaxMP
 	}
@@ -937,11 +937,10 @@ func addExp(player *world.PlayerInfo, expGain int32, deps *handler.Deps) {
 	}
 
 	if leveledUp {
-		player.Dirty = true
 		// 發送完整狀態更新（客戶端偵測等級變化後自動播放升級特效）
 		handler.SendPlayerStatus(player.Session, player)
 		if mrChanged {
-			handler.SendMagicStatus(player.Session, byte(player.SP), int32(player.MR))
+			handler.SendMagicStatus(player.Session, player, byte(player.SP))
 		}
 
 		// 51 級以上顯示加點對話框

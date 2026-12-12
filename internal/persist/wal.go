@@ -84,15 +84,17 @@ func (r *WALRepo) WriteWAL(ctx context.Context, entries []WALEntry) error {
 	return commitEconomyTx(ctx, tx)
 }
 
+const checkpointInventorySQL = `UPDATE economic_wal SET
+		from_saved = from_saved OR from_char=$1,
+		to_saved = to_saved OR to_char=$1,
+		processed = (from_saved OR from_char=$1) AND (to_saved OR to_char=$1)
+		WHERE NOT processed AND (from_char=$1 OR to_char=$1)`
+
 // checkpointInventoryWAL acknowledges only this player's side, in the same
 // transaction as its FULL inventory. A successful batch alone is not evidence
 // that every participant's inventory was saved (e.g. disconnected/clean players).
 func checkpointInventoryWAL(ctx context.Context, tx pgx.Tx, charID int32) error {
-	_, err := tx.Exec(ctx, `UPDATE economic_wal SET
-		from_saved = from_saved OR from_char=$1,
-		to_saved = to_saved OR to_char=$1,
-		processed = (from_saved OR from_char=$1) AND (to_saved OR to_char=$1)
-		WHERE NOT processed AND (from_char=$1 OR to_char=$1)`, charID)
+	_, err := tx.Exec(ctx, checkpointInventorySQL, charID)
 	return err
 }
 

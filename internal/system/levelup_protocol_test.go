@@ -12,7 +12,7 @@ import (
 // Eddy L1PcInstance.levelUp 以 S_OwnCharStatus 通知新等級，前面沒有 S_Exp。
 // 客戶端必須在完整狀態封包中仍能觀察到舊等級 -> 新等級的轉換。
 func TestLevelUpFirstLevelNotificationIsFullStatusLikeJava(t *testing.T) {
-	for _, levels := range [][2]int{{1, 2}, {1, 5}, {49, 50}} {
+	for _, levels := range [][2]int{{1, 2}, {1, 5}, {49, 50}, {50, 51}, {98, 99}} {
 		t.Run(fmt.Sprintf("%d_to_%d", levels[0], levels[1]), func(t *testing.T) {
 			ws := world.NewState()
 			deps := newSkillTestSystem(t, ws).deps

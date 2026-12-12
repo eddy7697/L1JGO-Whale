@@ -66,6 +66,7 @@ type InvItem struct {
 	// Java: L1ItemInstance.setSkillWeaponEnchant / setSkillArmorEnchant
 	DmgByMagic     int16 // +damage from weapon enchant magic
 	HitByMagic     int16 // +hit from weapon enchant magic
+	DmgMagicSkill  int32 // source skill for the Godot enchant icon
 	DmgMagicExpiry int   // ticks remaining (0 = no effect)
 	AcByMagic      int16 // AC bonus from BLESSED_ARMOR (skill 21), typically 3 (applied as -3 AC)
 	AcMagicExpiry  int   // ticks remaining (0 = no effect)

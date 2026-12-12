@@ -71,7 +71,7 @@ func (s *DeathSystem) KillPlayer(player *world.PlayerInfo) {
 	// 發送 HP 更新（0）
 	handler.SendHpUpdate(player.Session, player)
 
-	// Lua 經驗懲罰（scripts/core/levelup.lua）：等級經驗範圍的 5%
+	// Lua 經驗懲罰（scripts/core/levelup.lua）：依等級扣除下一級所需經驗的 0～10%
 	applyDeathExpPenalty(player, s.deps)
 	handler.SendExpUpdate(player.Session, player.Level, player.Exp)
 

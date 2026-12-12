@@ -104,41 +104,72 @@ func sendAddItem(sess *net.Session, item *world.InvItem, optInfo ...*data.ItemIn
 	}
 
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_ADD_ITEM)
-	w.WriteD(item.ObjectID) // item object ID
-	// descId 優先用 YAML itemdesc_id（涵蓋大部分裝備如大馬士革刀=235），為 0 時 fallback hardcoded（spell 素材如 40318=166）
-	descID := uint16(0)
-	if itemInfo != nil && itemInfo.ItemDescID != 0 {
-		descID = uint16(itemInfo.ItemDescID)
-	}
-	if descID == 0 {
-		descID = world.ItemDescID(item.ItemID)
-	}
-	w.WriteH(descID)
-	w.WriteC(item.UseType)                 // use type
-	w.WriteC(byte(item.ChargeCount))       // charge count
-	w.WriteH(uint16(item.InvGfx))         // inventory graphic ID
-	w.WriteC(world.EffectiveBless(item))   // bless: 3=unidentified, else actual
-	w.WriteD(item.Count)                   // stack count
-	w.WriteC(itemStatusX(item, itemInfo))  // itemStatusX
-	w.WriteS(buildViewName(item, itemInfo)) // display name
-	// Status bytes: include item stats for identified items
-	if item.Identified && itemInfo != nil {
-		statusBytes := buildStatusBytes(item, itemInfo)
-		if len(statusBytes) > 0 {
-			w.WriteC(byte(len(statusBytes)))
-			w.WriteBytes(statusBytes)
-		} else {
-			w.WriteC(0)
-		}
+	writeInventoryEntry(w, sess, item, itemInfo)
+	sendInventoryPacket(sess, w)
+}
+
+func sendInventoryPacket(sess *net.Session, w *packet.Writer) {
+	if sess.Godot {
+		sess.Send(w.RawBytes())
 	} else {
-		w.WriteC(0)
+		sess.Send(w.Bytes())
 	}
-	// 尾部固定 11 bytes（Java: S_AddItem 與 S_InvList 共用格式）
-	w.WriteC(10) // 固定值 0x0A
+}
+
+// Eddy S_InvList and S_AddItem share the exact same record. Godot
+// InventoryEntry::decode_after advances by a fixed 24-byte suffix.
+func writeInventoryEntry(w *packet.Writer, sess *net.Session, item *world.InvItem, info *data.ItemInfo) {
+	w.WriteD(item.ObjectID)
+	if sess.Godot {
+		w.WriteH(inventoryDescription(item.ItemID, info, sess.ItemDescNoGfxFallback))
+	} else if info != nil && info.ItemDescID != 0 {
+		w.WriteH(uint16(info.ItemDescID))
+	} else {
+		w.WriteH(world.ItemDescID(item.ItemID))
+	}
+	w.WriteC(item.UseType)
+	w.WriteC(byte(item.ChargeCount))
+	w.WriteH(uint16(item.InvGfx))
+	if sess.Godot {
+		w.WriteC(item.Bless)
+	} else {
+		w.WriteC(world.EffectiveBless(item))
+	}
+	w.WriteD(item.Count)
+	w.WriteC(itemStatusX(item, info))
+	w.WriteS(buildViewName(item, info))
+	status := buildStatusBytes(item, info)
+	w.WriteC(byte(len(status)))
+	w.WriteBytes(status)
+	if !sess.Godot {
+		w.WriteC(10)
+		w.WriteH(0)
+		w.WriteD(0)
+		w.WriteD(0)
+		return
+	}
+	w.WriteC(0x17)
+	w.WriteC(0)
 	w.WriteH(0)
+	w.WriteH(0)
+	enchant := byte(item.EnchantLvl)
+	// Java checks getType() == 10, shared by three ItemTable categories.
+	if info != nil && (info.Type == "spellbook" || info.Type == "belt" || info.Type == "gauntlet") {
+		enchant = 0
+	}
+	w.WriteC(enchant)
+	w.WriteD(item.ObjectID)
 	w.WriteD(0)
 	w.WriteD(0)
-	sess.Send(w.Bytes())
+	switch {
+	case item.Bless >= 128:
+		w.WriteD(3) // sealed
+	case (info != nil && info.Tradeable) || (info == nil && item.ItemID == world.AdenaItemID):
+		w.WriteD(7)
+	default:
+		w.WriteD(2)
+	}
+	w.WriteC(0)
 }
 
 // sendRemoveInventoryItem sends S_REMOVE_INVENTORY (opcode 57) — item removed.
@@ -197,45 +228,10 @@ func sendInvList(sess *net.Session, inv *world.Inventory, items *data.ItemTable)
 			itemInfo = items.Get(item.ItemID)
 		}
 
-		w.WriteD(item.ObjectID)
-		// descId 優先用 YAML itemdesc_id（涵蓋大部分裝備如大馬士革刀=235），為 0 時 fallback hardcoded
-		descID := uint16(0)
-		if itemInfo != nil && itemInfo.ItemDescID != 0 {
-			descID = uint16(itemInfo.ItemDescID)
-		}
-		if descID == 0 {
-			descID = world.ItemDescID(item.ItemID)
-		}
-		w.WriteH(descID)
-		w.WriteC(item.UseType) // use type
-		w.WriteC(byte(item.ChargeCount))          // charge count
-		w.WriteH(uint16(item.InvGfx))            // inv gfx
-		w.WriteC(world.EffectiveBless(item))      // bless: 3=unidentified
-		w.WriteD(item.Count)                      // count
-		w.WriteC(itemStatusX(item, itemInfo))     // itemStatusX
-		// 顯示名稱（含強化前綴、數量後綴、裝備後綴）
-		viewName := buildViewName(item, itemInfo)
-		w.WriteS(viewName)
-		// 狀態欄位：僅已鑑定物品
-		if item.Identified && itemInfo != nil {
-			statusBytes := buildStatusBytes(item, itemInfo)
-			if len(statusBytes) > 0 {
-				w.WriteC(byte(len(statusBytes)))
-				w.WriteBytes(statusBytes)
-			} else {
-				w.WriteC(0)
-			}
-		} else {
-			w.WriteC(0)
-		}
-		// 尾部固定 11 bytes（Java: S_InvList / S_AddItem 共用）
-		w.WriteC(10) // 固定值 0x0A
-		w.WriteH(0)
-		w.WriteD(0)
-		w.WriteD(0)
+		writeInventoryEntry(w, sess, item, itemInfo)
 	}
 
-	sess.Send(w.Bytes())
+	sendInventoryPacket(sess, w)
 }
 
 // --- 匯出封裝（供 system 套件使用） ---

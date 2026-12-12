@@ -58,6 +58,10 @@ func sendAbilityScores(sess *net.Session, p *world.PlayerInfo) {
 	w.WriteH(uint16(p.WaterRes))
 	w.WriteH(uint16(p.WindRes))
 	w.WriteH(uint16(p.EarthRes))
+	if sess.Godot {
+		sess.Send(w.RawBytes()) // S_OwnCharAttrDef does not use getBytes().
+		return
+	}
 	sess.Send(w.Bytes())
 }
 

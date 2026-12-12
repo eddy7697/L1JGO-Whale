@@ -19,6 +19,7 @@ var economyTestMigrations = []string{
 	"008_item_objid.sql", "010_durability.sql", "021_attr_enchant.sql", "023_auction.sql",
 	"024_houses_extend.sql", "025_inns.sql", "028_charge_count.sql", "029_warehouse_item_state.sql",
 	"030_item_last_used.sql", "040_accessory_enchant.sql", "041_economy_inventory_checkpoint.sql",
+	"042_inventory_order.sql",
 }
 
 // These tests simulate process loss by discarding live inventories at each save
@@ -144,6 +145,32 @@ func TestEconomyRecoveryPostgresRoundTrip(t *testing.T) {
 			t.Fatalf("second startup: %d, %v", n, err)
 		}
 	}
+	t.Run("saved backpack ranks survive reload and new unranked rows follow", func(t *testing.T) {
+		reset()
+		inventory := inv(101, 0,
+			&world.InvItem{ObjectID: 503, ItemID: 1, Count: 1},
+			&world.InvItem{ObjectID: 501, ItemID: 2, Count: 2},
+			&world.InvItem{ObjectID: 502, ItemID: 3, Count: 3})
+		if err := items.SavePlayerInventory(ctx, &world.PlayerInfo{CharID: 101, Inv: inventory}); err != nil {
+			t.Fatal(err)
+		}
+		var rank int
+		if err := pool.QueryRow(ctx, "SELECT sort_order FROM character_items WHERE obj_id=501").Scan(&rank); err != nil || rank != 2 {
+			t.Fatalf("saved rank=%d, err=%v", rank, err)
+		}
+		// Physical insertion order must not override a player's saved order.
+		exec("UPDATE character_items SET sort_order = CASE obj_id WHEN 503 THEN 3 WHEN 501 THEN 1 ELSE 2 END")
+		exec("INSERT INTO character_items(char_id,item_id,obj_id) VALUES(101,4,505),(101,5,504)")
+		got, err := items.LoadByCharID(ctx, 101)
+		if err != nil || len(got) != 5 {
+			t.Fatalf("reload: %v, %v", got, err)
+		}
+		for i, want := range []int32{501, 502, 503, 505, 504} {
+			if got[i].ObjID != want {
+				t.Fatalf("slot %d object %d, want %d", i, got[i].ObjID, want)
+			}
+		}
+	})
 	t.Run("full inventory batch preserves distinct rows and copied equipment", func(t *testing.T) {
 		reset()
 		inventory := fullInventory()

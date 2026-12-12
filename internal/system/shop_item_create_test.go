@@ -55,6 +55,9 @@ func TestShopBuyFromNpcUsesItemCreate(t *testing.T) {
 
 	sys.BuyFromNpc(sess, packet.NewReader(w.RawBytes()), 1, player, shop, nil)
 
+	if got := player.Inv.GetAdena(); got != 1000-57*3 {
+		t.Fatalf("單包定價取整後再乘包數，餘額=%d", got)
+	}
 	if itemCreate.calls != 1 {
 		t.Fatalf("ItemCreate 呼叫次數錯誤：got %d want 1", itemCreate.calls)
 	}

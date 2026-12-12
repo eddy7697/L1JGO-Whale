@@ -5476,6 +5476,7 @@
     family: elmore
     tameable: true
   - npc_id: 45226
+    karma: 2
     name: 混沌的司祭
     nameid: '$3780'
     impl: L1Monster
@@ -5504,6 +5505,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45227
+    karma: 2
     name: 混沌的司祭
     nameid: '$3780'
     impl: L1Monster
@@ -5615,6 +5617,7 @@
     tameable: false
     poison_atk: 1
   - npc_id: 45231
+    karma: 2
     name: 混沌的司祭
     nameid: '$3780'
     impl: L1Monster
@@ -5643,6 +5646,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45232
+    karma: 2
     name: 混沌的信徒
     nameid: '$3782'
     impl: L1Monster
@@ -7786,6 +7790,7 @@
     family: pirate
     tameable: false
   - npc_id: 45315
+    karma: -2
     name: 炎魔的分身
     nameid: '$3414'
     impl: L1Monster
@@ -8726,6 +8731,7 @@
     family: doppel
     tameable: false
   - npc_id: 45353
+    karma: 2
     name: 混沌的司祭
     nameid: '$3780'
     impl: L1Monster
@@ -8754,6 +8760,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45354
+    karma: 2
     name: 混沌的信徒
     nameid: '$3782'
     impl: L1Monster
@@ -9758,6 +9765,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45391
+    karma: -2
     name: 炎魔的思克巴
     nameid: '$3517'
     impl: L1Monster
@@ -10891,6 +10899,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45450
+    karma: -2
     name: 炎魔的思克巴女皇
     nameid: '$3518'
     impl: L1Monster
@@ -11783,6 +11792,7 @@
     family: daemon
     tameable: false
   - npc_id: 45482
+    karma: -2
     name: 炎魔的小惡魔
     nameid: '$3515'
     impl: L1Monster
@@ -12007,6 +12017,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45490
+    karma: 2
     name: 混沌的司祭
     nameid: '$3780'
     impl: L1Monster
@@ -12035,6 +12046,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45491
+    karma: 2
     name: 混沌的信徒
     nameid: '$3782'
     impl: L1Monster
@@ -13256,6 +13268,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45536
+    karma: 5
     name: 死亡的司祭
     nameid: '$3781'
     impl: L1Monster
@@ -13423,6 +13436,7 @@
     agro: true
     tameable: false
   - npc_id: 45542
+    karma: 10
     name: 死亡的司祭
     nameid: '$3781'
     impl: L1Monster
@@ -13451,6 +13465,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45543
+    karma: 2
     name: 混沌的司祭
     nameid: '$3780'
     impl: L1Monster
@@ -13479,6 +13494,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45544
+    karma: 2
     name: 混沌的信徒
     nameid: '$3782'
     impl: L1Monster
@@ -14020,6 +14036,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45569
+    karma: -2
     name: 炎魔的巴風特
     nameid: '$3519'
     impl: L1Monster
@@ -14048,6 +14065,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45570
+    karma: 30
     name: 墮落的司祭
     nameid: '$2655'
     impl: L1Monster
@@ -14076,6 +14094,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45571
+    karma: 30
     name: 墮落的司祭
     nameid: '$2655'
     impl: L1Monster
@@ -14186,6 +14205,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45575
+    karma: 10
     name: 死亡的司祭
     nameid: '$3781'
     impl: L1Monster
@@ -14214,6 +14234,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45576
+    karma: 2
     name: 混沌的司祭
     nameid: '$3780'
     impl: L1Monster
@@ -14298,6 +14319,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45579
+    karma: -2
     name: 炎魔的巴列斯
     nameid: '$3520'
     impl: L1Monster
@@ -14381,6 +14403,7 @@
     tameable: false
     poison_atk: 1
   - npc_id: 45582
+    karma: 30
     name: 墮落的司祭
     nameid: '$2655'
     impl: L1Monster
@@ -14517,6 +14540,7 @@
     agro: true
     tameable: false
   - npc_id: 45587
+    karma: 30
     name: 墮落的司祭
     nameid: '$2655'
     impl: L1Monster
@@ -14758,6 +14782,7 @@
     agro: true
     tameable: false
   - npc_id: 45596
+    karma: 10
     name: 火焰之影親衛兵
     nameid: '$3785'
     impl: L1Monster
@@ -14786,6 +14811,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45597
+    karma: 10
     name: 死亡的司祭
     nameid: '$3781'
     impl: L1Monster
@@ -14814,6 +14840,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45598
+    karma: 10
     name: 死亡的司祭
     nameid: '$3781'
     impl: L1Monster
@@ -14842,6 +14869,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45599
+    karma: 2
     name: 混沌的司祭
     nameid: '$3780'
     impl: L1Monster
@@ -15011,6 +15039,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45605
+    karma: 30
     name: 墮落的司祭
     nameid: '$2655'
     impl: L1Monster
@@ -15498,6 +15527,7 @@
     agro: true
     tameable: false
   - npc_id: 45623
+    karma: 20
     name: 火焰之影親衛兵
     nameid: '$3785'
     impl: L1Monster
@@ -15526,6 +15556,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45624
+    karma: 20
     name: 火焰之影親衛兵
     nameid: '$3785'
     impl: L1Monster
@@ -15554,6 +15585,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45625
+    karma: 100
     name: 混沌
     nameid: '$3778'
     impl: L1Monster
@@ -15583,6 +15615,7 @@
     tameable: false
     poison_atk: 1
   - npc_id: 45626
+    karma: 2
     name: 混沌的司祭
     nameid: '$3780'
     impl: L1Monster
@@ -15611,6 +15644,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45627
+    karma: 2
     name: 混沌的司祭
     nameid: '$3780'
     impl: L1Monster
@@ -15639,6 +15673,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45628
+    karma: 20
     name: 火焰之影親衛兵
     nameid: '$3785'
     impl: L1Monster
@@ -15667,6 +15702,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45629
+    karma: 20
     name: 火焰之影親衛兵
     nameid: '$3785'
     impl: L1Monster
@@ -15695,6 +15731,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45630
+    karma: 20
     name: 火焰之影親衛兵
     nameid: '$3785'
     impl: L1Monster
@@ -15723,6 +15760,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45631
+    karma: 20
     name: 火焰之影親衛兵
     nameid: '$3785'
     impl: L1Monster
@@ -15751,6 +15789,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45632
+    karma: 20
     name: 火焰之影親衛兵
     nameid: '$3785'
     impl: L1Monster
@@ -15966,6 +16005,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 45647
+    karma: -2
     name: 炎魔的惡魔
     nameid: '$3516'
     impl: L1Monster
@@ -16662,6 +16702,7 @@
     agro: true
     tameable: false
   - npc_id: 45674
+    karma: 100
     name: 死亡
     nameid: '$3779'
     impl: L1Monster
@@ -16690,6 +16731,7 @@
     family: chaos
     tameable: false
   - npc_id: 45675
+    karma: 100
     name: 火焰之影
     nameid: '$3777'
     impl: L1Monster
@@ -16941,6 +16983,7 @@
     agro: true
     tameable: false
   - npc_id: 45685
+    karma: 100
     name: 墮落
     nameid: '$3407'
     impl: L1Monster
@@ -18343,6 +18386,7 @@
     tameable: false
     poison_atk: 1
   - npc_id: 45736
+    karma: -2
     name: 小惡魔
     nameid: '$2112'
     impl: L1Monster
@@ -18425,6 +18469,7 @@
     agro_family: 1
     tameable: true
   - npc_id: 45739
+    karma: -6
     name: 土之 守護者
     nameid: '$4330 $4326'
     impl: L1Monster
@@ -18451,6 +18496,7 @@
     agro: true
     tameable: false
   - npc_id: 45740
+    karma: -6
     name: 水之 守護者
     nameid: '$4327 $4326'
     impl: L1Monster
@@ -18477,6 +18523,7 @@
     agro: true
     tameable: false
   - npc_id: 45741
+    karma: -6
     name: 火之 守護者
     nameid: '$4328 $4326'
     impl: L1Monster
@@ -18503,6 +18550,7 @@
     agro: true
     tameable: false
   - npc_id: 45742
+    karma: -6
     name: 風之 守護者
     nameid: '$4329 $4326'
     impl: L1Monster
@@ -18529,6 +18577,7 @@
     agro: true
     tameable: false
   - npc_id: 45743
+    karma: -6
     name: 諾納
     nameid: '$4331'
     impl: L1Monster
@@ -18555,6 +18604,7 @@
     agro: true
     tameable: false
   - npc_id: 45744
+    karma: -6
     name: 小狄高
     nameid: '$4333'
     impl: L1Monster
@@ -18582,6 +18632,7 @@
     tameable: false
     poison_atk: 1
   - npc_id: 45745
+    karma: -6
     name: 狄高
     nameid: '$4332'
     impl: L1Monster
@@ -18609,6 +18660,7 @@
     tameable: false
     poison_atk: 1
   - npc_id: 45746
+    karma: -7
     name: 小安加斯
     nameid: '$4335'
     impl: L1Monster
@@ -18635,6 +18687,7 @@
     agro: true
     tameable: false
   - npc_id: 45747
+    karma: -10
     name: 安加斯
     nameid: '$4334'
     impl: L1Monster
@@ -18661,6 +18714,7 @@
     agro: true
     tameable: false
   - npc_id: 45748
+    karma: -5
     name: 小巴薩斯
     nameid: '$4337'
     impl: L1Monster
@@ -18687,6 +18741,7 @@
     agro: true
     tameable: false
   - npc_id: 45749
+    karma: -8
     name: 小巴薩斯
     nameid: '$4337'
     impl: L1Monster
@@ -18713,6 +18768,7 @@
     agro: true
     tameable: false
   - npc_id: 45750
+    karma: -8
     name: 巴薩斯
     nameid: '$4336'
     impl: L1Monster
@@ -18739,6 +18795,7 @@
     agro: true
     tameable: false
   - npc_id: 45751
+    karma: -10
     name: 巴薩斯
     nameid: '$4336'
     impl: L1Monster
@@ -18765,6 +18822,7 @@
     agro: true
     tameable: false
   - npc_id: 45752
+    karma: -120
     name: 炎魔
     nameid: '$2114'
     impl: L1Monster
@@ -18791,6 +18849,7 @@
     agro: true
     tameable: false
   - npc_id: 45753
+    karma: -120
     name: 炎魔
     nameid: '$2114'
     impl: L1Monster
@@ -27441,6 +27500,7 @@
     agro: true
     tameable: false
   - npc_id: 46068
+    karma: -1
     name: 火炎蛋
     nameid: '$1570'
     impl: L1Monster
@@ -27467,6 +27527,7 @@
     agro: true
     tameable: false
   - npc_id: 46069
+    karma: -1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -27519,6 +27580,7 @@
     agro: true
     tameable: false
   - npc_id: 46071
+    karma: -1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -27571,6 +27633,7 @@
     agro: true
     tameable: false
   - npc_id: 46073
+    karma: -1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -27597,6 +27660,7 @@
     agro: true
     tameable: false
   - npc_id: 46074
+    karma: -1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -27623,6 +27687,7 @@
     agro: true
     tameable: false
   - npc_id: 46075
+    karma: -1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -27649,6 +27714,7 @@
     agro: true
     tameable: false
   - npc_id: 46076
+    karma: -1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -27675,6 +27741,7 @@
     agro: true
     tameable: false
   - npc_id: 46077
+    karma: -1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -27701,6 +27768,7 @@
     agro: true
     tameable: false
   - npc_id: 46078
+    karma: -1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -27727,6 +27795,7 @@
     agro: true
     tameable: false
   - npc_id: 46079
+    karma: -1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -27753,6 +27822,7 @@
     agro: true
     tameable: false
   - npc_id: 46080
+    karma: -1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -27780,6 +27850,7 @@
     tameable: false
     poison_atk: 1
   - npc_id: 46081
+    karma: -1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -27807,6 +27878,7 @@
     tameable: false
     poison_atk: 1
   - npc_id: 46082
+    karma: -5
     name: 巡邏兵 1
     nameid: '$4987 1'
     impl: L1Monster
@@ -27834,6 +27906,7 @@
     family: daemon
     tameable: false
   - npc_id: 46083
+    karma: -5
     name: 巡邏兵 2
     nameid: '$4987 2'
     impl: L1Monster
@@ -27861,6 +27934,7 @@
     family: daemon
     tameable: false
   - npc_id: 46084
+    karma: -5
     name: 巡邏兵 3
     nameid: '$4987 3'
     impl: L1Monster
@@ -27888,6 +27962,7 @@
     family: daemon
     tameable: false
   - npc_id: 46085
+    karma: -5
     name: 巡邏兵 4
     nameid: '$4987 4'
     impl: L1Monster
@@ -27915,6 +27990,7 @@
     family: daemon
     tameable: false
   - npc_id: 46086
+    karma: -5
     name: 巡邏兵 5
     nameid: '$4987 5'
     impl: L1Monster
@@ -27942,6 +28018,7 @@
     family: daemon
     tameable: false
   - npc_id: 46087
+    karma: -5
     name: 巡邏兵 6
     nameid: '$4987 6'
     impl: L1Monster
@@ -27969,6 +28046,7 @@
     family: daemon
     tameable: false
   - npc_id: 46088
+    karma: -5
     name: 巡邏兵 7
     nameid: '$4987 7'
     impl: L1Monster
@@ -27996,6 +28074,7 @@
     family: daemon
     tameable: false
   - npc_id: 46089
+    karma: -5
     name: 巡邏兵 8
     nameid: '$4987 8'
     impl: L1Monster
@@ -28023,6 +28102,7 @@
     family: daemon
     tameable: false
   - npc_id: 46090
+    karma: -5
     name: 巡邏兵 9
     nameid: '$4987 9'
     impl: L1Monster
@@ -28050,6 +28130,7 @@
     family: daemon
     tameable: false
   - npc_id: 46091
+    karma: -5
     name: 哨兵
     nameid: '$4988'
     impl: L1Monster
@@ -28077,6 +28158,7 @@
     family: daemon
     tameable: false
   - npc_id: 46092
+    karma: 1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -28105,6 +28187,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46093
+    karma: 1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -28133,6 +28216,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46094
+    karma: 1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -28161,6 +28245,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46095
+    karma: 1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -28189,6 +28274,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46096
+    karma: 1
     name: 被拋棄的魔族
     nameid: '$4986'
     impl: L1Monster
@@ -28217,6 +28303,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46097
+    karma: 5
     name: 巡邏兵 1
     nameid: '$4987 1'
     impl: L1Monster
@@ -28245,6 +28332,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46098
+    karma: 5
     name: 巡邏兵 2
     nameid: '$4987 2'
     impl: L1Monster
@@ -28273,6 +28361,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46099
+    karma: 5
     name: 巡邏兵 3
     nameid: '$4987 3'
     impl: L1Monster
@@ -28301,6 +28390,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46100
+    karma: 5
     name: 巡邏兵 4
     nameid: '$4987 4'
     impl: L1Monster
@@ -28329,6 +28419,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46101
+    karma: 5
     name: 巡邏兵 5
     nameid: '$4987 5'
     impl: L1Monster
@@ -28357,6 +28448,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46102
+    karma: 5
     name: 巡邏兵 6
     nameid: '$4987 6'
     impl: L1Monster
@@ -28385,6 +28477,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46103
+    karma: 5
     name: 巡邏兵 7
     nameid: '$4987 7'
     impl: L1Monster
@@ -28413,6 +28506,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46104
+    karma: 5
     name: 巡邏兵 8
     nameid: '$4987 8'
     impl: L1Monster
@@ -28441,6 +28535,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46105
+    karma: 5
     name: 巡邏兵 9
     nameid: '$4987 9'
     impl: L1Monster
@@ -28469,6 +28564,7 @@
     agro_family: 1
     tameable: false
   - npc_id: 46106
+    karma: 5
     name: 哨兵
     nameid: '$4988'
     impl: L1Monster
@@ -64306,6 +64402,7 @@
     agro: true
     tameable: false
   - npc_id: 81082
+    karma: 100
     name: 火焰之影
     nameid: '$3777'
     impl: L1Monster

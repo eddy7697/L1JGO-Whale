@@ -1,10 +1,11 @@
-param([ValidateSet('fixture','persistence')][string]$Suite='fixture')
+param([ValidateSet('fixture','persistence','login')][string]$Suite='fixture')
 # Validate only in a fresh loopback test database.
 $ErrorActionPreference = 'Stop'
 $taskContainer = 'codex-world-fixture-' + [guid]::NewGuid().ToString('N').Substring(0,12)
 $taskPassword = [guid]::NewGuid().ToString('N')
 $taskDB = 'l1jload_' + [guid]::NewGuid().ToString('N').Substring(0,12)
 $oldLoadDSN = $env:L1JGO_LOAD_DSN
+$oldLoginDSN = $env:L1JGO_TEST_LOGIN_DSN
 $taskPGEnvironment = @{}
 foreach ($entry in Get-ChildItem Env: | Where-Object { $_.Name -like 'PG*' }) { $taskPGEnvironment[$entry.Name]=$entry.Value }
 $taskCreated = $false
@@ -15,7 +16,7 @@ try {
     $taskCreated=$true
     $ready=$false
     for ($i=0;$i -lt 60;$i++) {
-        & docker exec $taskContainer pg_isready -U fixture -d $taskDB *> $null
+        & docker exec $taskContainer pg_isready -h 127.0.0.1 -U fixture -d $taskDB *> $null
         if ($LASTEXITCODE -eq 0) { $ready=$true;break }
         Start-Sleep -Milliseconds 500
     }
@@ -26,7 +27,10 @@ try {
     $env:L1JGO_LOAD_DSN="postgres://fixture:${taskPassword}@127.0.0.1:${taskPort}/${taskDB}?sslmode=disable"
     Push-Location (Split-Path -Parent $PSScriptRoot)
     try {
-        if ($Suite -eq 'persistence') {
+        if ($Suite -eq 'login') {
+            $env:L1JGO_TEST_LOGIN_DSN = $env:L1JGO_LOAD_DSN
+            go test ./internal/system -run '^TestLoginPostgres(Assets|Lifecycle)$' -count=1 -timeout 5m -v
+        } elseif ($Suite -eq 'persistence') {
             go test ./internal/system -run '^TestAutoSavePostgres$' -count=1 -timeout 5m -v
         } else {
             go test ./cmd/loadfixture -run '^TestWorldFixturePostgres$' -count=1 -timeout 5m -v
@@ -35,6 +39,7 @@ try {
     } finally { Pop-Location }
 } finally {
     $env:L1JGO_LOAD_DSN=$oldLoadDSN
+    $env:L1JGO_TEST_LOGIN_DSN=$oldLoginDSN
     foreach ($name in $taskPGEnvironment.Keys) { Set-Item -LiteralPath "Env:$name" -Value $taskPGEnvironment[$name] }
     if ($taskCreated) { & docker rm --force --volumes $taskContainer | Out-Null }
 }

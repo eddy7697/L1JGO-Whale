@@ -172,8 +172,9 @@ func (s *NpcAISystem) tickMonsterAI(npc *world.NpcInfo) {
 	if target == nil && npc.Agro {
 		nearbyPlayers = s.npcNearbyPlayersLikeJava(npc)
 		bestDist := int32(999)
+		karma := monsterKarma(npc, s.deps)
 		for _, p := range nearbyPlayers {
-			if !s.npcCanAcquireTargetLikeJava(npc, p) {
+			if friendlyToMonster(p, npc.NpcID, karma) || !s.npcCanAcquireTargetLikeJava(npc, p) {
 				continue
 			}
 			// Skip players in safety zones (Java: getZoneType() == 1)
@@ -196,10 +197,11 @@ func (s *NpcAISystem) tickMonsterAI(npc *world.NpcInfo) {
 
 	// 附近無玩家 → 回家 + 跳過 Lua（複用 agro 掃描結果，避免重複 AOI 查詢）
 	if target == nil {
-		if nearbyPlayers == nil {
-			nearbyPlayers = s.npcNearbyPlayersLikeJava(npc)
+		hasPlayers := len(nearbyPlayers) > 0
+		if !npc.Agro {
+			hasPlayers = s.world.HasNearbyPlayerInShow(npc.X, npc.Y, npc.MapID, npc.ShowID)
 		}
-		if len(nearbyPlayers) == 0 {
+		if !hasPlayers {
 			// 無目標 + 無附近玩家 → 傳送回出生點
 			if npc.X != npc.SpawnX || npc.Y != npc.SpawnY {
 				s.npcTeleportHome(npc)
@@ -2581,10 +2583,7 @@ func buildNpcUseAttackSkill(casterID, targetID int32, damage int16, heading int1
 }
 
 func sendHPUpdate(sess *gonet.Session, hp, maxHP int32) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_HIT_POINT)
-	w.WriteD(hp)
-	w.WriteD(maxHP)
-	sess.Send(w.Bytes())
+	handler.SendHpValues(sess, hp, maxHP)
 }
 
 // ---------- NPC Debuff 計時 ----------

@@ -23,6 +23,8 @@ import (
 )
 
 type options struct {
+	useGroundDesc               bool
+	godot                       bool // selected by the isolated server TOML, never inferred from observed items
 	spawnSnapshot               string
 	mode, prefix, runtime       string
 	worldLayout, source, report string
@@ -34,7 +36,7 @@ func main() {
 	var o options
 	flag.StringVar(&o.mode, "mode", "seed", "seed, verify, or check-config")
 	flag.StringVar(&o.prefix, "account-prefix", "load", "fixture account prefix")
-	flag.StringVar(&o.runtime, "runtime", "", "new isolated runtime directory (seed only)")
+	flag.StringVar(&o.runtime, "runtime", "", "isolated runtime directory for seed or world verification")
 	flag.IntVar(&o.clients, "clients", 12, "even number of test accounts")
 	flag.IntVar(&o.slots, "slots", 32, "inventory slots including gold and potion")
 	flag.Int64Var(&o.withdrawals, "withdrawals", 0, "confirmed withdrawals including warmup")
@@ -102,6 +104,14 @@ func run(o options) error {
 	}
 	defer pool.Close()
 	if o.worldLayout != "" {
+		if o.mode == "verify" && o.runtime != "" {
+			cfg, err := config.Load(filepath.Join(o.runtime, "server.toml"))
+			if err != nil || cfg.Database.DSN != dsn {
+				return errors.New("world verification requires the matching isolated server configuration")
+			}
+			o.godot = cfg.Godot.Enabled
+			o.useGroundDesc = o.godot && !cfg.Godot.ItemDescNoGfxFallback
+		}
 		return runWorldFixture(ctx, pool, o)
 	}
 	if o.mode == "verify" {

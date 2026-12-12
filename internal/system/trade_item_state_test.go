@@ -135,7 +135,9 @@ func TestDisconnectTradeRestorePreservesItemState(t *testing.T) {
 	player.TradeItems = []*world.InvItem{&tradeCopy}
 	player.Inv.RemoveItem(objectID, 1)
 
-	restoreTradeItemsOnDisconnect(player)
+	player.TradePartnerID = 200
+	input := &InputSystem{worldState: world.NewState()}
+	input.cancelDisconnectedTrade(player)
 
 	assertTradeItemStatePreserved(t, player.Inv.FindByObjectID(objectID), objectID)
 }

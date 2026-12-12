@@ -220,20 +220,7 @@ func (c *worldClient) trackLoginState(rp *ReceivedPacket) {
 			c.weight242 = r.ReadC()
 		}
 	case opWorldStatus:
-		r := rp.NewReader()
-		if r.ReadD() == c.charID || c.charID == 0 {
-			_ = r.ReadC()
-			_ = r.ReadD()
-			for i := 0; i < 6; i++ {
-				_ = r.ReadC()
-			}
-			c.hp, c.maxHP = r.ReadD(), r.ReadD()
-			c.mp, c.maxMP = r.ReadD(), r.ReadD()
-			_ = r.ReadD()
-			_ = r.ReadD()
-			_ = r.ReadC()
-			c.weight242 = r.ReadC()
-		}
+		c.applyOwnStatus(rp)
 	case opWorldHP:
 		r := rp.NewReader()
 		c.hp, c.maxHP = r.ReadD(), r.ReadD()
@@ -251,6 +238,33 @@ func (c *worldClient) trackLoginState(rp *ReceivedPacket) {
 				delete(c.equipped, obj)
 			}
 		}
+	}
+}
+
+// applyOwnStatus is shared by the login backlog and live dispatcher under stateMu.
+// Both clients have 32-bit HP/MP. Godot uses one byte of AC (53 bytes total);
+// Login38 uses four (56 bytes). Only a complete weight field updates the bar.
+func (c *worldClient) applyOwnStatus(rp *ReceivedPacket) {
+	r := rp.NewReader()
+	if id := r.ReadD(); (id != c.charID && c.charID != 0) || len(rp.Raw) < 32 {
+		return
+	}
+	_ = r.ReadC() // level
+	_ = r.ReadD() // exp
+	for i := 0; i < 6; i++ {
+		_ = r.ReadC()
+	}
+	c.hp, c.maxHP = r.ReadD(), r.ReadD()
+	c.mp, c.maxMP = r.ReadD(), r.ReadD()
+	if len(rp.Raw) == 53 {
+		_ = r.ReadC()
+	} else {
+		_ = r.ReadD()
+	}
+	if r.Remaining() >= 6 {
+		_ = r.ReadD() // game time
+		_ = r.ReadC() // food
+		c.weight242 = r.ReadC()
 	}
 }
 
@@ -365,22 +379,7 @@ func (c *worldClient) handle(rp *ReceivedPacket, recordAssets bool) {
 		}
 		c.mu.Unlock()
 	case opWorldStatus:
-		// S_OwnCharStatus：[D id][C lv][D exp][C str][C int][C wis][C dex][C con][C cha][D hp][D maxhp][D mp][D maxmp]
-		// 登入與重生時的完整生命值只在此封包；滿 MP 不會另送 S_MANA_POINT。
-		r := rp.NewReader()
-		if r.ReadD() == c.charID || c.charID == 0 {
-			_ = r.ReadC()
-			_ = r.ReadD()
-			for i := 0; i < 6; i++ {
-				_ = r.ReadC()
-			}
-			c.hp, c.maxHP = r.ReadD(), r.ReadD()
-			c.mp, c.maxMP = r.ReadD(), r.ReadD()
-			_ = r.ReadD() // AC
-			_ = r.ReadD() // game time
-			_ = r.ReadC() // food
-			c.weight242 = r.ReadC()
-		}
+		c.applyOwnStatus(rp)
 	case packet.S_OPCODE_EVENT:
 		// S_PacketBox 子碼 10 = 負重條更新 [C 10][C weight242]
 		r := rp.NewReader()
@@ -460,10 +459,7 @@ func (c *worldClient) handle(rp *ReceivedPacket, recordAssets bool) {
 	}
 	if autoReply {
 		// 對方發出組隊邀請：partner 自動同意（Java C_Attr 953/954）。
-		w := packet.NewWriterWithOpcode(packet.C_OPCODE_ATTR)
-		w.WriteH(ynType)
-		w.WriteC(1)
-		_ = c.sendPkt(w)
+		_ = c.sendPkt(godotAnswer(rp, true))
 	}
 }
 
