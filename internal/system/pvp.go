@@ -362,15 +362,14 @@ func (s *PvPSystem) AddLawfulFromNpc(killer *world.PlayerInfo, npcLawful int32) 
 		return
 	}
 	rate := s.deps.Config.Rates.LawfulRate
-	if rate <= 0 {
-		rate = 1.0
-	}
-	addLawful := int32(float64(npcLawful) * rate * -1)
-	if addLawful == 0 {
+	// 先截斷增量再相加，避免小數倍率改變跨零結果。
+	delta := int32(max(-65535, min(65535, -float64(npcLawful)*rate)))
+	if delta == 0 {
 		return
 	}
-	killer.Lawful += addLawful
+	killer.Lawful += delta
 	handler.ClampLawful(&killer.Lawful)
+	killer.Dirty = true
 
 	handler.SendLawful(killer.Session, killer.CharID, killer.Lawful)
 	nearby := s.deps.World.GetNearbyPlayersInShow(killer.X, killer.Y, killer.MapID, killer.SessionID, killer.ShowID)

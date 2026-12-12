@@ -49,6 +49,9 @@ func tickItemMagicEnchants(p *world.PlayerInfo, deps *handler.Deps) {
 		if item == nil {
 			continue
 		}
+		if item.DmgMagicExpiry == 1 && item.DmgMagicSkill == 107 {
+			handler.SendGodotBuffIcon(p.Session, 107, 0, deps)
+		}
 		changed := tickItemMagicEnchant(item)
 		if changed && item.Equipped {
 			equippedChanged = true
@@ -68,6 +71,7 @@ func tickItemMagicEnchant(item *world.InvItem) bool {
 			item.DmgByMagic = 0
 			item.HitByMagic = 0
 			item.DmgMagicExpiry = 0
+			item.DmgMagicSkill = 0
 			changed = true
 		}
 	}

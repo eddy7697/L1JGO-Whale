@@ -180,7 +180,7 @@ func SendWeather(sess *net.Session, weather byte) {
 func sendWeather(sess *net.Session, weather byte) {
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_WEATHER)
 	w.WriteC(weather)
-	sess.Send(w.Bytes())
+	sendAlignedPacket(sess, w)
 }
 
 // sendLight 發送 S_Light (opcode 40) — 角色光源大小。
@@ -250,11 +250,15 @@ func sendGameTime(sess *net.Session, gameTimeSec int) {
 	sess.Send(w.Bytes())
 }
 
-// sendMagicStatus sends S_MAGIC_STATUS (opcode 37) — SP and signed 32-bit MR,
-// matching Login38's AC/MR expansion.
+// S_SPMR carries signed bonuses in Eddy. Login38 expands MR to four bytes.
 func sendMagicStatus(sess *net.Session, sp byte, mr int32) {
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_MAGIC_STATUS)
 	w.WriteC(sp)
+	if sess.Godot {
+		w.WriteH(uint16(mr))
+		sess.Send(w.RawBytes())
+		return
+	}
 	w.WriteD(mr)
 	sess.Send(w.Bytes())
 }
@@ -511,10 +515,8 @@ func sendExpUpdate(sess *net.Session, level int16, totalExp int32) {
 	sess.Send(w.Bytes())
 }
 
-// sendPlayerStatus sends S_STATUS (opcode 8) — full character status update.
-// Login38 expands HP/MP and AC to 32 bits. AC must occupy four bytes so the
-// following game-time field stays aligned with the client's day/night clock.
-// SendPlayerStatus sends S_STATUS to a player. Exported for system package usage.
+// SendPlayerStatus sends S_STATUS. Both clients use 32-bit HP/MP. Only
+// Login38 expands AC, which immediately precedes the day/night clock.
 func SendPlayerStatus(sess *net.Session, p *world.PlayerInfo) {
 	sendPlayerStatus(sess, p)
 }
@@ -540,7 +542,11 @@ func sendPlayerStatus(sess *net.Session, p *world.PlayerInfo) {
 	w.WriteD(p.MaxHP)
 	w.WriteD(p.MP)
 	w.WriteD(p.MaxMP)
-	w.WriteD(int32(p.AC))
+	if sess.Godot {
+		w.WriteC(byte(p.AC))
+	} else {
+		w.WriteD(int32(p.AC))
+	}
 
 	gameTime := int32(world.GameTimeNow().Seconds())
 	gameTime = gameTime - (gameTime % 300)
@@ -554,8 +560,8 @@ func sendPlayerStatus(sess *net.Session, p *world.PlayerInfo) {
 	w.WriteH(uint16(p.WaterRes))
 	w.WriteH(uint16(p.WindRes))
 	w.WriteH(uint16(p.EarthRes))
-	w.WriteD(0) // monster kills (TODO: load from DB)
-	sess.Send(w.Bytes())
+	w.WriteD(0)             // monster kills (TODO: load from DB)
+	sess.Send(w.RawBytes()) // Eddy 53 bytes, Login38 56. Godot detects the HP/MP width by length.
 }
 
 // sendSkillEffect sends S_EFFECT (opcode 55) — GFX effect on an entity.
@@ -857,9 +863,14 @@ func SendHpMeter(viewer *net.Session, objectID int32, hpRatio int16) {
 	sendHpMeter(viewer, objectID, hpRatio)
 }
 
-// SendMagicStatus 匯出 sendMagicStatus — 供 system 套件發送 SP/MR。
-func SendMagicStatus(sess *net.Session, sp byte, mr int32) {
-	sendMagicStatus(sess, sp, mr)
+// SendMagicStatus sends the player's equipment/buff bonuses in Eddy. The
+// wisdom potion has its own icon and must not be counted twice by the client.
+func SendMagicStatus(sess *net.Session, p *world.PlayerInfo, login38SP byte) {
+	if sess.Godot {
+		sendMagicStatus(sess, byte(p.SP-p.WisdomSP), int32(p.MR)-int32(p.BaseMR))
+		return
+	}
+	sendMagicStatus(sess, login38SP, int32(p.MR))
 }
 
 // BuildCurseBlind 建構 S_CurseBlind (opcode 47) — 致盲螢幕遮罩。

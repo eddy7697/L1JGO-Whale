@@ -9,20 +9,24 @@ import (
 )
 
 type Config struct {
-	Server      ServerConfig      `toml:"server"`
-	Database    DatabaseConfig    `toml:"database"`
-	Persistence PersistenceConfig `toml:"persistence"`
-	Network     NetworkConfig     `toml:"network"`
-	Rates       RatesConfig       `toml:"rates"`
-	Enchant     EnchantConfig     `toml:"enchant"`
-	World       WorldConfig       `toml:"world"`
-	Character   CharacterConfig   `toml:"character"`
-	Gameplay    GameplayConfig    `toml:"gameplay"`
-	Lua         LuaConfig         `toml:"lua"`
-	AntiCheat   AntiCheatConfig   `toml:"anti_cheat"`
-	Debug       DebugConfig       `toml:"debug"`
-	Logging     LoggingConfig     `toml:"logging"`
-	RateLimit   RateLimitConfig   `toml:"rate_limit"`
+	Godot            GodotConfig       `toml:"godot"`
+	EddyEnvFile      string            `toml:"eddy_env_file"`
+	EddyDir          string            `toml:"eddy_dir"`
+	UnmappedEddyKeys []string          `toml:"-"`
+	Server           ServerConfig      `toml:"server"`
+	Database         DatabaseConfig    `toml:"database"`
+	Persistence      PersistenceConfig `toml:"persistence"`
+	Network          NetworkConfig     `toml:"network"`
+	Rates            RatesConfig       `toml:"rates"`
+	Enchant          EnchantConfig     `toml:"enchant"`
+	World            WorldConfig       `toml:"world"`
+	Character        CharacterConfig   `toml:"character"`
+	Gameplay         GameplayConfig    `toml:"gameplay"`
+	Lua              LuaConfig         `toml:"lua"`
+	AntiCheat        AntiCheatConfig   `toml:"anti_cheat"`
+	Debug            DebugConfig       `toml:"debug"`
+	Logging          LoggingConfig     `toml:"logging"`
+	RateLimit        RateLimitConfig   `toml:"rate_limit"`
 }
 
 type PersistenceConfig struct {
@@ -80,28 +84,35 @@ type NetworkConfig struct {
 }
 
 type RatesConfig struct {
-	ExpRate    float64 `toml:"exp_rate"`
-	DropRate   float64 `toml:"drop_rate"`
-	GoldRate   float64 `toml:"gold_rate"`
-	LawfulRate float64 `toml:"lawful_rate"`
-	PetExpRate float64 `toml:"pet_exp_rate"`
+	KarmaRate           float64 `toml:"karma_rate"`
+	ShopSellingPrice    float64 `toml:"shop_selling_price"`
+	ShopPurchasingPrice float64 `toml:"shop_purchasing_price"`
+	ExpRate             float64 `toml:"exp_rate"`
+	DropRate            float64 `toml:"drop_rate"`
+	GoldRate            float64 `toml:"gold_rate"`
+	LawfulRate          float64 `toml:"lawful_rate"`
+	PetExpRate          float64 `toml:"pet_exp_rate"`
 	// HighLevelExpDivisors 為 50 級起每級的經驗除數（Java: charsettings Lv50Exp..Lv99Exp）。
 	// 留空或長度不足時以 Java 預設表補齊；填入 50 個整數可整表覆寫。
 	HighLevelExpDivisors []int `toml:"high_level_exp_divisors"`
 }
 
 type CharacterConfig struct {
-	DefaultSlots         int    `toml:"default_slots"`
-	AutoCreateAccounts   bool   `toml:"auto_create_accounts"`
-	Delete7Days          bool   `toml:"delete_7_days"`
-	Delete7DaysMinLevel  int    `toml:"delete_7_days_min_level"`
-	ClientLanguageCode   string `toml:"client_language_code"`
-	ChangeTitleByOneself bool   `toml:"change_title_by_oneself"`
+	MaxHP                [7]int32 `toml:"max_hp"`
+	MaxMP                [7]int32 `toml:"max_mp"`
+	DefaultSlots         int      `toml:"default_slots"`
+	AutoCreateAccounts   bool     `toml:"auto_create_accounts"`
+	Delete7Days          bool     `toml:"delete_7_days"`
+	Delete7DaysMinLevel  int      `toml:"delete_7_days_min_level"`
+	ClientLanguageCode   string   `toml:"client_language_code"`
+	ChangeTitleByOneself bool     `toml:"change_title_by_oneself"`
 }
 
 // GameplayConfig holds tunable game constants that server admins may want to adjust.
 // Previously these were scattered as magic numbers across handler code.
 type GameplayConfig struct {
+	GlobalChatLevel  int `toml:"global_chat_level"`
+	WhisperChatLevel int `toml:"whisper_chat_level"`
 	// Board (bulletin board)
 	BoardPostCost int `toml:"board_post_cost"` // adena cost to write a board post
 	BoardPageSize int `toml:"board_page_size"` // posts per page
@@ -183,6 +194,9 @@ func Load(path string) (*Config, error) {
 	if err := toml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	if err := cfg.applyEddySettings(path); err != nil {
+		return nil, err
+	}
 	if cfg.Server.MaxOnlineUsers < 0 {
 		return nil, fmt.Errorf("server.max_online_users must not be negative")
 	}
@@ -218,11 +232,14 @@ func defaults() *Config {
 			WALSyncMode:        "sync", // synchronous WAL writes
 		},
 		Rates: RatesConfig{
-			ExpRate:    1.0,
-			DropRate:   1.0,
-			GoldRate:   1.0,
-			LawfulRate: 1.0,
-			PetExpRate: 1.0,
+			KarmaRate:           1,
+			ShopSellingPrice:    1,
+			ShopPurchasingPrice: 1,
+			ExpRate:             1.0,
+			DropRate:            1.0,
+			GoldRate:            1.0,
+			LawfulRate:          1.0,
+			PetExpRate:          1.0,
 		},
 		Enchant: EnchantConfig{
 			WeaponChance: 0.10, // Eddy rates.properties EnchantChanceWeapon = 10
@@ -235,6 +252,8 @@ func defaults() *Config {
 			GroundItemExpiry: 300,   // ~60 seconds
 		},
 		Character: CharacterConfig{
+			MaxHP:                [7]int32{2800, 3200, 2400, 2000, 2400, 2600, 2200},
+			MaxMP:                [7]int32{1000, 800, 1600, 2400, 1200, 1200, 2200},
 			DefaultSlots:         6,
 			AutoCreateAccounts:   true,
 			Delete7Days:          true,
@@ -243,6 +262,8 @@ func defaults() *Config {
 			ChangeTitleByOneself: true,
 		},
 		Gameplay: GameplayConfig{
+			GlobalChatLevel:         1,
+			WhisperChatLevel:        1,
 			BoardPostCost:           300,
 			BoardPageSize:           8,
 			MailSendCost:            50,

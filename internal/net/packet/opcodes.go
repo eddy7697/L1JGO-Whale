@@ -121,7 +121,7 @@ const (
 	C_OPCODE_PERSONAL_SHOP           byte = 20
 	C_OPCODE_BOARD_LIST              byte = 23
 	C_OPCODE_DROP                    byte = 25
-	C_OPCODE_RETURN_SUMMON           byte = 26
+	C_OPCODE_LOGIN_TO_SERVER_OK      byte = 26 // Eddy C_LoginToServerOK (channel options)
 	C_OPCODE_MOVE                    byte = 29
 	C_OPCODE_LEAVE_PARTY             byte = 33
 	C_OPCODE_DIALOG                  byte = 34
@@ -193,6 +193,8 @@ const (
 	C_OPCODE_ATTACK                  byte = 229
 	C_OPCODE_WHO_PARTY               byte = 230
 	C_OPCODE_ENTER_SHIP              byte = 231
+	C_OPCODE_INVENTORY_ORDER         byte = 240
+	C_OPCODE_PLEDGE_EXT              byte = 241
 	C_OPCODE_SAVEIO                  byte = 244
 	C_OPCODE_EXCHANGEABLE_SPELL      byte = 245
 	C_OPCODE_SHUTDOWN                byte = 253

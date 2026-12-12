@@ -370,7 +370,7 @@ func (s *SkillSystem) sendYiweiPostCastStatusRefresh(targets ...*world.PlayerInf
 		if target == nil || target.Session == nil {
 			continue
 		}
-		handler.SendMagicStatus(target.Session, byte(calcPlayerSPLikeJava(target)), int32(target.MR))
+		handler.SendMagicStatus(target.Session, target, byte(calcPlayerSPLikeJava(target)))
 		handler.SendPlayerStatus(target.Session, target)
 		handler.SendUpdateER(target.Session, calcPlayerErLikeYiwei(target))
 	}
@@ -632,11 +632,7 @@ func (s *SkillSystem) processSkill(req handler.SkillRequest) {
 	}
 
 	// --- 設定全域冷卻 ---
-	delay := skill.ReuseDelay
-	if delay <= 0 {
-		delay = 1000
-	}
-	player.SkillDelayUntil = now.Add(time.Duration(delay) * time.Millisecond)
+	s.startSkillDelay(player, skill, now)
 
 	// --- 復活技能：特殊路由 ---
 	if s.isResurrectionSkill(skill) {
@@ -737,6 +733,19 @@ func isCastableWhileSilenced(skillID int32) bool {
 	}
 }
 
+// Eddy L1SkillUse.setDelay only locks the caster for positive delays.
+// The UI and server use the same value in milliseconds.
+func (s *SkillSystem) startSkillDelay(player *world.PlayerInfo, skill *data.SkillInfo, now time.Time) {
+	delay := skill.ReuseDelay
+	if delay <= 0 {
+		return
+	}
+	player.SkillDelayUntil = now.Add(time.Duration(delay) * time.Millisecond)
+	if player.Session != nil && s.deps.Config != nil && s.deps.Config.Godot.SkillDelayPacket {
+		handler.SendGodotSkillDelay(player.Session, skill.SkillID, delay)
+	}
+}
+
 // consumeSkillResources 扣除 MP/HP/材料並設定冷卻。
 func (s *SkillSystem) consumeSkillResources(sess *net.Session, player *world.PlayerInfo, skill *data.SkillInfo) {
 	if skill.MpConsume > 0 {
@@ -759,11 +768,7 @@ func (s *SkillSystem) consumeSkillResources(sess *net.Session, player *world.Pla
 			handler.SendWeightUpdate(sess, player)
 		}
 	}
-	delay := skill.ReuseDelay
-	if delay <= 0 {
-		delay = 1000
-	}
-	player.SkillDelayUntil = time.Now().Add(time.Duration(delay) * time.Millisecond)
+	s.startSkillDelay(player, skill, time.Now())
 }
 
 func (s *SkillSystem) consumeFinalBurnResources(sess *net.Session, player *world.PlayerInfo) {

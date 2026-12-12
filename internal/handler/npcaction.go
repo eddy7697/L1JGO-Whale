@@ -409,6 +409,7 @@ func handleShopBuy(sess *net.Session, npcID, objID int32, deps *Deps) {
 		return
 	}
 
+	tax := ShopTaxFor(deps.Castle, npcID)
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_SELL_LIST) // opcode 70
 	w.WriteD(objID)
 	w.WriteH(uint16(len(shop.SellingItems)))
@@ -419,6 +420,15 @@ func handleShopBuy(sess *net.Session, npcID, objID int32, deps *Deps) {
 		gfxID := int32(0)
 		if itemInfo != nil {
 			name = itemInfo.Name
+			// S_ShopSellList 沒有 bless 欄位。Godot 以字串代碼區別同名道具。
+			if deps.Config != nil && deps.Config.Godot.ShopBlessPrefix {
+				switch itemInfo.Bless {
+				case 0:
+					name = "$227 " + name
+				case 2:
+					name = "$228 " + name
+				}
+			}
 			gfxID = itemInfo.InvGfx
 		}
 
@@ -427,7 +437,11 @@ func handleShopBuy(sess *net.Session, npcID, objID int32, deps *Deps) {
 			name = fmt.Sprintf("%s (%d)", name, si.PackCount)
 		}
 
-		price := si.SellingPrice
+		price, ok := tax.UnitPrice(si.SellingPrice)
+		if !ok {
+			sendNoSell(sess, objID)
+			return
+		}
 
 		w.WriteD(int32(i))      // order index
 		w.WriteH(uint16(gfxID)) // inventory graphic ID

@@ -2,6 +2,7 @@ package world
 
 import (
 	"math/rand"
+	"slices"
 	"time"
 
 	"github.com/l1jgo/server/internal/net"
@@ -166,7 +167,7 @@ type PlayerInfo struct {
 	// AwakeMPTicks 龍騎士覺醒 MP 消耗計數（Java: MpReductionByAwake 每 4000ms 扣 8 MP）。
 	// 覺醒 buff（185/190/195）存在且未死亡時每 tick 累加，達 AwakeMPDrainTicks 時扣 MP 並歸零。
 	AwakeMPTicks int
-	ActiveSetID int   // armor set ID currently active (0=none); cleared when set is incomplete
+	ActiveSetID  int // armor set ID currently active (0=none); cleared when set is incomplete
 
 	// Summon selection mode: true when "summonlist" dialog is open, waiting for player to pick a summon.
 	// Set by executeSummonMonster when ring equipped; cleared by HandleNpcAction on numeric response.
@@ -206,7 +207,8 @@ type PlayerInfo struct {
 	KnownSpells []int32
 
 	// Global cast cooldown: cannot cast any spell before this time (Java: isSkillDelay)
-	SkillDelayUntil time.Time
+	SkillDelayUntil    time.Time
+	LastInventoryOrder time.Time // per-player Eddy C_InventoryOrder interval, independent of item/trade snapshots
 
 	// Active buffs: skillID → remaining ticks. Decremented each tick; removed at 0.
 	ActiveBuffs map[int32]*ActiveBuff
@@ -313,6 +315,10 @@ type PlayerInfo struct {
 	// Exclude/block list (session-only, max 16 entries, NOT persisted)
 	ExcludeList []string
 
+	// Eddy C_LoginToServerOK controls receiving, independently of the block list.
+	// All channels start enabled on each entry to the world.
+	ChatDisabled struct{ World, Trade, Clan, Party, Whisper bool }
+
 	// 任務進度（登入時從 character_quests 載入）
 	// key=quest_id, value=step（0=未開始, 1~254=進行中, 255=已完成）
 	Quests map[int32]int32
@@ -389,6 +395,7 @@ type PrivateShopBuy struct {
 
 // ActiveBuff tracks a single active buff/debuff on a player.
 type ActiveBuff struct {
+	DarkBlind bool // 睡眠狀態 66 來自暗黑盲咒時顯示專屬圖示
 	SkillID   int32
 	TicksLeft int       // remaining ticks (0 = permanent until cancelled)
 	ExpiresAt time.Time // monotonic deadline; prevents delayed world ticks extending timed effects
@@ -435,9 +442,9 @@ type ActiveBuff struct {
 
 // 龍騎士覺醒（Java L1Awake / L1SkillId.AWAKEN_*）。
 const (
-	AwakeSkillAntharas int32 = 185 // 覺醒：安塔瑞斯
-	AwakeSkillFafurion int32 = 190 // 覺醒：法利昂
-	AwakeSkillValakas  int32 = 195 // 覺醒：巴拉卡斯
+	AwakeSkillAntharas int32 = 185  // 覺醒：安塔瑞斯
+	AwakeSkillFafurion int32 = 190  // 覺醒：法利昂
+	AwakeSkillValakas  int32 = 195  // 覺醒：巴拉卡斯
 	AwakePolyID        int32 = 6894 // Java L1Awake.doPoly 固定變身外觀
 	AwakeMPDrainTicks        = 20   // Java INTERVAL_BY_AWAKE 4000ms ÷ 200ms tick
 	AwakeMPDrainAmount int32 = 8    // Java MpReductionByAwake.decreaseMp 每週期扣 8
@@ -828,9 +835,14 @@ func (s *State) GetNearbyPlayers(x, y int32, mapID int16, excludeSession uint64)
 // 用於副本系統（MISS-P0-003）：相同 ShowID 才互相可見。
 // viewerShowID=0 代表主世界視角，只看得到 ShowID=0 的玩家；副本內視角同理只看自己副本。
 func (s *State) GetNearbyPlayersInShow(x, y int32, mapID int16, excludeSession uint64, viewerShowID int32) []*PlayerInfo {
+	return s.NearbyPlayersInShowInto(x, y, mapID, excludeSession, viewerShowID, []*PlayerInfo{})
+}
+
+// NearbyPlayersInShowInto resets and fills a caller-owned scratch slice.
+func (s *State) NearbyPlayersInShowInto(x, y int32, mapID int16, excludeSession uint64, viewerShowID int32, buf []*PlayerInfo) []*PlayerInfo {
 	s.aoiBuf = s.aoi.GetNearbyInto(x, y, mapID, s.aoiBuf)
 	nearbyIDs := s.aoiBuf
-	result := make([]*PlayerInfo, 0, len(nearbyIDs))
+	result := slices.Grow(buf[:0], len(nearbyIDs))
 	for _, sid := range nearbyIDs {
 		if sid == excludeSession {
 			continue
@@ -839,26 +851,37 @@ func (s *State) GetNearbyPlayersInShow(x, y int32, mapID int16, excludeSession u
 		if p == nil {
 			continue
 		}
-		if p.ShowID != viewerShowID {
-			continue
-		}
-		dx := p.X - x
-		dy := p.Y - y
-		if dx < 0 {
-			dx = -dx
-		}
-		if dy < 0 {
-			dy = -dy
-		}
-		dist := dx
-		if dy > dist {
-			dist = dy
-		}
-		if dist <= 20 {
+		if playerInView(p, x, y, viewerShowID) {
 			result = append(result, p)
 		}
 	}
 	return result
+}
+
+func playerInView(p *PlayerInfo, x, y, showID int32) bool {
+	dx, dy := p.X-x, p.Y-y
+	return p.ShowID == showID && dx >= -20 && dx <= 20 && dy >= -20 && dy <= 20
+}
+
+// HasNearbyPlayerInShow is equivalent to a non-empty GetNearbyPlayersInShow
+// with excludeSession=0. Passive monster AI only needs the first match.
+// Dead or invisible players still count here, just as in the full scan.
+func (s *State) HasNearbyPlayerInShow(x, y int32, mapID int16, showID int32) bool {
+	n := s.aoi.nearby[s.aoi.key(x, y, mapID)]
+	if n == nil {
+		return false
+	}
+	for _, cell := range n.cells {
+		for sid := range cell {
+			if sid == 0 {
+				continue
+			}
+			if p := s.bySession[sid]; p != nil && playerInView(p, x, y, showID) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // GetNearbyPlayersInShowRange 同 GetNearbyPlayersInShow，但使用指定 Chebyshev 半徑。
@@ -1108,9 +1131,14 @@ func (s *State) GetNearbyNpcsForVis(x, y int32, mapID int16) []*NpcInfo {
 }
 
 func (s *State) GetNearbyNpcsForVisInShow(x, y int32, mapID int16, showID int32) []*NpcInfo {
+	return s.NearbyNpcsForVisInShowInto(x, y, mapID, showID, []*NpcInfo{})
+}
+
+// NearbyNpcsForVisInShowInto resets and fills a caller-owned scratch slice.
+func (s *State) NearbyNpcsForVisInShowInto(x, y int32, mapID int16, showID int32, buf []*NpcInfo) []*NpcInfo {
 	s.npcAoiBuf = s.npcAoi.GetNearbyInto(x, y, mapID, s.npcAoiBuf)
 	nearbyIDs := s.npcAoiBuf
-	result := make([]*NpcInfo, 0, len(nearbyIDs))
+	result := slices.Grow(buf[:0], len(nearbyIDs))
 	for _, nid := range nearbyIDs {
 		npc := s.npcs[nid]
 		if npc == nil || npc.ShowID != showID {

@@ -55,7 +55,8 @@ func (r *ItemRepo) LoadByCharID(ctx context.Context, charID int32) ([]ItemRow, e
 		        COALESCE(inn_hall, FALSE), COALESCE(EXTRACT(EPOCH FROM inn_due_time)::BIGINT, 0),
 		        COALESCE(charge_count, 0), COALESCE(EXTRACT(EPOCH FROM last_used_at)::BIGINT, 0),
 		        acc_add_hp, acc_add_mp, acc_hpr, acc_mpr, acc_add_sp, acc_m_def, acc_earth_mr, acc_fire_mr, acc_water_mr, acc_wind_mr
-		 FROM character_items WHERE char_id = $1`, charID,
+		 FROM character_items WHERE char_id = $1
+		 ORDER BY (sort_order = 0), sort_order, id`, charID,
 	)
 	if err != nil {
 		return nil, err
@@ -194,22 +195,7 @@ func saveInventoryTxObserved(ctx context.Context, tx pgx.Tx, charID int32, inv *
 	// INSERT unchanged preserves its constraints, triggers and generated IDs,
 	// without waiting for a separate network round trip for every item.
 	batch := &pgx.Batch{}
-	batch.Queue(`DELETE FROM character_items WHERE char_id = $1`, charID)
-
-	// Insert current inventory with persisted ObjectID
-	for _, item := range inv.Items {
-		equipSlot := int16(0)
-		if item.Equipped && equip != nil {
-			// Find which slot this item is in
-			for s := world.EquipSlot(1); s < world.SlotMax; s++ {
-				if equipped := equip.Get(s); equipped != nil && equipped.ObjectID == item.ObjectID {
-					equipSlot = int16(s)
-					break
-				}
-			}
-		}
-		batch.Queue(insertInventoryItemSQL, inventoryItemArgs(charID, item, equipSlot)...)
-	}
+	queueInventory(batch, charID, inv, equip)
 	// Close consumes every result and reports errors before checkpointing.
 	// The connection stays in this transaction; the caller rolls back all
 	// participants on any failure.
@@ -223,17 +209,36 @@ func saveInventoryTxObserved(ctx context.Context, tx pgx.Tx, charID int32, inv *
 	})
 }
 
+func queueInventory(batch *pgx.Batch, charID int32, inv *world.Inventory, equip *world.Equipment) {
+	batch.Queue(`DELETE FROM character_items WHERE char_id = $1`, charID)
+
+	// Insert current inventory with persisted ObjectID
+	for i, item := range inv.Items {
+		equipSlot := int16(0)
+		if item.Equipped && equip != nil {
+			// Find which slot this item is in
+			for s := world.EquipSlot(1); s < world.SlotMax; s++ {
+				if equipped := equip.Get(s); equipped != nil && equipped.ObjectID == item.ObjectID {
+					equipSlot = int16(s)
+					break
+				}
+			}
+		}
+		batch.Queue(insertInventoryItemSQL, inventoryItemArgs(charID, item, equipSlot, i+1)...)
+	}
+}
+
 const insertInventoryItemSQL = `INSERT INTO character_items (char_id, item_id, count, enchant_lvl, bless, equipped, identified, equip_slot, obj_id, durability, attr_enchant_kind, attr_enchant_level, inn_key_id, inn_npc_id, inn_hall, inn_due_time, charge_count, last_used_at,
-			 acc_add_hp, acc_add_mp, acc_hpr, acc_mpr, acc_add_sp, acc_m_def, acc_earth_mr, acc_fire_mr, acc_water_mr, acc_wind_mr)
+			 acc_add_hp, acc_add_mp, acc_hpr, acc_mpr, acc_add_sp, acc_m_def, acc_earth_mr, acc_fire_mr, acc_water_mr, acc_wind_mr, sort_order)
 			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-			         $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)`
+			         $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)`
 
 func insertInventoryItem(ctx context.Context, tx pgx.Tx, charID int32, item *world.InvItem, equipSlot int16) error {
-	_, err := tx.Exec(ctx, insertInventoryItemSQL, inventoryItemArgs(charID, item, equipSlot)...)
+	_, err := tx.Exec(ctx, insertInventoryItemSQL, inventoryItemArgs(charID, item, equipSlot, 0)...)
 	return err
 }
 
-func inventoryItemArgs(charID int32, item *world.InvItem, equipSlot int16) []any {
+func inventoryItemArgs(charID int32, item *world.InvItem, equipSlot int16, rank int) []any {
 	// 旅館鑰匙到期時間：0 → NULL，非零 → 轉換為 timestamptz
 	var innDueTime interface{}
 	if item.InnDueTime != 0 {
@@ -250,5 +255,6 @@ func inventoryItemArgs(charID int32, item *world.InvItem, equipSlot int16) []any
 		item.InnKeyID, item.InnNpcID, item.InnHall, innDueTime,
 		item.ChargeCount, lastUsedAt,
 		item.Accessory.AddHP, item.Accessory.AddMP, item.Accessory.HPR, item.Accessory.MPR, item.Accessory.AddSP, item.Accessory.MDef, item.Accessory.EarthMr, item.Accessory.FireMr, item.Accessory.WaterMr, item.Accessory.WindMr,
+		rank,
 	}
 }

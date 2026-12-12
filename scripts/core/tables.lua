@@ -151,6 +151,11 @@ EXP_TABLE = {
     [50] = 55810962,
 }
 
+-- Eddy ExpTable: 49 級起每級增加 36,065,092；100 級門檻是經驗上限。
+for level = 51, 100 do
+    EXP_TABLE[level] = EXP_TABLE[level - 1] + 36065092
+end
+
 -- Helper: clamp value to table bounds.
 function table_lookup(tbl, index)
     local max_index = tbl._max_index or #tbl
@@ -182,22 +187,24 @@ function apply_er_evasion(is_hit, dodge)
     return math.random(1, 3000) > er
 end
 
--- Get level from cumulative exp
+-- Eddy ExpTable.getLevelByExp 上限 99。高等級門檻等距，低等級使用二分搜尋。
 function level_from_exp(exp)
-    for lv = 50, 2, -1 do
-        if EXP_TABLE[lv] and exp >= EXP_TABLE[lv] then
-            return lv
+    if exp >= EXP_TABLE[50] then
+        return math.min(99, 50 + math.floor((exp - EXP_TABLE[50]) / 36065092))
+    end
+    local low, high = 1, 49
+    while low < high do
+        local mid = math.floor((low + high + 1) / 2)
+        if exp < EXP_TABLE[mid] then
+            high = mid - 1
+        else
+            low = mid
         end
     end
-    return 1
+    return low
 end
 
--- Get cumulative exp required for a given level
 function exp_for_level(level)
     if level <= 1 then return 0 end
-    if level <= 50 then
-        return EXP_TABLE[level] or 0
-    end
-    -- Beyond 50: linear extension
-    return (EXP_TABLE[50] or 0) + (level - 50) * 10000000
+    return EXP_TABLE[math.min(level, 100)]
 end

@@ -285,7 +285,8 @@ func makeWorldManifest(o options) (fixtureManifest, []data.SpawnEntry, error) {
 				wh = len(f.NPCs)
 			}
 			tax := int32(0)
-			if castles.GetCastleIDByArea(np.X, np.Y, np.MapID) > 0 {
+			// Eddy 70008 不屬於任一城鎮，即使生成在城內也不課城堡稅。
+			if id != 70008 && castles.GetCastleIDByArea(np.X, np.Y, np.MapID) > 0 {
 				tax = 10
 			}
 			f.NPCs = append(f.NPCs, fixtureNPC{fixturePoint: np, Role: role, NpcID: id, Gfx: t.GfxID, CastleTaxRate: tax})

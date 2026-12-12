@@ -129,6 +129,7 @@ func (s *SkillSystem) sendBuffIcon(target *world.PlayerInfo, skillID int32, dura
 // cancelBuffIcon 取消 buff 圖示。
 func (s *SkillSystem) cancelBuffIcon(target *world.PlayerInfo, skillID int32) {
 	s.sendBuffIcon(target, skillID, 0)
+	handler.SendGodotBuffIcon(target.Session, skillID, 0, s.deps)
 }
 
 // applyBuffEffect 套用屬性變化並註冊 buff 計時器。
@@ -311,7 +312,7 @@ func (s *SkillSystem) applyBuffEffect(target *world.PlayerInfo, skill *data.Skil
 	// MR/SP 變化時送 S_SPMR (Java: SHADOW_ARMOR/RESIST_MAGIC/ILLUSION_LICH 等
 	// `pc.sendPackets(new S_SPMR(pc))` 對齊；原本只送 S_STATUS 不含 MR/SP)。
 	if buff.DeltaMR != 0 || buff.DeltaSP != 0 {
-		handler.SendMagicStatus(target.Session, byte(target.SP), int32(target.MR))
+		handler.SendMagicStatus(target.Session, target, byte(target.SP))
 	}
 	// 元素抗性變化時送 S_OwnCharAttrDef（Java `L1SkillUse.java:2545` RESIST_ELEMENTAL cast
 	// `pc.sendPackets(new S_OwnCharAttrDef(pc))` 對齊；同時為 ELEMENTAL_PROTECTION/147 cast 補上
@@ -321,7 +322,8 @@ func (s *SkillSystem) applyBuffEffect(target *world.PlayerInfo, skill *data.Skil
 	}
 	s.sendBuffStatUpdatePackets(target, buff)
 
-	s.sendBuffIcon(target, skill.SkillID, uint16(skill.BuffDuration))
+	s.sendBuffIcon(target, skill.SkillID, uint16(min(skill.BuffDuration, 65535)))
+	handler.SendGodotBuffIcon(target.Session, skill.SkillID, skill.BuffDuration, s.deps)
 
 	// 日光術（技能 2）：上 buff 後更新光源
 	if skill.SkillID == 2 {
@@ -564,6 +566,9 @@ func (s *SkillSystem) cancelSpeedBuffs(target *world.PlayerInfo, speedType byte)
 
 // revertBuffStats 還原 buff 的所有屬性修改。
 func (s *SkillSystem) revertBuffStats(target *world.PlayerInfo, buff *world.ActiveBuff) {
+	if buff.DarkBlind {
+		handler.SendGodotBuffIcon(target.Session, 103, 0, s.deps)
+	}
 	// 共用還原路徑涵蓋自然到期、取消、死亡與 GM 清除，避免客戶端殘留三段加速。
 	if buff.SkillID == handler.SkillStatusThirdSpeed {
 		sendThirdSpeedToAll(target, 0, s.deps)
@@ -580,6 +585,12 @@ func (s *SkillSystem) revertBuffStats(target *world.PlayerInfo, buff *world.Acti
 	target.HitMod -= buff.DeltaHitMod
 	target.DmgMod -= buff.DeltaDmgMod
 	target.SP -= buff.DeltaSP
+	// Godot subtracts the active potion from S_SPMR. Clear it before
+	// publishing the restored value, including refresh, death and GM removal.
+	if buff.SkillID == handler.SkillStatusWisdomPotion {
+		target.WisdomSP = 0
+		target.WisdomTicks = 0
+	}
 	target.MR -= buff.DeltaMR
 	target.HPR -= buff.DeltaHPR
 	target.MPR -= buff.DeltaMPR
@@ -641,7 +652,7 @@ func (s *SkillSystem) revertBuffStats(target *world.PlayerInfo, buff *world.Acti
 	// MR/SP 還原時送 S_SPMR (對齊 Java SHADOW_ARMOR/RESIST_MAGIC 等 stop()
 	// `pc.sendPackets(new S_SPMR(pc))`；否則玩家 UI 仍顯示 buff 期間的 MR/SP)。
 	if target.Session != nil && (buff.DeltaMR != 0 || buff.DeltaSP != 0) {
-		handler.SendMagicStatus(target.Session, byte(target.SP), int32(target.MR))
+		handler.SendMagicStatus(target.Session, target, byte(target.SP))
 	}
 	// 元素抗性還原時送 S_OwnCharAttrDef（Java `L1SkillStop` 133/138/147 與
 	// `ELEMENTAL_FALL_DOWN.stop()` 對 PC 都在 `addEarth/Fire/Water/Wind` 後送 `S_OwnCharAttrDef(pc)`；
@@ -890,12 +901,6 @@ func (s *SkillSystem) tickPlayerBuffsAt(p *world.PlayerInfo, now time.Time) {
 			}
 			if skillID == 20 || skillID == 40 {
 				handler.SendCurseBlind(p.Session, 0)
-			}
-
-			// 慎重藥水到期
-			if skillID == handler.SkillStatusWisdomPotion {
-				p.WisdomSP = 0
-				p.WisdomTicks = 0
 			}
 
 			// 負重強化到期：更新負重顯示
@@ -1209,10 +1214,14 @@ func (s *SkillSystem) executeBuffSkill(sess *net.Session, player *world.PlayerIn
 			handler.SendServerMessage(target.Session, 698) // "喉嚨灼熱，無法喝東西。"
 		}
 
-	case 103: // 暗黑盲咒 — Java 使用 66 睡眠效果與睡眠操作鎖
+	case 103: // 睡眠狀態共用 66，圖示只送給暗黑盲咒的受害者。
 		sleepSkill := *skill
 		sleepSkill.SkillID = 66
 		s.applyBuffEffect(target, &sleepSkill)
+		if b := target.GetBuff(66); b != nil && skill.BuffDuration > 0 {
+			b.DarkBlind = true
+			handler.SendGodotBuffIcon(target.Session, 103, skill.BuffDuration, s.deps)
+		}
 		if skill.CastGfx > 0 {
 			handler.BroadcastToPlayers(nearby, handler.BuildSkillEffect(target.CharID, skill.CastGfx))
 		}

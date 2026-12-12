@@ -16,6 +16,10 @@ param(
     [ValidateRange(0,7200)][int]$CPUProfileDelaySeconds = 60,
     [switch]$WorldTerrain,
     [switch]$BindWorldNpcs,
+    [switch]$GodotProfile,
+    [switch]$StrictGodot,
+    [string]$GodotProject = '',
+    [string]$GodotExe = 'Godot_v4.7.2-stable_win64_console.exe',
     [switch]$StartupOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -23,6 +27,13 @@ Set-StrictMode -Version Latest
 $taskRepo = Split-Path $PSScriptRoot -Parent
 if ($WorldTerrain -and $Scenario -ne 'world') { throw 'WorldTerrain requires Scenario world.' }
 if ($BindWorldNpcs -and $Scenario -ne 'world') { throw 'BindWorldNpcs requires Scenario world.' }
+if ($StrictGodot -and !$GodotProject) { throw 'StrictGodot requires GodotProject.' }
+if ($GodotProject) {
+    if ($Scenario -ne 'move' -or $StartupOnly -or $CPUProfileSeconds) { throw 'Use -Scenario move for a separate Godot smoke run.' }
+    if ($Clients -ne 2) { throw 'Godot session probes require exactly two fixture accounts.' }
+    $GodotProject = (Resolve-Path -LiteralPath $GodotProject).Path
+    $GodotExe = (Get-Command -Name $GodotExe -CommandType Application -ErrorAction Stop).Source
+}
 if ($Clients % 2 -ne 0) { throw 'Clients must be even.' }
 if ($CPUProfileSeconds -gt 0 -and ($StartupOnly -or ($CPUProfileDelaySeconds+$CPUProfileSeconds -gt $WarmupSeconds+$DurationSeconds))) {
     throw 'CPU profile requires a load run long enough to finish both delay and capture.'
@@ -52,12 +63,13 @@ $oldPassword = $env:TESTBOT_PASSWORD
 $oldBotPassword = $env:L1JGO_BOT_PASSWORD
 $oldDiagnostics = $env:L1JGO_LOOP_DIAGNOSTICS
 $taskProfileEnvironment = @{}
-foreach ($name in @('L1JGO_CPU_PROFILE','L1JGO_CPU_PROFILE_DELAY','L1JGO_CPU_PROFILE_DURATION','L1JGO_SPAWN_DIAGNOSTICS')) {
+foreach ($name in @('L1JGO_CPU_PROFILE','L1JGO_CPU_PROFILE_DELAY','L1JGO_CPU_PROFILE_DURATION','L1JGO_SPAWN_DIAGNOSTICS','L1J_GODOT_BUFF_ICON_PACKET','L1J_GODOT_ITEM_DESC_NO_GFX_FALLBACK','L1J_GODOT_SKILL_DELAY_PACKET','L1J_GODOT_SHOP_BLESS_PREFIX')) {
     $taskProfileEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
     [Environment]::SetEnvironmentVariable($name,$null)
 }
 $samples = New-Object 'System.Collections.Generic.List[object]'
 $runOK = $false
+$godotDifferences = @()
 $failure = ''
 $runStarted = [DateTime]::UtcNow
 $taskPGEnvironment = @{}
@@ -81,7 +93,7 @@ try {
     Assert-Exit 'Start disposable PostgreSQL'; $created = $true
     $ready = $false
     for ($attempt=0; $attempt -lt 60; $attempt++) {
-        & docker exec $taskContainer pg_isready -U fixture -d $taskDB 2>&1 | Out-Null
+        & docker exec $taskContainer pg_isready -h 127.0.0.1 -U fixture -d $taskDB 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) { $ready=$true; break }
         Start-Sleep -Milliseconds 500
     }
@@ -93,12 +105,16 @@ try {
     $dbPort = $Matches[1]
     $dbStatsProcess = Start-Process -FilePath 'docker' -ArgumentList @('stats','--no-trunc','--format','"{{json .}}"',$taskContainer) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $taskRun 'db-stats.jsonl') -RedirectStandardError (Join-Path $taskRun 'db-stats.stderr.log')
     $env:L1JGO_LOAD_DSN = "postgres://fixture:${taskPassword}@127.0.0.1:${dbPort}/${taskDB}?sslmode=disable"
-    $env:TESTBOT_PASSWORD = $taskPassword
+    $env:TESTBOT_PASSWORD = if ($GodotProject) { [Guid]::NewGuid().ToString('N').Substring(0,12) } else { $taskPassword }
     $env:L1JGO_BOT_PASSWORD = $taskPassword
     $worldArgs = @()
     if ($Scenario -eq 'world') { $worldArgs = @('-world-layout',$WorldLayout,'-source',$taskRepo) }
     & $fixtureExe -mode seed -clients $Clients -slots $Slots -runtime $taskRuntime @worldArgs
     Assert-Exit 'Seed isolated fixture'
+    if ($GodotProject) {
+        & docker exec $taskContainer psql -U fixture -d $taskDB -v ON_ERROR_STOP=1 -c "UPDATE characters SET class_type=3, class_id=734, exp=55810962, known_spells='[1,3,13]' WHERE id IN (10000,10001)"
+        Assert-Exit 'Prepare two Godot probe characters'
+    }
     foreach ($directory in @('data/yaml','data/xml','data/dialogs','scripts')) {
         Copy-FixtureTree (Join-Path $taskRepo $directory) (Join-Path $taskRuntime $directory)
     }
@@ -123,12 +139,14 @@ try {
     # Reserve an ephemeral loopback port; startup below fails if another process wins the race.
     $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback,0)
     $listener.Start(); $gamePort = $listener.LocalEndpoint.Port; $listener.Stop()
-    $config = Get-Content -LiteralPath (Join-Path $taskRepo 'config/server.toml') -Raw
+    $template = if ($GodotProject -or $GodotProfile) { 'config/server.godot.toml' } else { 'config/server.toml' }
+    $config = Get-Content -LiteralPath (Join-Path $taskRepo $template) -Raw
+    if ($config -match '(?m)^\s*eddy_(dir|env_file)\s*=') { throw 'Isolated runs require a self-contained TOML with no local Eddy overrides.' }
     $config = $config -replace '(?m)^dsn = .*$', ('dsn = "' + $env:L1JGO_LOAD_DSN + '"')
     $config = $config -replace '(?m)^bind_address = .*$', "bind_address = `"127.0.0.1:$gamePort`""
     $config = $config -replace '(?m)^max_online_users = .*$', 'max_online_users = 1024'
     $config = $config -replace '(?m)^auto_create_accounts = .*$', 'auto_create_accounts = false'
-    $config = $config -replace '(?m)^level = "debug".*$', 'level = "warn"'
+    $config = $config -replace '(?m)^level = "(?:debug|info)".*$', 'level = "warn"'
     $env:L1JGO_CONFIG = Join-Path $taskRuntime 'server.toml'
     [IO.File]::WriteAllText($env:L1JGO_CONFIG,$config,(New-Object Text.UTF8Encoding($false)))
     $publicConfig = $config -replace '(?m)^dsn = .*$', 'dsn = "<disposable-loopback-database>"'
@@ -172,6 +190,36 @@ try {
         Assert-Exit 'Bind exact runtime NPC identities'
         $worldManifestPath = Join-Path $taskRuntime 'world-manifest.bound.json'
         Copy-Item -LiteralPath $worldManifestPath -Destination (Join-Path $taskRun 'world-manifest.bound.json')
+    }
+    if ($GodotProject) {
+        # Allow logout persistence to complete before reusing either fixture account.
+        $checks = @(
+            @{tool='smoke_login_380'; account='load000'; expect=@('PASS: in world as id 10000 on map 4',"inventory: $Slots entries",'vitals: hp 1000/1000 mp 100/100')},
+            @{tool='godot_session_probe'; account='load000'; expect=@('PASS: inventory contents and order after relog','PASS: party rejection and acceptance','PASS: local, party and whisper chat')},
+            @{tool='smoke_skill_delay_380'; account='load001'; expect=@('PASS: server reported the shared skill delay','reported total 500 ms','PASS: a 10 ms skill casts again')}
+        )
+        foreach ($check in $checks) {
+            $tool = $check.tool
+            $log = Join-Path $taskRun "$tool.log"
+            $probeScript = if ($tool -eq 'godot_session_probe') { Join-Path $PSScriptRoot "$tool.gd" } else { "tools/$tool.gd" }
+            Start-Sleep -Milliseconds 750
+            & $GodotExe --headless --path $GodotProject --log-file (Join-Path $taskRun "$tool.engine.log") -s $probeScript -- --slots $Slots --port $gamePort --account $check.account --password $env:TESTBOT_PASSWORD 2>&1 | Tee-Object -FilePath $log
+            Assert-Exit $tool
+            $result = Get-Content -LiteralPath $log -Raw
+            foreach ($expected in $check.expect) {
+                if (!$result.Contains($expected)) { throw "$tool did not report $expected" }
+            }
+            if ($result -match '(?m)^DIFF:') { $godotDifferences += $tool }
+            if ($result -match '(?m)^(FAIL|SKIP):') { throw "$tool skipped or failed" }
+        }
+        if ($godotDifferences.Count) {
+            Write-Output "GODOT_DIFF $taskRun"
+            if ($StrictGodot) { throw "Godot differs from Eddy in $($godotDifferences -join ', ')" }
+        } else {
+            Write-Output "GODOT_SMOKE_PASS $taskRun"
+        }
+        $runOK=$true
+        return
     }
     if ($StartupOnly) {
         for ($i=0;$i -lt 15;$i++) {
@@ -234,7 +282,7 @@ try {
         try {
             $ErrorActionPreference='Continue'
             if ($Scenario -eq 'world') {
-                $verifyOutput = @(& $fixtureExe -mode verify -clients $Clients -slots $Slots -report $reportPath @worldArgs 2>&1)
+                $verifyOutput = @(& $fixtureExe -mode verify -clients $Clients -slots $Slots -report $reportPath -runtime $taskRuntime @worldArgs 2>&1)
             } else {
                 $verifyOutput = @(& $fixtureExe -mode verify -clients $Clients -slots $Slots -withdrawals $report.totals.total_warehouse_withdrawals 2>&1)
             }
@@ -267,7 +315,7 @@ catch {
 finally {
     # Persist failure evidence too; a crashed workload must never disappear from the matrix.
     $samples | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $taskRun 'server-process.json') -Encoding UTF8
-    [ordered]@{ok=$runOK;startup_only=[bool]$StartupOnly;diagnostic_only=($CPUProfileSeconds -gt 0);cpu_profile_seconds=$CPUProfileSeconds;cpu_profile_delay_seconds=$CPUProfileDelaySeconds;failure=$failure;label=$Label;scenario=$Scenario;layout=$WorldLayout;clients=$Clients;slots=$Slots;duration_seconds=$DurationSeconds;warmup_seconds=$WarmupSeconds;op_timeout_seconds=$OpTimeoutSeconds;move_interval_ms=$MoveIntervalMilliseconds;max_events=$MaxEvents;world_terrain=[bool]$WorldTerrain;bind_world_npcs=[bool]$BindWorldNpcs;server_sha256=(Get-FileHash -LiteralPath $ServerExe -Algorithm SHA256).Hash;bot_sha256=(Get-FileHash -LiteralPath $BotExe -Algorithm SHA256).Hash;fixture_sha256=(Get-FileHash -LiteralPath $fixtureExe -Algorithm SHA256).Hash;logical_cpus=[Environment]::ProcessorCount;postgres_image='postgres:15-alpine';started_utc=$runStarted.ToString('o');completed_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskRun 'run.json') -Encoding UTF8
+    [ordered]@{ok=$runOK;startup_only=[bool]$StartupOnly;strict_godot=[bool]$StrictGodot;godot_differences=$godotDifferences;godot_smoke=[bool]$GodotProject;godot_profile=[bool]($GodotProject -or $GodotProfile);diagnostic_only=($CPUProfileSeconds -gt 0 -or [bool]$GodotProject);cpu_profile_seconds=$CPUProfileSeconds;cpu_profile_delay_seconds=$CPUProfileDelaySeconds;failure=$failure;label=$Label;scenario=$Scenario;layout=$WorldLayout;clients=$Clients;slots=$Slots;duration_seconds=$DurationSeconds;warmup_seconds=$WarmupSeconds;op_timeout_seconds=$OpTimeoutSeconds;move_interval_ms=$MoveIntervalMilliseconds;max_events=$MaxEvents;world_terrain=[bool]$WorldTerrain;bind_world_npcs=[bool]$BindWorldNpcs;server_sha256=(Get-FileHash -LiteralPath $ServerExe -Algorithm SHA256).Hash;bot_sha256=(Get-FileHash -LiteralPath $BotExe -Algorithm SHA256).Hash;fixture_sha256=(Get-FileHash -LiteralPath $fixtureExe -Algorithm SHA256).Hash;logical_cpus=[Environment]::ProcessorCount;postgres_image='postgres:15-alpine';started_utc=$runStarted.ToString('o');completed_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskRun 'run.json') -Encoding UTF8
     # Only handles created above are stopped; the normal server is never selected by name.
     if ($null -ne $botProcess) { $botProcess.Refresh(); if (!$botProcess.HasExited) { Stop-Process -Id $botProcess.Id -Force } }
     if ($null -ne $dbStatsProcess) { $dbStatsProcess.Refresh(); if (!$dbStatsProcess.HasExited) { Stop-Process -Id $dbStatsProcess.Id -Force } }

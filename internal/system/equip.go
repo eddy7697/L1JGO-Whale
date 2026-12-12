@@ -359,7 +359,7 @@ func (s *EquipSystem) RecalcEquipStats(sess *net.Session, player *world.PlayerIn
 	// 發送更新封包
 	handler.SendPlayerStatus(sess, player)
 	handler.SendAbilityScores(sess, player)
-	handler.SendMagicStatus(sess, byte(player.SP), int32(player.MR))
+	handler.SendMagicStatus(sess, player, byte(player.SP))
 
 	// 力量/體質/防具負重加成變化時更新負重上限
 	neo := player.EquipBonuses

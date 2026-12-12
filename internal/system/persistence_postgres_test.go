@@ -134,4 +134,64 @@ func TestAutoSavePostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT hp FROM characters WHERE id=10001`).Scan(&hp); err != nil || hp != 222 {
 		t.Fatal("forced save skipped clean player", hp, err)
 	}
+	// Inject a late failure after character, inventory and WAL statements.
+	// No part of the new snapshot may be visible, even on a forced save.
+	p := players[0]
+	exec(`UPDATE economic_wal SET from_saved=false,to_saved=false,processed=false`)
+	exec(`CREATE FUNCTION fail_load_buff() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.char_id=10001 THEN RAISE EXCEPTION 'late buff failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_load_buff BEFORE INSERT ON character_buffs FOR EACH ROW EXECUTE FUNCTION fail_load_buff()`)
+	p.HP = 217
+	p.Inv.Items[0].Count = 7
+	p.KnownSpells = nil
+	p.MapTimeUsed = nil
+	p.ActiveBuffs[2].TicksLeft = 150
+	if ok, err := s.savePlayer(p, false); ok || err == nil || !p.Dirty {
+		t.Fatal("late batch failure was ignored", ok, err, p.Dirty)
+	}
+	checkWAL(false, false, false)
+	checkSnapshot := func(hp, count, remaining int, spells string) {
+		t.Helper()
+		var match bool
+		err := pool.QueryRow(ctx, `SELECT c.hp=$1 AND i.count=$2 AND b.remaining_time=$3 AND c.known_spells=$4::jsonb AND c.map_times->>'7'='20'
+            FROM characters c JOIN character_items i ON i.char_id=c.id JOIN character_buffs b ON b.char_id=c.id WHERE c.id=10001`, hp, count, remaining, spells).Scan(&match)
+		if err != nil || !match {
+			t.Fatal("inconsistent snapshot", err)
+		}
+	}
+	checkSnapshot(222, 8, 60, "[1,10]")
+	exec(`DROP TRIGGER fail_load_buff ON character_buffs; DROP FUNCTION fail_load_buff()`)
+
+	// A stale name after a character switch must not write either character.
+	p.Name = players[1].Name
+	if ok, err := s.savePlayer(p, true); ok || err == nil || !p.Dirty {
+		t.Fatal("stale character identity accepted", ok, err, p.Dirty)
+	}
+	p.Name = "save0"
+	checkSnapshot(222, 8, 60, "[1,10]")
+	checkWAL(false, false, false)
+	if err := pool.QueryRow(ctx, `SELECT hp FROM characters WHERE id=10002`).Scan(&hp); err != nil || hp != 300 {
+		t.Fatal("stale save updated another character", hp, err)
+	}
+
+	// A retry must use the latest world state. xmin identifies the writing
+	// transaction in this fresh database, including the WAL acknowledgement.
+	p.HP = 211
+	if ok, err := s.savePlayer(p, true); !ok || err != nil || p.Dirty {
+		t.Fatal("dirty retry failed", ok, err, p.Dirty)
+	}
+	checkSnapshot(211, 7, 30, "[]")
+	checkWAL(true, false, false)
+	var sameTx bool
+	if err := pool.QueryRow(ctx, `SELECT c.xmin=i.xmin AND c.xmin=b.xmin AND c.xmin=w.xmin
+        FROM characters c JOIN character_items i ON i.char_id=c.id JOIN character_buffs b ON b.char_id=c.id
+        JOIN economic_wal w ON w.from_char=c.id WHERE c.id=10001`).Scan(&sameTx); err != nil || !sameTx {
+		t.Fatal("snapshot split across transactions", err)
+	}
+	p.ActiveBuffs = nil
+	if ok, err := s.savePlayer(p, false); !ok || err != nil {
+		t.Fatal("empty buff save failed", err)
+	}
+	buffs, err := s.buffRepo.LoadByCharID(ctx, p.CharID)
+	if err != nil || len(buffs) != 0 {
+		t.Fatal("stale buff retained", buffs, err)
+	}
 }

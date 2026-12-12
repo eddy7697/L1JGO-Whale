@@ -69,6 +69,7 @@ func TestEnchantItemsPostgresRoundTrip(t *testing.T) {
 	applyMigration("040_accessory_enchant.sql")
 	applyMigration("006_wal.sql")
 	applyMigration("041_economy_inventory_checkpoint.sql")
+	applyMigration("042_inventory_order.sql")
 	db := &DB{Pool: pool}
 	items, warehouse := NewItemRepo(db), NewWarehouseRepo(db)
 	legacy, err := items.LoadByCharID(ctx, 1)

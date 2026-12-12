@@ -1,0 +1,134 @@
+# ============================================================
+#  L1JGO-Whale Godot 比對設定檔
+#  修改後需重啟伺服器才會生效
+# ============================================================
+
+# ── 伺服器基本設定 ──────────────────────────────────────────
+# 選用 Eddy 的設定目錄。相對路徑以這份 TOML 所在目錄為準，支援項目見 docs/EDDY_GODOT.md。
+# eddy_dir = 'E:/L1JTW-Eddy/config'
+# eddy_env_file = 'E:/L1JTW-Eddy/.env'  # 只套用已支援的遊戲設定，不匯入帳密或連線位址
+[godot]
+enabled = true
+buff_icon_packet = true
+item_desc_no_gfx_fallback = true
+skill_delay_packet = true
+shop_bless_prefix = true
+
+[server]
+max_online_users = 30          # Java MaximumOnlineUsers；含選角中的帳號，access_level > 0 不受限
+name = "L1JGO-Whale"         # 伺服器名稱（顯示於登入畫面）
+id = 1                        # 伺服器編號
+language = 3               # 語系代碼：0=美國, 3=台灣, 4=日本, 5=中國
+
+# ── 資料庫連線設定 ──────────────────────────────────────────
+[database]
+# 連線資訊由 PGHOST、PGPORT、PGUSER、PGPASSWORD、PGDATABASE 環境變數提供。
+# 若使用含帳密的 DSN，請寫入 config/server.local.toml 並以 L1JGO_CONFIG 指定。
+dsn = "sslmode=disable"
+max_open_conns = 20           # 最大連線數
+max_idle_conns = 5            # 閒置連線數
+conn_max_lifetime = "30m"     # 連線最大存活時間
+
+# ── 持久化設定 ────────────────────────────────────────────
+[persistence]
+batch_interval_ticks = 1500    # 自動存檔間隔（1500 ticks = 5 分鐘）
+wal_sync_mode = "sync"         # WAL 寫入模式："sync"（同步）或 "async"（非同步）
+
+# ── 網路與遊戲迴圈設定 ────────────────────────────────────
+[network]
+bind_address = "0.0.0.0:7001" # 監聽位址與埠號
+tick_rate = "200ms"            # 遊戲迴圈間隔（每秒 5 tick）
+in_queue_size = 128            # 每個連線的輸入佇列大小
+out_queue_size = 2048          # 每個連線的輸出佇列大小（傳送時需大量封包）
+max_packets_per_tick = 32      # 每 tick 每連線最大處理封包數
+write_timeout = "10s"          # 寫入逾時
+read_timeout = "60s"           # 讀取逾時
+
+# ── 倍率設定 ────────────────────────────────────────────────
+[rates]
+karma_rate = 100.0
+shop_selling_price = 1.0
+shop_purchasing_price = 1.0
+exp_rate = 100                 # 經驗值倍率（1=正常）
+drop_rate = 1                  # 掉寶倍率
+gold_rate = 10                  # 金幣倍率
+lawful_rate = 100.0              # 正義值倍率
+pet_exp_rate = 1.0             # 寵物經驗倍率
+
+# ── 世界設定 ────────────────────────────────────────────────
+[world]
+weather_enabled = false        # 自動天氣（Java 預設關閉；GM .weather 仍可手動切換）
+weather_interval_ticks = 100   # 啟用自動天氣時的變化間隔（ticks；200ms/tick 時為 20 秒）
+ground_item_expiry = 300       # 地面物品過期時間（ticks, 300=60秒）
+
+# ── 衝裝設定 ────────────────────────────────────────────────
+[enchant]
+weapon_chance = 0.10           # 武器衝裝係數 C（Eddy EnchantChanceWeapon=10；+8 以下 (100+3C)/3，+9 以上 (100+3C)/6）
+armor_chance = 0.10            # 防具衝裝係數 C（Eddy EnchantChanceArmor=10；(100+lvl·C)/lvl，+9 以上再除 2）
+attr_chance = 0.10             # 武器屬性強化卷軸（41429-41432）成功率（Eddy AttrEnchantChance=10 → 10%）
+
+# ── 角色設定 ────────────────────────────────────────────────
+[character]
+# 各職業升級時的基礎上限，順序為王族、騎士、妖精、法師、黑妖、龍騎、幻術
+max_hp = [2800, 3200, 2400, 2000, 2400, 2600, 2200]
+max_mp = [1000, 800, 1600, 2400, 1200, 1200, 2200]
+default_slots = 8              # 預設角色欄位數
+auto_create_accounts = true    # 自動建立帳號（輸入不存在的帳號時自動註冊）
+delete_7_days = true           # 啟用 7 天刪除等待期
+delete_7_days_min_level = 5    # 需等待 7 天才能刪除的最低等級
+client_language_code = "MS950" # 客戶端文字編碼：MS950(繁體Big5) 或 GBK(簡體)
+change_title_by_oneself = true # 非盟主的血盟成員是否可自行設定稱號
+
+# ── 遊戲常數設定 ──────────────────────────────────────────────
+[gameplay]
+global_chat_level = 1
+whisper_chat_level = 1
+board_post_cost = 300              # 佈告欄發文費用（金幣）
+board_page_size = 8                # 佈告欄每頁顯示數
+mail_send_cost = 50                # 寄信費用（金幣）
+mail_max_per_box = 40              # 每類信箱上限
+warehouse_personal_fee = 30        # 個人倉庫提領費（金幣）
+warehouse_elf_fee = 2              # 精靈倉庫提領費（秘銀數量）
+repair_cost_per_durability = 200   # 修理費用（每點耐久金幣）
+world_chat_min_food = 6            # 世界頻道最低飽食度
+world_chat_food_cost = 5           # 世界頻道消耗飽食度
+kill_message_level = 90            # PvP 擊殺公告最低等級（受害者等級 ≥ 此值才廣播，0=關閉）
+max_exclude_list = 16              # 黑名單上限
+initial_food = 40                  # 建角/重生初始飽食度
+base_ac = 10                       # 基礎防禦等級
+max_food_satiety = 225             # 飽食度上限
+house_hpr_bonus = 10               # 血盟小屋 HP 回復加成（Java: HOMEHPR）
+house_mpr_bonus = 10               # 血盟小屋 MP 回復加成（Java: HOMEMPR）
+house_tax_interval_days = 10       # 盟屋稅期／繳稅延期（Java: HouseTaxInterval；每次 2000 金幣）
+rate_weight_limit = 10.0            # 最大負重倍率（Java: RATE_WEIGHT_LIMIT；0 = 負重條永遠為 0）
+enable_tomb_effect = false         # 3.80C 原生客戶端沒有墓碑圖檔；安裝 yiwei 額外圖檔後才可開啟
+war_time = "2h"                    # 單場攻城戰持續時間（Java: WarTime）
+war_interval = "96h"               # 攻城戰間隔，Java 預設 4d（Java: WarInterval；Go 以小時表示）
+sim_war_time = "240m"              # 血盟戰（模擬戰）自動休戰時間（Java: L1War.SimWarTimer 固定 240 分鐘）
+
+# ── Lua 腳本引擎設定 ──────────────────────────────────────
+[lua]
+tick_budget_pct = 0.50         # Lua 執行時間上限（佔 tick 時間百分比）
+timeout = "100ms"              # 單次 Lua 呼叫逾時
+memory_limit_mb = 64           # Lua VM 記憶體限制（MB）
+
+# ── 反作弊設定 ────────────────────────────────────────────
+[anti_cheat]
+speed_threshold = 15.0         # 最大移動速度（格/秒，正常約5，加速約8）
+teleport_validation = true     # 驗證傳送目的地
+duplicate_item_check = true    # 偵測複製物品
+
+# ── 除錯設定 ────────────────────────────────────────────────
+[debug]
+show_npc_id = false             # NPC 名稱旁顯示 NPC ID 和 GFX ID（開發用）
+
+# ── 日誌設定 ────────────────────────────────────────────────
+[logging]
+level = "info"                 # 日誌等級：debug, info, warn, error
+format = "console"             # 輸出格式："json" 或 "console"
+
+# ── 流量限制設定 ────────────────────────────────────────────
+[rate_limit]
+enabled = true                 # 啟用流量限制
+login_attempts_per_minute = 10 # 每分鐘最大登入嘗試次數
+packets_per_second = 120       # 每秒最大封包數

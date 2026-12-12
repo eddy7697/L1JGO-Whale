@@ -1,6 +1,8 @@
 package system
 
 import (
+	"math"
+
 	"github.com/l1jgo/server/internal/handler"
 	"github.com/l1jgo/server/internal/world"
 )
@@ -66,6 +68,11 @@ func expPotionBonusLikeJava(p *world.PlayerInfo) float64 {
 	return 1.0
 }
 
+// Java 將 double 轉為 int 時會飽和。直接轉型大倍率結果可能在 Go 變成負數。
+func scaledExp(value float64) int32 {
+	return int32(min(float64(math.MaxInt32), max(0, value)))
+}
+
 // awardNpcExpLikeJava 把一份擊殺經驗與善惡值給玩家（Java: CalcExp.AddExp）：
 // 善惡依倍率反向加入；經驗依序套用高等級懲罰、伺服器倍率、料理與藥水加成後無條件捨去。
 func awardNpcExpLikeJava(p *world.PlayerInfo, exp, lawful int64, deps *handler.Deps) int32 {
@@ -75,13 +82,11 @@ func awardNpcExpLikeJava(p *world.PlayerInfo, exp, lawful int64, deps *handler.D
 	rate := 1.0
 	var divisors []int
 	if deps.Config != nil {
-		if deps.Config.Rates.ExpRate > 0 {
-			rate = deps.Config.Rates.ExpRate
-		}
+		rate = deps.Config.Rates.ExpRate
 		divisors = deps.Config.Rates.HighLevelExpDivisors
 	}
 	penalty := ExpPenaltyRateLikeJava(p.Level, divisors)
-	add := int32(float64(exp) * penalty * rate * expFoodBonusLikeJava(p) * expPotionBonusLikeJava(p))
+	add := scaledExp(float64(exp) * penalty * rate * expFoodBonusLikeJava(p) * expPotionBonusLikeJava(p))
 	if add > 0 {
 		addExp(p, add, deps)
 	}
@@ -96,14 +101,12 @@ func awardPetExpLikeJava(owner *world.PlayerInfo, pet *world.PetInfo, exp int64,
 	}
 	rate := 1.0
 	if deps.Config != nil {
-		if deps.Config.Rates.ExpRate > 0 {
-			rate *= deps.Config.Rates.ExpRate
-		}
+		rate = deps.Config.Rates.ExpRate
 		if deps.Config.Rates.PetExpRate > 0 {
 			rate *= deps.Config.Rates.PetExpRate
 		}
 	}
-	add := int32(float64(exp) * rate)
+	add := scaledExp(float64(exp) * rate)
 	if add <= 0 {
 		return
 	}

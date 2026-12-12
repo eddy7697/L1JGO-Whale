@@ -18,6 +18,12 @@ type VisibilitySystem struct {
 	world *world.State
 	deps  *handler.Deps
 	ticks int
+
+	// Owned by the game loop. Player and NPC scans finish before the next
+	// viewer starts. Never give another query these buffers during a scan.
+	players []*world.PlayerInfo
+	npcs    []*world.NpcInfo
+	current map[int32]struct{}
 }
 
 func NewVisibilitySystem(ws *world.State, deps *handler.Deps) *VisibilitySystem {
@@ -51,16 +57,21 @@ func (s *VisibilitySystem) Update(_ time.Duration) {
 	})
 }
 
+func (s *VisibilitySystem) resetCurrent(size int) map[int32]struct{} {
+	if s.current == nil {
+		s.current = make(map[int32]struct{}, size)
+	} else {
+		clear(s.current)
+	}
+	return s.current
+}
+
 // --- 玩家 AOI ---
 
 func (s *VisibilitySystem) updatePlayerVisibility(p *world.PlayerInfo) {
-	nearby := s.world.GetNearbyPlayersInShow(p.X, p.Y, p.MapID, p.SessionID, p.ShowID)
-
-	// 建立當前可見集合
-	currentSet := make(map[int32]struct{}, len(nearby))
-	for _, other := range nearby {
-		currentSet[other.CharID] = struct{}{}
-
+	s.players = s.world.NearbyPlayersInShowInto(p.X, p.Y, p.MapID, p.SessionID, p.ShowID, s.players)
+	currentSet := s.resetCurrent(len(s.players))
+	for _, other := range s.players {
 		// 隱身玩家不可見（Java: isInvisble() 檢查）
 		// 自己永遠看得到自己（但 GetNearbyPlayers 已排除自己）
 		if !p.CanSeePlayer(other) {
@@ -72,7 +83,8 @@ func (s *VisibilitySystem) updatePlayerVisibility(p *world.PlayerInfo) {
 			continue
 		}
 
-		if _, known := p.Known.Players[other.CharID]; !known {
+		currentSet[other.CharID] = struct{}{}
+		if pos, known := p.Known.Players[other.CharID]; !known {
 			// 新進入視野
 			handler.SendPutObject(p.Session, other)
 			p.Known.Players[other.CharID] = world.KnownPos{X: other.X, Y: other.Y}
@@ -88,12 +100,17 @@ func (s *VisibilitySystem) updatePlayerVisibility(p *world.PlayerInfo) {
 			if other.CurseType > 0 {
 				handler.SendPoison(p.Session, other.CharID, 2) // 灰色（詛咒麻痺）
 			}
-		} else {
+		} else if pos.X != other.X || pos.Y != other.Y {
 			// 持續在視野內：更新記錄的位置（可能已移動）
 			p.Known.Players[other.CharID] = world.KnownPos{X: other.X, Y: other.Y}
 		}
 	}
 
+	clear(s.players)
+	// Every visible ID is now known. Equal set sizes prove nobody left.
+	if len(currentSet) == len(p.Known.Players) {
+		return
+	}
 	// 離開視野
 	for charID := range p.Known.Players {
 		if _, still := currentSet[charID]; !still {
@@ -106,13 +123,12 @@ func (s *VisibilitySystem) updatePlayerVisibility(p *world.PlayerInfo) {
 // --- NPC AOI ---
 
 func (s *VisibilitySystem) updateNpcVisibility(p *world.PlayerInfo) {
-	nearby := s.world.GetNearbyNpcsForVisInShow(p.X, p.Y, p.MapID, p.ShowID)
-
-	currentSet := make(map[int32]struct{}, len(nearby))
-	for _, npc := range nearby {
+	s.npcs = s.world.NearbyNpcsForVisInShowInto(p.X, p.Y, p.MapID, p.ShowID, s.npcs)
+	currentSet := s.resetCurrent(len(s.npcs))
+	for _, npc := range s.npcs {
 		currentSet[npc.ID] = struct{}{}
 
-		if _, known := p.Known.Npcs[npc.ID]; !known {
+		if pos, known := p.Known.Npcs[npc.ID]; !known {
 			// Java onPerceive: 死亡 NPC 以 status=8 發送，活 NPC 以 status=0 發送
 			if npc.Dead {
 				handler.SendNpcDeadPack(p.Session, npc) // 屍體姿態
@@ -122,10 +138,15 @@ func (s *VisibilitySystem) updateNpcVisibility(p *world.PlayerInfo) {
 			p.Known.Npcs[npc.ID] = world.KnownPos{X: npc.X, Y: npc.Y}
 		} else {
 			s.approachHiddenNpc(p, npc)
-			p.Known.Npcs[npc.ID] = world.KnownPos{X: npc.X, Y: npc.Y}
+			if pos.X != npc.X || pos.Y != npc.Y {
+				p.Known.Npcs[npc.ID] = world.KnownPos{X: npc.X, Y: npc.Y}
+			}
 		}
 	}
-
+	clear(s.npcs)
+	if len(currentSet) == len(p.Known.Npcs) {
+		return
+	}
 	for id := range p.Known.Npcs {
 		if _, still := currentSet[id]; !still {
 			handler.SendRemoveObject(p.Session, id)

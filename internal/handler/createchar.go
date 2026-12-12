@@ -3,7 +3,9 @@ package handler
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
@@ -24,10 +26,33 @@ const (
 	startMapID int16 = 2005
 )
 
+// C_CreateChar removes ASCII whitespace and the ideographic space before
+// checking the name, looking for duplicates, or sending S_NewCharPacket.
+func normalizeCharacterName(raw string) string {
+	name := strings.Map(func(c rune) rune {
+		switch c {
+		case ' ', '\t', '\n', '\v', '\f', '\r', '\u3000':
+			return -1
+		}
+		return c
+	}, raw)
+	for _, c := range name {
+		if !unicode.IsLetter(c) && !unicode.IsDigit(c) {
+			return ""
+		}
+	}
+	return name
+}
+
 // HandleCreateChar processes C_CreateChar (opcode 84).
 // Class stat tables and initial HP/MP formulas are in Lua (scripts/character/creation.lua).
 func HandleCreateChar(sess *net.Session, r *packet.Reader, deps *Deps) {
-	name := r.ReadS()
+	raw, complete := r.ReadSChecked()
+	name := normalizeCharacterName(raw)
+	if !complete || name == "" {
+		sendCharCreateStatus(sess, charCreateInvalidName)
+		return
+	}
 	classType := int16(r.ReadC())
 	sex := int16(r.ReadC())
 	str := int16(r.ReadC())
@@ -36,12 +61,6 @@ func HandleCreateChar(sess *net.Session, r *packet.Reader, deps *Deps) {
 	wis := int16(r.ReadC())
 	cha := int16(r.ReadC())
 	intel := int16(r.ReadC())
-
-	// Validate name
-	if len(name) == 0 {
-		sendCharCreateStatus(sess, charCreateInvalidName)
-		return
-	}
 
 	// Validate class type
 	if classType < 0 || classType > 6 {
@@ -228,5 +247,9 @@ func sendNewCharPack(sess *net.Session, c *persist.CharacterRow) {
 	w.WriteD(c.Birthday)
 	xor := byte(c.Level) ^ byte(c.Str) ^ byte(c.Dex) ^ byte(c.Con) ^ byte(c.Wis) ^ byte(c.Cha) ^ byte(c.Intel)
 	w.WriteC(xor)
+	if sess.Godot {
+		sess.Send(w.RawBytes()) // Godot detects HP/MP width from the unpadded record.
+		return
+	}
 	sess.Send(w.Bytes())
 }

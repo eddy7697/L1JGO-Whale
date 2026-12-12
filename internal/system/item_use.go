@@ -2,6 +2,7 @@ package system
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"strconv"
 	"time"
@@ -989,35 +990,14 @@ func (s *ItemUseSystem) GiveDrops(killer *world.PlayerInfo, npc *world.NpcInfo) 
 			itemRate = s.deps.DropItems.DropRate(drop.ItemID)
 			itemAmount = s.deps.DropItems.DropAmount(drop.ItemID)
 		}
-		chance := int(float64(drop.Chance) * dropRate * mapRate * itemRate)
-		if chance > 1000000 {
-			chance = 1000000
-		}
-
-		roll := world.RandInt(1000000)
-		if roll >= chance {
+		// Java 在 1 到 1,000,000 間擲骰，機率乘積保留小數。
+		chance := float64(drop.Chance) * dropRate * mapRate * itemRate
+		if chance < float64(world.RandInt(1000000)+1) {
 			continue
 		}
-
-		// 數量：min/max 乘單品數量倍率後取整（Java: (int)(drop.getMin() * amount)）
-		minQty := int(float64(drop.Min) * itemAmount)
-		maxQty := int(float64(drop.Max) * itemAmount)
-		qty := int32(minQty)
-		if maxQty > minQty {
-			qty = int32(minQty + world.RandInt(maxQty-minQty+1))
-		}
-		if qty <= 0 {
-			qty = 1
-		}
-
-		if drop.ItemID == world.AdenaItemID && goldRate > 0 {
-			qty = int32(float64(qty) * goldRate)
-			if qty <= 0 {
-				qty = 1
-			}
-		}
-		if qty > 2000000000 {
-			qty = 2000000000
+		qty := rollMonsterDropCount(drop, itemAmount, goldRate)
+		if qty == 0 {
+			continue
 		}
 
 		// 無有效攻擊者時落在怪物位置，否則依仇恨選擇接收者。
@@ -1028,6 +1008,21 @@ func (s *ItemUseSystem) GiveDrops(killer *world.PlayerInfo, npc *world.NpcInfo) 
 
 		s.distributeMonsterDrop(receiver, npc, drop, qty)
 	}
+}
+
+// Java DropTable.setDrop 先套用單品倍率，再擲骰、套用金幣倍率。
+// L1Inventory.storeItem 不接受數量為零的物品。轉型前先處理上限避免溢位。
+func rollMonsterDropCount(drop data.DropItem, amount, goldRate float64) int32 {
+	lo := int(max(0, min(math.MaxInt32, float64(drop.Min)*amount)))
+	hi := int(max(0, min(math.MaxInt32, float64(drop.Max)*amount)))
+	if hi > lo {
+		lo += world.RandInt(hi - lo + 1)
+	}
+	count := float64(lo)
+	if drop.ItemID == world.AdenaItemID {
+		count *= goldRate
+	}
+	return int32(max(0, min(2000000000, count)))
 }
 
 // weightedRandomByHate 按仇恨值加權隨機選擇一個玩家。
@@ -1150,7 +1145,7 @@ func (s *ItemUseSystem) giveDropToPlayer(receiver *world.PlayerInfo, drop data.D
 	if wasExisting {
 		handler.SendItemCountUpdate(receiver.Session, item)
 	} else {
-		handler.SendAddItem(receiver.Session, item)
+		handler.SendAddItem(receiver.Session, item, itemInfo)
 	}
 	handler.SendWeightUpdate(receiver.Session, receiver)
 
@@ -1433,7 +1428,7 @@ func (s *ItemUseSystem) useElixir(sess *net.Session, player *world.PlayerInfo, i
 		ResetBaseAC(player, s.deps)
 	case 40037:
 		if ResetBaseMR(player) {
-			handler.SendMagicStatus(sess, byte(player.SP), int32(player.MR))
+			handler.SendMagicStatus(sess, player, byte(player.SP))
 		}
 	}
 
@@ -1449,17 +1444,11 @@ func (s *ItemUseSystem) useElixir(sess *net.Session, player *world.PlayerInfo, i
 // ---------- 領域專用封包 ----------
 
 func sendHpUpdate(sess *net.Session, player *world.PlayerInfo) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_HIT_POINT)
-	w.WriteD(player.HP)
-	w.WriteD(player.MaxHP)
-	sess.Send(w.Bytes())
+	handler.SendHpUpdate(sess, player)
 }
 
 func sendMpUpdate(sess *net.Session, player *world.PlayerInfo) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_MANA_POINT)
-	w.WriteD(player.MP)
-	w.WriteD(player.MaxMP)
-	sess.Send(w.Bytes())
+	handler.SendMpUpdate(sess, player)
 }
 
 func sendEffectOnPlayer(sess *net.Session, charID int32, gfxID int32) {
@@ -1480,12 +1469,7 @@ func sendSpeedPacket(sess *net.Session, charID int32, speedType byte, duration u
 
 // sendBravePacket sends S_SkillBrave (opcode 67) — 二段加速。
 func sendBravePacket(sess *net.Session, charID int32, braveType byte, duration uint16) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_SKILLBRAVE)
-	w.WriteD(charID)
-	w.WriteC(braveType)
-	w.WriteH(duration)
-	w.WriteH(0) // padding — Java S_SkillBrave 固定尾碼
-	sess.Send(w.Bytes())
+	handler.SendBravePacket(sess, charID, braveType, duration)
 }
 
 // sendEvaBreathIcon sends S_SkillIconBlessOfEva (opcode 126)。
@@ -1582,7 +1566,7 @@ func (s *ItemUseSystem) GiveBoxReward(sess *net.Session, player *world.PlayerInf
 	if wasExisting {
 		handler.SendItemCountUpdate(sess, invItem)
 	} else {
-		handler.SendAddItem(sess, invItem)
+		handler.SendAddItem(sess, invItem, itemInfo)
 	}
 	handler.SendWeightUpdate(sess, player)
 
@@ -1717,7 +1701,7 @@ func (s *ItemUseSystem) sendVIPStatusUpdates(sess *net.Session, p *world.PlayerI
 
 	// SP + MR → S_SPMR
 	if vip.AddSP != 0 || vip.AddMR != 0 {
-		handler.SendMagicStatus(sess, byte(p.SP), int32(p.MR))
+		handler.SendMagicStatus(sess, p, byte(p.SP))
 	}
 
 	// HP/MP 上限變化
@@ -2199,7 +2183,7 @@ func (s *ItemUseSystem) applyCookingBuff(sess *net.Session, player *world.Player
 		handler.SendAbilityScores(sess, player)
 	}
 	if cb.DeltaSP != 0 || cb.DeltaMR != 0 {
-		handler.SendMagicStatus(sess, byte(player.SP), int32(player.MR))
+		handler.SendMagicStatus(sess, player, byte(player.SP))
 	}
 
 	// 發送料理圖示

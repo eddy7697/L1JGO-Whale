@@ -3,6 +3,8 @@ package persist
 import (
 	"context"
 	"fmt"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // BuffRow represents a single active buff persisted for a character.
@@ -91,16 +93,21 @@ func (r *BuffRepo) SaveBuffs(ctx context.Context, charID int32, buffs []BuffRow)
 	}
 	defer tx.Rollback(ctx)
 
-	// Clear old buffs
-	if _, err := tx.Exec(ctx, `DELETE FROM character_buffs WHERE char_id = $1`, charID); err != nil {
-		return fmt.Errorf("delete old buffs: %w", err)
+	batch := &pgx.Batch{}
+	queueBuffs(batch, charID, buffs)
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		return fmt.Errorf("replace buffs: %w", err)
 	}
+	return tx.Commit(ctx)
+}
+
+func queueBuffs(batch *pgx.Batch, charID int32, buffs []BuffRow) {
+	batch.Queue(`DELETE FROM character_buffs WHERE char_id = $1`, charID)
 
 	// Insert current buffs
 	for i := range buffs {
 		b := &buffs[i]
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO character_buffs (
+		batch.Queue(`INSERT INTO character_buffs (
 				char_id, skill_id, remaining_time, poly_id,
 				delta_ac, delta_str, delta_dex, delta_con, delta_wis, delta_intel, delta_cha,
 				delta_max_hp, delta_max_mp, delta_hit_mod, delta_dmg_mod,
@@ -116,12 +123,8 @@ func (r *BuffRepo) SaveBuffs(ctx context.Context, charID int32, buffs []BuffRow)
 			b.DeltaBowHit, b.DeltaBowDmg,
 			b.DeltaFireRes, b.DeltaWaterRes, b.DeltaWindRes, b.DeltaEarthRes,
 			b.DeltaDodge, b.SetMoveSpeed, b.SetBraveSpeed,
-		); err != nil {
-			return fmt.Errorf("insert buff skill=%d: %w", b.SkillID, err)
-		}
+		)
 	}
-
-	return tx.Commit(ctx)
 }
 
 // DeleteByCharID removes all persisted buffs for a character.

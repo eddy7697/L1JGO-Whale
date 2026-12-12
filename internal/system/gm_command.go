@@ -43,7 +43,7 @@ func (s *GMCommandSystem) SetLevel(sess *net.Session, player *world.PlayerInfo, 
 	player.MP = player.MaxMP
 	ResetBaseAC(player, s.deps)
 	if ResetBaseMR(player) {
-		handler.SendMagicStatus(sess, byte(player.SP), int32(player.MR))
+		handler.SendMagicStatus(sess, player, byte(player.SP))
 	}
 
 	handler.SendPlayerStatus(sess, player)
@@ -182,7 +182,7 @@ func (s *GMCommandSystem) GiveItem(sess *net.Session, player *world.PlayerInfo, 
 		if wasExisting {
 			handler.SendItemCountUpdate(sess, invItem)
 		} else {
-			handler.SendAddItem(sess, invItem)
+			handler.SendAddItem(sess, invItem, itemInfo)
 		}
 	} else {
 		for i := int32(0); i < count; i++ {
@@ -198,7 +198,7 @@ func (s *GMCommandSystem) GiveItem(sess *net.Session, player *world.PlayerInfo, 
 			if itemInfo.MaxChargeCount > 0 {
 				invItem.ChargeCount = int16(itemInfo.MaxChargeCount)
 			}
-			handler.SendAddItem(sess, invItem)
+			handler.SendAddItem(sess, invItem, itemInfo)
 		}
 	}
 	handler.SendWeightUpdate(sess, player)
@@ -256,7 +256,7 @@ func (s *GMCommandSystem) GiveGold(sess *net.Session, player *world.PlayerInfo, 
 	if wasExisting {
 		handler.SendItemCountUpdate(sess, invItem)
 	} else {
-		handler.SendAddItem(sess, invItem)
+		handler.SendAddItem(sess, invItem, adenaInfo)
 	}
 	handler.SendWeightUpdate(sess, player)
 }

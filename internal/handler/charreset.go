@@ -74,9 +74,16 @@ func SendCharResetLevel(sess *net.Session, p *world.PlayerInfo) {
 	w.WriteC(resetFormatLevel) // 格式 2
 	w.WriteC(byte(p.ResetTempLevel))
 	w.WriteC(byte(p.ResetMaxLevel))
-	w.WriteD(p.MaxHP)
-	w.WriteD(p.MaxMP)
-	w.WriteD(int32(p.AC)) // Login38 AC/MR expansion
+	if sess.Godot {
+		// Eddy S_CharReset always uses H/H/H here, even with EnableHpMp32bit.
+		w.WriteH(uint16(p.MaxHP))
+		w.WriteH(uint16(p.MaxMP))
+		w.WriteH(uint16(p.AC))
+	} else {
+		w.WriteD(p.MaxHP)
+		w.WriteD(p.MaxMP)
+		w.WriteD(int32(p.AC))
+	}
 	w.WriteC(byte(p.Str))
 	w.WriteC(byte(p.Intel))
 	w.WriteC(byte(p.Wis))
@@ -90,9 +97,15 @@ func SendCharResetLevel(sess *net.Session, p *world.PlayerInfo) {
 func SendCharResetInit(sess *net.Session, initHP, initMP int, maxLevel int16) {
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_CHARSYNACK)
 	w.WriteC(resetFormatInit) // 格式 1
-	w.WriteD(int32(initHP))
-	w.WriteD(int32(initMP))
-	w.WriteD(10) // AC = 10（基礎），Login38 AC/MR expansion
+	if sess.Godot {
+		w.WriteH(uint16(initHP))
+		w.WriteH(uint16(initMP))
+		w.WriteC(10)
+	} else {
+		w.WriteD(int32(initHP))
+		w.WriteD(int32(initMP))
+		w.WriteD(10)
+	}
 	w.WriteC(byte(maxLevel))
 	sess.Send(w.Bytes())
 }
@@ -102,7 +115,7 @@ func SendCharResetElixir(sess *net.Session, point int) {
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_CHARSYNACK)
 	w.WriteC(resetFormatElixir) // 格式 3
 	w.WriteC(byte(point))
-	sess.Send(w.Bytes())
+	sendAlignedPacket(sess, w)
 }
 
 // SendResetFreeze 發送 S_Paralysis（角色重置凍結/解凍）。Exported for system package.

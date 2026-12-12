@@ -11,11 +11,8 @@ import (
 )
 
 // HandleAttr processes C_ATTR (opcode 121) — 多用途封包。
-// Java C_Attr 格式：
-//
-//	mode = readH()
-//	if mode == 0 { readD(); mode = readH() }  ← 前綴跳過
-//	switch(mode) { case 479: 加點; case 97/252/630/951/953/954: yes/no 回應 }
+// Godot sends H(type) D(sequence) H(type) H(answer) except for stat
+// allocation. Login38 also has a compact H(type) C(answer) form.
 func HandleAttr(sess *net.Session, r *packet.Reader, deps *Deps) {
 	player := deps.World.GetBySession(sess.ID)
 	if player == nil {
@@ -24,10 +21,18 @@ func HandleAttr(sess *net.Session, r *packet.Reader, deps *Deps) {
 
 	mode := r.ReadH()
 
-	// Java: mode == 0 時，先讀 D（target objID）再讀一次 H 取得真正 mode
-	if mode == 0 {
-		_ = r.ReadD() // tgobjid（RaiseAttr 帶的 charID）
-		mode = r.ReadH()
+	extended := mode != statAllocAttrCode && (sess.Godot || mode == 0 ||
+		((mode == 252 || mode == 953 || mode == 954) && r.Remaining() >= 8))
+	if extended {
+		if r.Remaining() < 7 {
+			return
+		}
+		_ = r.ReadD() // prompt sequence (not a decision)
+		actual := r.ReadH()
+		if mode != 0 && mode != actual {
+			return
+		}
+		mode = actual
 	}
 
 	if mode == statAllocAttrCode { // 479 = 加點（Java C_Attr case 479）
@@ -36,10 +41,22 @@ func HandleAttr(sess *net.Session, r *packet.Reader, deps *Deps) {
 		return
 	}
 
-	// Java: switch(mode) 後每個 case 都讀 readC() (1 byte)。
-	// 之前錯誤地多讀了 ReadD()+ReadH()+ReadH() 共 8 bytes，
-	// 客戶端封包中不存在這些欄位，Reader 返回 0 → 所有回應被靜默丟棄。
-	response := r.ReadC() // 0=No, 1=Yes（Java: readC()）
+	if r.Remaining() < 1 {
+		return
+	}
+	var response byte
+	if extended && (sess.Godot || mode == 252 || mode == 953 || mode == 954) {
+		if r.Remaining() < 2 {
+			return
+		}
+		decision := r.ReadH()
+		if decision > 1 {
+			return
+		}
+		response = byte(decision)
+	} else {
+		response = r.ReadC()
+	}
 	accepted := response != 0
 
 	deps.Log.Debug("C_Attr yes/no 回應",

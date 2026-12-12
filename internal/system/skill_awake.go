@@ -135,7 +135,7 @@ func (s *SkillSystem) sendAwakeStatPackets(player *world.PlayerInfo, skillID int
 		handler.SendAbilityScores(player.Session, player)
 	case world.AwakeSkillFafurion:
 		// S_SPMR + S_OwnCharAttrDef
-		handler.SendMagicStatus(player.Session, byte(calcPlayerSPLikeJava(player)), int32(player.MR))
+		handler.SendMagicStatus(player.Session, player, byte(calcPlayerSPLikeJava(player)))
 		handler.SendAbilityScores(player.Session, player)
 	case world.AwakeSkillValakas:
 		// S_OwnCharStatus2

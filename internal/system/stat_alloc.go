@@ -88,7 +88,7 @@ func (s *StatAllocSystem) AllocStat(sess *net.Session, player *world.PlayerInfo,
 		ResetBaseAC(player, s.deps)
 	case "wis":
 		if ResetBaseMR(player) {
-			handler.SendMagicStatus(sess, byte(player.SP), int32(player.MR))
+			handler.SendMagicStatus(sess, player, byte(player.SP))
 		}
 	}
 

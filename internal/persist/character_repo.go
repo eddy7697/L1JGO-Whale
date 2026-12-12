@@ -210,10 +210,7 @@ func (r *CharacterRepo) SavePosition(ctx context.Context, name string, x, y int3
 	return err
 }
 
-// SaveCharacter updates all mutable character fields (position, stats, combat, clan).
-func (r *CharacterRepo) SaveCharacter(ctx context.Context, c *CharacterRow) error {
-	_, err := r.db.Pool.Exec(ctx,
-		`UPDATE characters SET
+const updateCharacterSQL = `UPDATE characters SET
 			level = $1, exp = $2, hp = $3, mp = $4, max_hp = $5, max_mp = $6,
 			x = $7, y = $8, map_id = $9, heading = $10,
 			lawful = $11, str = $12, dex = $13, con = $14, wis = $15, cha = $16, intel = $17,
@@ -222,8 +219,10 @@ func (r *CharacterRepo) SaveCharacter(ctx context.Context, c *CharacterRow) erro
 			title = $23, karma = $24, pk_count = $25, food = $26,
 			original_str = CASE WHEN $28 > 0 THEN $28 ELSE original_str END,
 			original_con = CASE WHEN $29 > 0 THEN $29 ELSE original_con END,
-			hell_time = $30, elf_attr = $31
-		WHERE name = $27`,
+			hell_time = $30, elf_attr = $31`
+
+func characterSaveArgs(c *CharacterRow) []any {
+	return []any{
 		c.Level, c.Exp, c.HP, c.MP, c.MaxHP, c.MaxMP,
 		c.X, c.Y, c.MapID, c.Heading,
 		c.Lawful, c.Str, c.Dex, c.Con, c.Wis, c.Cha, c.Intel,
@@ -232,7 +231,12 @@ func (r *CharacterRepo) SaveCharacter(ctx context.Context, c *CharacterRow) erro
 		c.Title, c.Karma, c.PKCount, c.Food,
 		c.Name,
 		c.OriginalStr, c.OriginalCon, c.HellTime, c.ElfAttr,
-	)
+	}
+}
+
+// SaveCharacter updates all mutable character fields (position, stats, combat, clan).
+func (r *CharacterRepo) SaveCharacter(ctx context.Context, c *CharacterRow) error {
+	_, err := r.db.Pool.Exec(ctx, updateCharacterSQL+" WHERE name = $27", characterSaveArgs(c)...)
 	return err
 }
 
@@ -268,6 +272,30 @@ type BookmarkRow struct {
 	X     int32  `json:"x"`
 	Y     int32  `json:"y"`
 	MapID int16  `json:"map_id"`
+}
+
+// LoginProgress contains the character JSON fields replaced by autosave
+// and the account's warehouse gate. A missing owner is a failed login.
+type LoginProgress struct {
+	Bookmarks         []BookmarkRow
+	KnownSpells       []int32
+	MapTimes          map[int]int
+	WarehousePassword int32
+}
+
+func (r *CharacterRepo) LoadLoginProgress(ctx context.Context, id int32, name, account string) (LoginProgress, error) {
+	var p LoginProgress
+	err := r.db.Pool.QueryRow(ctx,
+		`SELECT COALESCE(c.bookmarks, '[]'::jsonb), COALESCE(c.known_spells, '[]'::jsonb),
+		        COALESCE(c.map_times, '{}'::jsonb), a.warehouse_password
+		 FROM characters c JOIN accounts a ON a.name = c.account_name
+		 WHERE c.id = $1 AND c.name = $2 AND c.account_name = $3 AND c.deleted_at IS NULL`,
+		id, name, account,
+	).Scan(&p.Bookmarks, &p.KnownSpells, &p.MapTimes, &p.WarehousePassword)
+	if err != nil {
+		return LoginProgress{}, err
+	}
+	return p, nil
 }
 
 // LoadBookmarks loads the bookmarks JSONB column for a character.

@@ -141,6 +141,8 @@ func verifyWorldFixture(ctx context.Context, pool *pgxpool.Pool, o options) erro
 	if err != nil {
 		return err
 	}
+	catalog.godot = o.godot
+	catalog.useGroundDesc = o.useGroundDesc
 	objects := map[int]map[int32]persistedWorldObject{}
 	rows, err := pool.Query(ctx, `SELECT char_id-10000,obj_id,item_id,count,bless,identified,equipped FROM character_items`)
 	if err != nil {

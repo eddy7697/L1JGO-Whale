@@ -40,18 +40,18 @@ type worldManifest struct {
 
 // worldPace 合法遊戲節奏下限；bot 不會比這些值更快送出同類封包。
 type worldPace struct {
-	MoveStepMS       int `json:"move_step_ms"`        // 同一角色兩步最小間隔（預設 200）
-	AttackIntervalMS int `json:"attack_interval_ms"`  // 兩次近戰最小間隔（預設 1300，對應 atk_speed 1320）
-	CastIntervalMS   int `json:"cast_interval_ms"`    // 兩次施法最小間隔（預設 1500；另受技能 reuse_delay）
-	PotionIntervalMS int `json:"potion_interval_ms"`  // 兩次喝水最小間隔（預設 1000）
-	PotionDelayMS    int `json:"potion_delay_ms"`     // 伺服器治癒藥水使用延遲（預設 500；etcitem 40010 delay_time，自伺服器處理時間起算）
+	MoveStepMS       int `json:"move_step_ms"`       // 同一角色兩步最小間隔（預設 200）
+	AttackIntervalMS int `json:"attack_interval_ms"` // 兩次近戰最小間隔（預設 1300，對應 atk_speed 1320）
+	CastIntervalMS   int `json:"cast_interval_ms"`   // 兩次施法最小間隔（預設 1500；另受技能 reuse_delay）
+	PotionIntervalMS int `json:"potion_interval_ms"` // 兩次喝水最小間隔（預設 1000）
+	PotionDelayMS    int `json:"potion_delay_ms"`    // 伺服器治癒藥水使用延遲（預設 500；etcitem 40010 delay_time，自伺服器處理時間起算）
 	// 伺服器全域施法冷卻（PlayerInfo.SkillDelayUntil，自伺服器處理時間起算，攻擊與治療共用）：
 	// CastReuseAttackMS 預設 1000（skill_list.yaml 技能 10 reuse_delay=0 → system/skill.go 以 1000ms 代入）；
 	// CastReuseHealMS 預設 10（技能 1 初級治癒術 reuse_delay=10）。改用其他技能時依 skill_list.yaml 設定。
 	CastReuseAttackMS int `json:"cast_reuse_attack_ms"`
 	CastReuseHealMS   int `json:"cast_reuse_heal_ms"`
-	MaxPacketsPerSec int `json:"max_packets_per_sec"` // 每連線送出上限（預設 20；伺服器 60 即斷線）
-	HealBelowPercent int `json:"heal_below_percent"`  // PvE 血量低於此百分比先補血（預設 50）
+	MaxPacketsPerSec  int `json:"max_packets_per_sec"` // 每連線送出上限（預設 20；伺服器 60 即斷線）
+	HealBelowPercent  int `json:"heal_below_percent"`  // PvE 血量低於此百分比先補血（預設 50）
 }
 
 // worldItems 操作使用的物品 ID 與數量。
@@ -61,7 +61,7 @@ type worldItems struct {
 
 	ShopBuy      int32 `json:"shop_buy"`       // NPC 購買物品（預設 40010）
 	ShopBuyQty   int32 `json:"shop_buy_qty"`   // 每次購買數量（預設 1）
-	ShopBuyPrice int32 `json:"shop_buy_price"` // S_SELL_LIST 顯示的列表單價（70008 為 37）；實際扣款另加稅，見 shopPaymentForListPrice
+	ShopBuyPrice int32 `json:"shop_buy_price"` // 稅前單價（70008 為 37），顯示與實扣均含稅
 	// ShopSell 為 0 時略過賣出並在報告標「未覆蓋」；需 actor 的 sell_npc 指向有收購清單的 NPC。
 	// 收購價無稅：金幣增加 = shop_sell_price × shop_sell_qty。
 	ShopSell      int32 `json:"shop_sell,omitempty"`
@@ -128,16 +128,14 @@ type worldNpc struct {
 	// >0 時解析／驗證只認這個 ID（且仍須可見、gfx／座標／地圖／距離相符），不退回同 gfx 其他 ID；0 走精確座標路徑。
 	ObjectID int32 `json:"object_id,omitempty"`
 	// CastleTaxRate 該 NPC 所在城堡區的稅率（0..50，無城堡為 0）。
-	// 購買實際扣款 = 列表價×數量 + 列表價×數量×稅率/100 + 列表價×數量×15/100（整數除法，Java L1TaxCalculator）。
+	// Java L1TaxCalculator 先計算含稅單價再乘數量。測試商人 70008 無村稅。
 	CastleTaxRate int32 `json:"castle_tax_rate,omitempty"`
 }
 
 // shopPaymentForListPrice 依伺服器稅制計算一次購買的實際扣款。
 func shopPaymentForListPrice(listPrice, qty, castleTaxRate int32) int64 {
-	cost := int64(listPrice) * int64(qty)
-	castleTax := cost * int64(castleTaxRate) / 100
-	warTax := cost * 15 / 100
-	return cost + castleTax + warTax
+	unit := int64(listPrice) + int64(listPrice)*(int64(castleTaxRate)+15)/100
+	return unit * int64(qty)
 }
 
 type worldLoc struct {

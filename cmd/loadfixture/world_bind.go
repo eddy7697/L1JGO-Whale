@@ -105,6 +105,9 @@ func bindManifestServices(f *fixtureManifest, rows []serviceSpawnEvidence, taxAt
 		seenObjects[r.ObjectID] = true
 		bound[i].ObjectID, bound[i].X, bound[i].Y = r.ObjectID, r.X, r.Y
 		bound[i].CastleTaxRate = taxAt(r.X, r.Y, r.MapID)
+		if n.NpcID == 70008 {
+			bound[i].CastleTaxRate = 0
+		}
 	}
 	for _, a := range f.Actors {
 		var required []int
