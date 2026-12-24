@@ -1322,6 +1322,13 @@ func RegisterAll(reg *packet.Registry, deps *Deps) {
 		},
 	)
 
+	// Eddy C_CallPlayer：GM 傳送到指定玩家身旁 1～2 格。
+	reg.Register(packet.C_OPCODE_CALL, inWorldStates,
+		func(sess any, r *packet.Reader) {
+			HandleCallPlayer(sess.(*net.Session), r, deps)
+		},
+	)
+
 	// Who online
 	reg.Register(packet.C_OPCODE_WHO, inWorldStates,
 		func(sess any, r *packet.Reader) {

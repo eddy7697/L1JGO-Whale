@@ -178,7 +178,7 @@ const (
 	C_OPCODE_EXIT_GHOST              byte = 173
 	C_OPCODE_RESTART                 byte = 177
 	C_OPCODE_TELL                    byte = 184
-	C_OPCODE_SUMMON                  byte = 185
+	C_OPCODE_CALL                    byte = 185 // Eddy C_CallPlayer：GM 傳送到指定玩家身旁
 	C_OPCODE_JOIN_PLEDGE             byte = 194
 	C_OPCODE_CHAT_PARTY_CONTROL      byte = 199
 	C_OPCODE_REMOVE_BUDDY            byte = 202
