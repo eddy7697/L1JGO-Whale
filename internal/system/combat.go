@@ -736,6 +736,9 @@ func (s *CombatSystem) processRangedAttackForPlayer(player *world.PlayerInfo, ta
 // 回傳 NpcKillResult 供 CombatSystem 發出事件。
 func handleNpcDeath(npc *world.NpcInfo, killer *world.PlayerInfo, nearby []*world.PlayerInfo, deps *handler.Deps) *handler.NpcKillResult {
 	npc.Dead = true
+	// 水晶洞窟守門怪死亡時打開對應的門（Eddy: openDoorWhenNpcDied）。
+	// 塔與投石車也經過這裡，但它們的 NPC ID 不在 46143–46152。
+	handler.OpenCrystalCaveDoors(npc.NpcID, deps)
 
 	// 守護塔死亡 → 生成王冠（Java: L1TowerInstance.Death）
 	if npc.Impl == "L1Tower" && deps.Castle != nil {

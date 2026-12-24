@@ -117,7 +117,7 @@
 |---|---|---|---|
 | `C_Attr` | `handler/attr.go` | 738（經驗回復）、1256（寵物競速）；223 聯盟為 stub。217/221/222 盟戰同意已接，見 1-6 | 待辦 |
 | `C_Chat` | `handler/chat.go:24` | 頻道 13（聯合血盟）、14（聊天組隊）、17（王族公告）；聯盟頻道 Go 用 15、Java 用 13 | 待辦 |
-| `C_Door` | `handler/door.go:11` | 鑰匙門 6006/6007（消耗 40163/40313，5 秒自動關）、水晶洞窟 5001-5010、本盟小屋判斷（`door.go:31` TODO） | 待辦 |
+| `C_Door` | `handler/door.go`、`system/door_key.go` | 無。鑰匙門 6006/6007 消耗 40163/40313，五秒後由遊戲迴圈關閉；水晶洞窟 5001–5010 不接受點擊，NPC 46143–46152 死亡時開啟；管家門只讓本盟住宅開關 | 已完成 |
 | `C_GiveItem` | `handler/pet_tame.go:14` | 交給一般 NPC／守衛／傳送師（`onGetItem`）、負重 942、娃娃 1181；馴服是消耗而非轉移物品 | 待辦 |
 | `C_Mail` | `handler/mail.go:18` | 0x11 讀血盟信、0x21 寄血盟信、0x01 開血盟信箱 | 待辦 |
 | `C_SendLocation` | `handler/windows.go:12` | 0x0b 傳座標給玩家（`S_SendLocation` 0x6f）、0x2e 盟徽開關、0x30 村莊傳送；龍門無 8-12 點禁用（1643）；0x22/0x27 書籤 TODO | 待辦 |

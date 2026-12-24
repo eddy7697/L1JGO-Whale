@@ -1,6 +1,9 @@
 package world
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+	"time"
+)
 
 // Door action codes (Java ActionCodes.java)
 const (
@@ -50,6 +53,11 @@ type DoorInfo struct {
 	OpenStatus byte // DoorActionOpen or DoorActionClose
 	DmgStatus  byte // 0 = healthy, DoorActionDmg1-5, DoorActionDie
 	Dead       bool
+
+	// KeyCloseAt is when a gold or silver key door (spawn 6006/6007) should
+	// close. The game loop reads it; a zero time means no close is pending.
+	// Eddy schedules a 5-second Timer, which would race this loop.
+	KeyCloseAt time.Time
 }
 
 // IsPassable returns true if the door allows passage (open or destroyed).

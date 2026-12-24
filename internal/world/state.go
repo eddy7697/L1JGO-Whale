@@ -1348,6 +1348,31 @@ func (s *State) GetDoorsByMap(mapID int16) []*DoorInfo {
 	return result
 }
 
+// EachDoor visits every live door. The callback must not add or remove doors.
+func (s *State) EachDoor(fn func(*DoorInfo)) {
+	if s == nil || fn == nil {
+		return
+	}
+	for _, door := range s.doorList {
+		fn(door)
+	}
+}
+
+// FindDoorsBySpawnID returns every instance of a spawn template ID.
+// Crystal-cave deaths open all doors that share one ID (Eddy doorId 5001–5010).
+func (s *State) FindDoorsBySpawnID(doorID int32) []*DoorInfo {
+	if s == nil {
+		return nil
+	}
+	var result []*DoorInfo
+	for _, door := range s.doorList {
+		if door != nil && door.DoorID == doorID {
+			result = append(result, door)
+		}
+	}
+	return result
+}
+
 // RemoveDoor removes a door by its object ID.
 func (s *State) RemoveDoor(id int32) {
 	door, ok := s.doors[id]

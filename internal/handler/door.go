@@ -1,9 +1,25 @@
 package handler
 
 import (
+	"time"
+
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
 	"github.com/l1jgo/server/internal/world"
+)
+
+// Eddy C_Door special cases. Crystal-cave doors ignore clicks; the matching
+// monster death opens them. Key doors consume one key and close after 5 seconds.
+const (
+	crystalCaveDoorMin = 5001
+	crystalCaveDoorMax = 5010
+	crystalCaveNpcMin  = 46143
+	crystalCaveNpcMax  = 46152
+	goldKeyDoorID      = 6006
+	silverKeyDoorID    = 6007
+	goldKeyItemID      = 40163 // 黃金鑰匙
+	silverKeyItemID    = 40313 // 銀鑰匙
+	doorKeyCloseDelay  = 5 * time.Second
 )
 
 // HandleOpen processes C_OPEN (opcode 41) — player clicks a door to open/close.
@@ -23,16 +39,26 @@ func HandleOpen(sess *net.Session, r *packet.Reader, deps *Deps) {
 		return
 	}
 
-	// Dead doors can't be toggled
+	// A destroyed door is already passable. Eddy open/close also return immediately,
+	// and a dead door's status is ACTION_Open, so a key click must not consume a key.
 	if door.Dead {
 		return
 	}
 
-	// Keeper check: if door has a keeper, only the clan owning that house can toggle.
-	// For now, keeper doors with non-zero KeeperID are restricted.
-	// TODO: Implement full clan house keeper lookup when house system is added.
-	if door.KeeperID != 0 {
-		// Block interaction — requires clan house ownership check
+	// Crystal cave doors are opened by the guardian's death, not by a click.
+	if door.DoorID >= crystalCaveDoorMin && door.DoorID <= crystalCaveDoorMax {
+		return
+	}
+	switch door.DoorID {
+	case goldKeyDoorID:
+		openKeyedDoor(player, door, goldKeyItemID, deps)
+		return
+	case silverKeyDoorID:
+		openKeyedDoor(player, door, silverKeyItemID, deps)
+		return
+	}
+
+	if doorKeeperBlocks(player, door, deps) {
 		return
 	}
 
@@ -43,6 +69,81 @@ func HandleOpen(sess *net.Session, r *packet.Reader, deps *Deps) {
 	} else if door.OpenStatus == world.DoorActionClose {
 		door.Open()
 		broadcastDoorOpen(door, deps)
+	}
+}
+
+// openKeyedDoor consumes one key, opens the door, and records the close time.
+// An open key door ignores further clicks, so a second key is not consumed and
+// the pending close time is left alone. These doors do not fall through to the
+// public toggle: only the game-loop timer closes them.
+func openKeyedDoor(player *world.PlayerInfo, door *world.DoorInfo, itemID int32, deps *Deps) {
+	if door.OpenStatus == world.DoorActionOpen {
+		return
+	}
+	if !consumeDoorKey(player, itemID) {
+		return
+	}
+	if door.Open() {
+		broadcastDoorOpen(door, deps)
+	}
+	door.KeyCloseAt = time.Now().Add(doorKeyCloseDelay)
+}
+
+// consumeDoorKey removes one item of itemID from the first matching slot.
+// Keys are not stackable in the item table, so that slot is deleted. A stack
+// with count above 1 is decremented instead, matching Inventory.RemoveItem.
+func consumeDoorKey(player *world.PlayerInfo, itemID int32) bool {
+	if player == nil || player.Inv == nil || player.Session == nil {
+		return false
+	}
+	item := player.Inv.FindByItemID(itemID)
+	if item == nil || item.Count < 1 {
+		return false
+	}
+	removed := player.Inv.RemoveItem(item.ObjectID, 1)
+	if removed {
+		SendRemoveInventoryItem(player.Session, item.ObjectID)
+	} else {
+		SendItemCountUpdate(player.Session, item)
+	}
+	SendWeightUpdate(player.Session, player)
+	player.Dirty = true
+	return true
+}
+
+// doorKeeperBlocks reports whether this player may not toggle the door.
+// KeeperID 0 is a public door. Otherwise only the clan that owns the house
+// whose keeper matches the door may toggle it (Eddy C_Door.isExistKeeper).
+// A missing house table or clan blocks the door.
+func doorKeeperBlocks(player *world.PlayerInfo, door *world.DoorInfo, deps *Deps) bool {
+	if door.KeeperID == 0 {
+		return false
+	}
+	if player.ClanID == 0 || deps == nil || deps.World == nil || deps.World.Clans == nil || deps.Houses == nil {
+		return true
+	}
+	clan := deps.World.Clans.GetClan(player.ClanID)
+	if clan == nil || clan.HasHouse == 0 {
+		return true
+	}
+	house := deps.Houses.Get(clan.HasHouse)
+	if house == nil || house.KeeperID != door.KeeperID {
+		return true
+	}
+	return false
+}
+
+// OpenCrystalCaveDoors opens every door spawned with the ID paired to npcID.
+// Eddy L1MonsterInstance.openDoorWhenNpcDied: NPC 46143–46152 open doors 5001–5010.
+func OpenCrystalCaveDoors(npcID int32, deps *Deps) {
+	if deps == nil || deps.World == nil || npcID < crystalCaveNpcMin || npcID > crystalCaveNpcMax {
+		return
+	}
+	doorID := crystalCaveDoorMin + (npcID - crystalCaveNpcMin)
+	for _, door := range deps.World.FindDoorsBySpawnID(doorID) {
+		if door != nil && door.Open() {
+			broadcastDoorOpen(door, deps)
+		}
 	}
 }
 
@@ -199,7 +300,6 @@ func sendDoorTilesAll(door *world.DoorInfo, deps *Deps) {
 //
 // rejectMove（第二層）只是安全網，理論上不應該觸發。
 
-
 // ChebyshevDist returns Chebyshev (chessboard) distance between two points.
 func ChebyshevDist(x1, y1, x2, y2 int32) int32 {
 	dx := x1 - x2
@@ -215,4 +315,3 @@ func ChebyshevDist(x1, y1, x2, y2 int32) int32 {
 	}
 	return dy
 }
-
