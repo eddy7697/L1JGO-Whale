@@ -16,6 +16,16 @@ const (
 	clanCreateCost = 30000 // 建立血盟需要 30,000 金幣
 )
 
+// 測試可替換這兩個寫入，避免血盟公告測試連上資料庫。
+// 正式路徑仍呼叫 ClanRepo。
+var saveClanAnnouncement = func(s *ClanSystem, ctx context.Context, clanID int32, announcement []byte) error {
+	return s.deps.ClanRepo.UpdateAnnouncement(ctx, clanID, announcement)
+}
+
+var saveClanMemberNotes = func(s *ClanSystem, ctx context.Context, clanID, charID int32, notes []byte) error {
+	return s.deps.ClanRepo.UpdateMemberNotes(ctx, clanID, charID, notes)
+}
+
 // ClanSystem 負責所有血盟邏輯（建立、加入、離開、踢除、階級、稱號、盟徽）。
 // 實作 handler.ClanManager 介面。
 type ClanSystem struct {
@@ -550,18 +560,20 @@ func (s *ClanSystem) UpdateSettings(sess *net.Session, player *world.PlayerInfo,
 
 		announcement := truncateBig5(content, 478)
 
-		err := s.deps.ClanRepo.UpdateAnnouncement(ctx, clan.ClanID, announcement)
+		err := saveClanAnnouncement(s, ctx, clan.ClanID, announcement)
 		if err != nil {
 			s.deps.Log.Error(fmt.Sprintf("更新血盟公告失敗  err=%v", err))
 			return
 		}
 
 		clan.Announcement = announcement
+		// Eddy: S_PacketBox(HTML_PLEDGE_REALEASE_ANNOUNCE, announce)
+		sendPledgeReleaseAnnounce(sess, announcement)
 
 	case 16: // 設定個人備註
 		notes := truncateBig5(content, 62)
 
-		err := s.deps.ClanRepo.UpdateMemberNotes(ctx, clan.ClanID, player.CharID, notes)
+		err := saveClanMemberNotes(s, ctx, clan.ClanID, player.CharID, notes)
 		if err != nil {
 			s.deps.Log.Error(fmt.Sprintf("更新成員備註失敗  err=%v", err))
 			return
@@ -571,6 +583,8 @@ func (s *ClanSystem) UpdateSettings(sess *net.Session, player *world.PlayerInfo,
 		if member != nil {
 			member.Notes = notes
 		}
+		// Eddy: S_Pledge(name, notes) → PacketBox 169
+		sendPledgeWriteNotes(sess, player.Name, notes)
 	}
 }
 
@@ -881,6 +895,27 @@ func sendEmblem(sess *net.Session, emblemID int32, data []byte) {
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_EMBLEM)
 	w.WriteD(emblemID)
 	w.WriteBytes(data)
+	sess.Send(w.Bytes())
+}
+
+// sendPledgeReleaseAnnounce 發送 S_PacketBox(168)。
+// 公告寫入成功後只回這則確認，內容是截斷後的字串加結尾 0。
+func sendPledgeReleaseAnnounce(sess *net.Session, announcement []byte) {
+	w := packet.NewWriterWithOpcode(packet.S_OPCODE_EVENT)
+	w.WriteC(168)
+	w.WriteS(string(announcement))
+	sess.Send(w.Bytes())
+}
+
+// sendPledgeWriteNotes 發送 S_PacketBox(169)。
+// 名稱是結尾 0 的字串，備註是 62 bytes、不足補 0。
+func sendPledgeWriteNotes(sess *net.Session, name string, notes []byte) {
+	w := packet.NewWriterWithOpcode(packet.S_OPCODE_EVENT)
+	w.WriteC(169)
+	w.WriteS(name)
+	fixed := make([]byte, 62)
+	copy(fixed, notes)
+	w.WriteBytes(fixed)
 	sess.Send(w.Bytes())
 }
 
