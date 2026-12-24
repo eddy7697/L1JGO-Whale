@@ -98,7 +98,7 @@
 | 2-12 | 經驗回復與贖罪 | NPC 動作 exp（YN 738）、pk 扣 PK 次數 | `npcaction.go:214` 只送頁面 | 待辦 | |
 | 2-13 | 賽狗與變身賽跑 | `L1BugBearRace`、`L1PolyRace`、`S_Race`、`race_ticket`、YN 1256 | 無 | 低優先 | |
 | 2-14 | 傭兵 | `C_HireSoldier`、NPC 動作 employ/arrange | `mercenary.go:11` stub | 低優先 | Java 本身也近乎空殼 |
-| 2-15 | 公告 | `Announcements`（登入）、`AnnouncementsCycle`（循環） | 只有 GM `.marquee` | 待辦 | |
+| 2-15 | 公告 | `Announcements`（登入）、`AnnouncementsCycle`（循環） | 循環公告讀 `data/announceCycle.txt`，開服 100 秒後依 `AnnouncementsCycleTime` 輪播一則，可先送修改日期。Eddy 的登入 `showAnnouncements` 沒有呼叫點，`S_CommonNews` 在登入流程被註解，因此登入不送公告 | 部分 | 與目前 Eddy 相同，登入公告未送 |
 | 2-16 | NPC 依現實時間喊話 | `NpcChatTimeController`；`L1NpcChatTimer` 解除隱身時機 | `data/npcchat.go:15` `ChatTimingGameTime` 標「保留」；`ChatTimingHide` 無呼叫 | 待辦 | |
 | 2-17 | 反作弊 | `AcceleratorChecker`（移動/攻擊/施法速度，用 `SprTable`）、`BadNamesList`、`L1ItemCheck`、`L1PcDeleteTimer`（死亡 10 分鐘斷線） | `movement.go:81-85` 只記錄時間；`createchar.go:40-44` 只檢查空字串；`item_ground.go:60-80` 只夾數量 | 待辦 | |
 | 2-18 | 戰鬥特化 | `FightIsActive`：依 lawful/10000 給 AC/MR 或 Dmg/SP；`S_Fight`（PacketBox 0x72） | 無 | 待辦 | |

@@ -826,6 +826,7 @@ func run() error {
 	houseTaxSys := system.NewHouseTaxSystem(worldState, deps, houseRepo, auctionSys)
 	deps.HouseTax = houseTaxSys
 	runner.Register(houseTaxSys)
+	runner.Register(system.NewAnnounceCycleSystem(worldState, deps))
 	deps.Fishing = system.NewFishingSystem(deps)
 	runner.Register(system.NewTrapRespawnSystem(trapMgr))
 	runner.Register(system.NewCastleWarTickSystem(deps.Castle))

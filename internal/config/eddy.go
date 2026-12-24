@@ -103,8 +103,10 @@ func (c *Config) applyEddySettings(path string) error {
 			keys map[string]setting
 		}{
 			{"server", map[string]setting{
-				"MaximumOnlineUsers": number(&c.Server.MaxOnlineUsers, 0, math.MaxInt32),
-				"AutoCreateAccounts": flag(&ch.AutoCreateAccounts),
+				"MaximumOnlineUsers":     number(&c.Server.MaxOnlineUsers, 0, math.MaxInt32),
+				"AutoCreateAccounts":     flag(&ch.AutoCreateAccounts),
+				"AnnouncementsCycleTime": number(&a.AnnouncementsCycleMinutes, 0, math.MaxInt32),
+				"AnnounceTimeDisplay":    flag(&a.AnnounceTimeDisplay),
 			}},
 			{"rates", map[string]setting{
 				"RateXp": rate(&r.ExpRate, 1), "RateDropItems": rate(&r.DropRate, 1),
@@ -170,7 +172,9 @@ func (c *Config) applyEddySettings(path string) error {
 				"DeleteCharacterAfter7Days": "DELETE_CHARACTER_AFTER_7DAYS", "DefaultCharacterSlot": "DEFAULT_CHARACTER_SLOT",
 				"GodotBuffIconPacket": "GODOT_BUFF_ICON_PACKET", "GodotItemDescNoGfxFallback": "GODOT_ITEM_DESC_NO_GFX_FALLBACK",
 				"GodotSkillDelayPacket": "GODOT_SKILL_DELAY_PACKET", "GodotShopBlessPrefix": "GODOT_SHOP_BLESS_PREFIX",
-				"SpellActionDelay": "SPELL_ACTION_DELAY",
+				"SpellActionDelay":       "SPELL_ACTION_DELAY",
+				"AnnouncementsCycleTime": "ANNOUNCEMENTS_CYCLE_TIME",
+				"AnnounceTimeDisplay":    "ANNOUNCE_TIME_DISPLAY",
 			}
 			for k := range chars {
 				env := strings.ToUpper(k)
@@ -225,11 +229,17 @@ func (c *Config) applyEddySettings(path string) error {
 		{"L1J_GODOT_SKILL_DELAY_PACKET", &g.SkillDelayPacket},
 		{"L1J_GODOT_SHOP_BLESS_PREFIX", &g.ShopBlessPrefix},
 		{"L1J_SPELL_ACTION_DELAY", &c.Gameplay.SpellActionDelay},
+		{"L1J_ANNOUNCE_TIME_DISPLAY", &c.Gameplay.AnnounceTimeDisplay},
 	} {
 		if s := strings.TrimSpace(os.Getenv(v.name)); s != "" {
 			if err := flag(v.dst)(s); err != nil {
 				return fmt.Errorf("%s: %w", v.name, err)
 			}
+		}
+	}
+	if s := strings.TrimSpace(os.Getenv("L1J_ANNOUNCEMENTS_CYCLE_TIME")); s != "" {
+		if err := number(&c.Gameplay.AnnouncementsCycleMinutes, 0, math.MaxInt32)(s); err != nil {
+			return fmt.Errorf("L1J_ANNOUNCEMENTS_CYCLE_TIME: %w", err)
 		}
 	}
 	for _, n := range []float64{c.Rates.ShopSellingPrice, c.Rates.ShopPurchasingPrice} {

@@ -100,6 +100,8 @@ max_food_satiety = 225             # 飽食度上限
 house_hpr_bonus = 10               # 血盟小屋 HP 回復加成（Java: HOMEHPR）
 house_mpr_bonus = 10               # 血盟小屋 MP 回復加成（Java: HOMEMPR）
 house_tax_interval_days = 10       # 盟屋稅期／繳稅延期（Java: HouseTaxInterval；每次 2000 金幣）
+announcements_cycle_minutes = 10   # 循環公告間隔（Java: AnnouncementsCycleTime；0 = 關閉；檔案 data/announceCycle.txt）
+announce_time_display = true       # 循環公告前送出檔案修改日期（Java: AnnounceTimeDisplay）
 rate_weight_limit = 10.0            # 最大負重倍率（Java: RATE_WEIGHT_LIMIT；0 = 負重條永遠為 0）
 enable_tomb_effect = false         # 3.80C 原生客戶端沒有墓碑圖檔；安裝 yiwei 額外圖檔後才可開啟
 war_time = "2h"                    # 單場攻城戰持續時間（Java: WarTime）

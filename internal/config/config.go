@@ -162,6 +162,10 @@ type GameplayConfig struct {
 	HouseTaxIntervalDays int `toml:"house_tax_interval_days"`
 	// SpellActionDelay 對應 Java Config.SPELL_ACTION_DELAY。玩家施法至少鎖到施法動作播完。
 	SpellActionDelay bool `toml:"spell_action_delay"`
+	// AnnouncementsCycleMinutes 對應 Java AnnouncementsCycleTime（分鐘，預設 10）。0 關閉循環公告。
+	AnnouncementsCycleMinutes int `toml:"announcements_cycle_minutes"`
+	// AnnounceTimeDisplay 對應 Java AnnounceTimeDisplay。循環公告前先送檔案修改日期。
+	AnnounceTimeDisplay bool `toml:"announce_time_display"`
 }
 
 // 攻城排程預設值（Java altsettings.properties：WarTime = 2h、WarInterval = 4d；SimWarTimer 固定 240 分鐘）。
@@ -264,29 +268,31 @@ func defaults() *Config {
 			ChangeTitleByOneself: true,
 		},
 		Gameplay: GameplayConfig{
-			GlobalChatLevel:         1,
-			WhisperChatLevel:        1,
-			BoardPostCost:           300,
-			BoardPageSize:           8,
-			MailSendCost:            50,
-			MailMaxPerBox:           40,
-			WarehousePersonalFee:    30,
-			WarehouseElfFee:         2,
-			RepairCostPerDurability: 200,
-			WorldChatMinFood:        6,
-			WorldChatFoodCost:       5,
-			MaxExcludeList:          16,
-			InitialFood:             40,
-			BaseAC:                  10,
-			MaxFoodSatiety:          225,
-			HouseHPRBonus:           10,
-			HouseMPRBonus:           10,
-			RateWeightLimit:         1.0,
-			WarTime:                 DefaultWarTime,
-			WarInterval:             DefaultWarInterval,
-			SimWarTime:              DefaultSimWarTime,
-			HouseTaxIntervalDays:    DefaultHouseTaxIntervalDays,
-			SpellActionDelay:        true,
+			GlobalChatLevel:           1,
+			WhisperChatLevel:          1,
+			BoardPostCost:             300,
+			BoardPageSize:             8,
+			MailSendCost:              50,
+			MailMaxPerBox:             40,
+			WarehousePersonalFee:      30,
+			WarehouseElfFee:           2,
+			RepairCostPerDurability:   200,
+			WorldChatMinFood:          6,
+			WorldChatFoodCost:         5,
+			MaxExcludeList:            16,
+			InitialFood:               40,
+			BaseAC:                    10,
+			MaxFoodSatiety:            225,
+			HouseHPRBonus:             10,
+			HouseMPRBonus:             10,
+			RateWeightLimit:           1.0,
+			WarTime:                   DefaultWarTime,
+			WarInterval:               DefaultWarInterval,
+			SimWarTime:                DefaultSimWarTime,
+			HouseTaxIntervalDays:      DefaultHouseTaxIntervalDays,
+			SpellActionDelay:          true,
+			AnnouncementsCycleMinutes: 10,
+			AnnounceTimeDisplay:       true,
 		},
 		Lua: LuaConfig{
 			TickBudgetPct: 0.50,                   // warn if Lua uses > 50% of tick
