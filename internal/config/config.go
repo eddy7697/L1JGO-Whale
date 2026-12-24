@@ -160,6 +160,8 @@ type GameplayConfig struct {
 	SimWarTime time.Duration `toml:"sim_war_time"`
 	// HouseTaxIntervalDays 對應 Java HOUSE_TAX_INTERVAL（預設 10 天）。
 	HouseTaxIntervalDays int `toml:"house_tax_interval_days"`
+	// SpellActionDelay 對應 Java Config.SPELL_ACTION_DELAY。玩家施法至少鎖到施法動作播完。
+	SpellActionDelay bool `toml:"spell_action_delay"`
 }
 
 // 攻城排程預設值（Java altsettings.properties：WarTime = 2h、WarInterval = 4d；SimWarTimer 固定 240 分鐘）。
@@ -284,6 +286,7 @@ func defaults() *Config {
 			WarInterval:             DefaultWarInterval,
 			SimWarTime:              DefaultSimWarTime,
 			HouseTaxIntervalDays:    DefaultHouseTaxIntervalDays,
+			SpellActionDelay:        true,
 		},
 		Lua: LuaConfig{
 			TickBudgetPct: 0.50,                   // warn if Lua uses > 50% of tick

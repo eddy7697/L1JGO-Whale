@@ -62,6 +62,7 @@ type sprData struct {
 	specialSpeed    map[int]int // actID → ms (Think / Aggress)
 	dirSpellSpeed   int         // ACTION_SkillAttack (18), default 1200
 	nodirSpellSpeed int         // ACTION_SkillBuff (19), default 1200
+	exactMs         map[int]int // actID → framecount*1000/framerate; cast-action delay only
 }
 
 func newSprData() *sprData {
@@ -71,6 +72,7 @@ func newSprData() *sprData {
 		specialSpeed:    make(map[int]int),
 		dirSpellSpeed:   1200,
 		nodirSpellSpeed: 1200,
+		exactMs:         make(map[int]int),
 	}
 }
 
@@ -113,14 +115,18 @@ func LoadSprTable(path string) (*SprTable, error) {
 			continue
 		}
 
-		// Java formula: frameCount * 40 * (24.0 / frameRate)
+		// AcceleratorChecker keeps 40 ms per tick. Cast-action delay uses the
+		// client tick: framecount × 1000 / framerate (Java SprTable.exactMs).
 		speedMs := int(float64(e.FrameCount) * 40.0 * (24.0 / float64(e.FrameRate)))
+		exactMs := int(int64(e.FrameCount) * 1000 / int64(e.FrameRate))
 
 		spr, ok := t.data[e.SprID]
 		if !ok {
 			spr = newSprData()
 			t.data[e.SprID] = spr
 		}
+
+		spr.exactMs[e.ActID] = exactMs
 
 		switch {
 		case walkActions[e.ActID]:
@@ -142,6 +148,24 @@ func LoadSprTable(path string) (*SprTable, error) {
 // Count returns the number of unique sprite IDs loaded.
 func (t *SprTable) Count() int {
 	return len(t.data)
+}
+
+// GetActionMs returns one full play of this action in milliseconds,
+// using framecount × 1000 / framerate. Missing sprites and actions return 0.
+// This does not fall back to another action; callers choose the fallback.
+func (t *SprTable) GetActionMs(sprID, actID int) int {
+	if t == nil {
+		return 0
+	}
+	spr, ok := t.data[sprID]
+	if !ok {
+		return 0
+	}
+	ms, ok := spr.exactMs[actID]
+	if !ok {
+		return 0
+	}
+	return ms
 }
 
 // GetAttackSpeed returns the attack animation duration (ms) for the given

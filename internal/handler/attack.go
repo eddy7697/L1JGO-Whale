@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"time"
+
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
 	"github.com/l1jgo/server/internal/world"
@@ -46,13 +48,19 @@ func HandleAttack(sess *net.Session, r *packet.Reader, deps *Deps) {
 	queueClientAttack(sess, r, deps, true)
 }
 
+// normalAttackDelayed matches Eddy L1PcInstance.isNormalAttackDelayed.
+// Triple arrow sets the deadline; melee and bow packets are dropped until it passes.
+func normalAttackDelayed(player *world.PlayerInfo, now time.Time) bool {
+	return player != nil && now.Before(player.NormalAttackUntil)
+}
+
 func queueClientAttack(sess *net.Session, r *packet.Reader, deps *Deps, melee bool) {
 	// 攻擊必須包含完整的 D/H/H；截短封包不能變成 target=0 的空揮。
 	if r.Remaining() < 8 {
 		return
 	}
 	player := deps.World.GetBySession(sess.ID)
-	if player == nil || player.Dead || player.Paralyzed || player.Sleeped {
+	if player == nil || player.Dead || player.Paralyzed || player.Sleeped || normalAttackDelayed(player, time.Now()) {
 		return
 	}
 	// 負重過重無法攻擊（Java C_Attack：getWeight242() >= 197 → S_ServerMessage(110) 後 return）。

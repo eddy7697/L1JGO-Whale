@@ -207,7 +207,10 @@ type PlayerInfo struct {
 	KnownSpells []int32
 
 	// Global cast cooldown: cannot cast any spell before this time (Java: isSkillDelay)
-	SkillDelayUntil    time.Time
+	SkillDelayUntil time.Time
+	// NormalAttackUntil blocks client melee and bow attacks after triple arrow.
+	// Movement and spell casts keep their own timers.
+	NormalAttackUntil  time.Time
 	LastInventoryOrder time.Time // per-player Eddy C_InventoryOrder interval, independent of item/trade snapshots
 
 	// Active buffs: skillID → remaining ticks. Decremented each tick; removed at 0.

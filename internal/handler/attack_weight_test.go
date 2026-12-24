@@ -2,6 +2,7 @@ package handler
 
 import (
 	"testing"
+	"time"
 
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
@@ -70,6 +71,39 @@ func TestMoveAtFullWeightIsCorrectedAndResumesAfterDroppingWeight(t *testing.T) 
 	HandleMove(p.Session, moveReader(uint16(p.X), uint16(p.Y), 2), deps)
 	if p.X != 101 || p.Y != 100 {
 		t.Fatal("movement must resume immediately below full weight")
+	}
+}
+
+func TestHandleAttackDroppedDuringTripleArrowLock(t *testing.T) {
+	tests := []struct {
+		name   string
+		handle func(*net.Session, *packet.Reader, *Deps)
+	}{
+		{name: "melee", handle: HandleAttack},
+		{name: "ranged", handle: HandleFarAttack},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ws := world.NewState()
+			sess := newHandlerTestSession(t, 1)
+			player := &world.PlayerInfo{
+				SessionID:         sess.ID,
+				Session:           sess,
+				CharID:            1001,
+				NormalAttackUntil: time.Now().Add(time.Second),
+				Inv:               world.NewInventory(),
+			}
+			ws.AddPlayer(player)
+			combat := &captureCombatQueue{}
+			deps := &Deps{World: ws, Combat: combat, Log: zap.NewNop()}
+			tt.handle(sess, attackReader(2002), deps)
+			if len(combat.requests) != 0 {
+				t.Fatal("triple arrow must drop client attacks until the bow motion finishes")
+			}
+			if len(drainHandlerTestPackets(sess)) != 0 {
+				t.Fatal("the drop is silent")
+			}
+		})
 	}
 }
 

@@ -733,10 +733,18 @@ func isCastableWhileSilenced(skillID int32) bool {
 	}
 }
 
-// Eddy L1SkillUse.setDelay only locks the caster for positive delays.
-// The UI and server use the same value in milliseconds.
+// Eddy L1SkillUse.setDelay locks a player cast for max(reuseDelay, cast motion).
+// NPC casts and skills that do not play a caster motion keep reuseDelay only.
+// The Godot delay packet reports the same millisecond value the server enforces.
 func (s *SkillSystem) startSkillDelay(player *world.PlayerInfo, skill *data.SkillInfo, now time.Time) {
-	delay := skill.ReuseDelay
+	if player == nil || skill == nil {
+		return
+	}
+	var spr *data.SprTable
+	if s.deps != nil {
+		spr = s.deps.SprTable
+	}
+	delay := skillCastLockMs(player, skill, spr, s.spellActionDelayEnabled())
 	if delay <= 0 {
 		return
 	}

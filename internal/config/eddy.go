@@ -127,6 +127,7 @@ func (c *Config) applyEddySettings(path string) error {
 				"GodotItemDescNoGfxFallback": flag(&g.ItemDescNoGfxFallback),
 				"GodotSkillDelayPacket":      flag(&g.SkillDelayPacket),
 				"GodotShopBlessPrefix":       flag(&g.ShopBlessPrefix),
+				"SpellActionDelay":           flag(&a.SpellActionDelay),
 			}},
 			{"fights", nil}, {"record", nil},
 		}
@@ -169,6 +170,7 @@ func (c *Config) applyEddySettings(path string) error {
 				"DeleteCharacterAfter7Days": "DELETE_CHARACTER_AFTER_7DAYS", "DefaultCharacterSlot": "DEFAULT_CHARACTER_SLOT",
 				"GodotBuffIconPacket": "GODOT_BUFF_ICON_PACKET", "GodotItemDescNoGfxFallback": "GODOT_ITEM_DESC_NO_GFX_FALLBACK",
 				"GodotSkillDelayPacket": "GODOT_SKILL_DELAY_PACKET", "GodotShopBlessPrefix": "GODOT_SHOP_BLESS_PREFIX",
+				"SpellActionDelay": "SPELL_ACTION_DELAY",
 			}
 			for k := range chars {
 				env := strings.ToUpper(k)
@@ -222,6 +224,7 @@ func (c *Config) applyEddySettings(path string) error {
 		{"L1J_GODOT_ITEM_DESC_NO_GFX_FALLBACK", &g.ItemDescNoGfxFallback},
 		{"L1J_GODOT_SKILL_DELAY_PACKET", &g.SkillDelayPacket},
 		{"L1J_GODOT_SHOP_BLESS_PREFIX", &g.ShopBlessPrefix},
+		{"L1J_SPELL_ACTION_DELAY", &c.Gameplay.SpellActionDelay},
 	} {
 		if s := strings.TrimSpace(os.Getenv(v.name)); s != "" {
 			if err := flag(v.dst)(s); err != nil {
