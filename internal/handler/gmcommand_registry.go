@@ -64,7 +64,7 @@ var gmCommands = []GMCommandSpec{
 	{"weather", 150, "天氣", "<天氣代碼>"},
 	{"tospawn", 200, "前往怪物", "[生成點 ID|+|-]"},
 	{"f", 50, "書籤", "<set 指令 [參數]|show|代入參數>"},
-	{"recall", 100, "召回", "<玩家>"},
+	{"recall", 100, "召回", "<all|玩家>"},
 	{"visible", 50, "解除隱身", ""},
 	{"partyrecall", 100, "召團", "<玩家>"},
 	{"invisible", 50, "隱身", ""},

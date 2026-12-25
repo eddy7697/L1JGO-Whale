@@ -145,7 +145,7 @@
 
 | 指令 | Go 位置 | 缺少 | 狀態 |
 |---|---|---|---|
-| `.recall` | `gmcommand.go:897-911` | `all` 參數、略過 GM、傳到 GM 面前 2 格 | 待辦 |
+| `.recall` | `gmcommand.go` | 無。`all` 不分大小寫召回全員並略過 GM；單人名稱也不分大小寫。落到 GM 面向 2 格，該格不可走則不傳送，仍送 Eddy 召喚訊息 | 已完成 |
 | `.item` | `gmcommand.go:289-364` | 第 4 參數鑑定、第 5/6 參數武器屬性與等級、飾品依 grade 加成；`ItemCreateOptions`（`system/item_create.go:16`）無對應欄位；Go 另限制不可堆疊最多 10 個 | 待辦 |
 | `.cleaning` | `gmcommand_admin.go:414-461` | 便箋 49016-49025 信件資料、家具 41383-41400 FurnitureSpawn 刪除 | 待辦 |
 | `.weather` | `gmcommand.go:1327` | 允許 16 與其他數值 | 低優先 |

@@ -891,19 +891,69 @@ func gmGoto(sess *net.Session, player *world.PlayerInfo, args []string, deps *De
 }
 
 func gmRecall(sess *net.Session, player *world.PlayerInfo, args []string, deps *Deps) {
-	if len(args) < 1 {
-		gmMsg(sess, "\\f3用法: .recall <玩家名>")
+	if len(args) < 1 || args[0] == "" {
+		gmMsg(sess, "請輸入: .recall all|玩家名稱。")
 		return
 	}
-	target := deps.World.GetByName(args[0])
-	if target == nil {
-		gmMsgf(sess, "\\f3找不到玩家: %s", args[0])
-		return
+	var targets []*world.PlayerInfo
+	if strings.EqualFold(args[0], "all") {
+		if deps != nil && deps.World != nil {
+			deps.World.AllPlayers(func(p *world.PlayerInfo) {
+				if p != nil {
+					targets = append(targets, p)
+				}
+			})
+		}
+	} else {
+		target := playerByNameFold(deps.World, args[0])
+		if target == nil {
+			gmMsg(sess, "ID不存在。")
+			return
+		}
+		targets = []*world.PlayerInfo{target}
 	}
 
-	teleportPlayerInShow(target.Session, target, player.X, player.Y, player.MapID, 5, player.ShowID, deps)
-	gmMsgf(sess, "已召喚 %s 到身邊", target.Name)
-	gmMsg(target.Session, "你被GM召喚了")
+	x, y := recallFront(player.X, player.Y, player.Heading, 2)
+	passable := deps == nil || deps.MapData == nil || deps.MapData.IsPassablePoint(player.MapID, x, y)
+	for _, target := range targets {
+		if target.IsGM() {
+			continue
+		}
+		if passable {
+			heading := target.Heading
+			teleportPlayerInShow(target.Session, target, x, y, player.MapID, heading, player.ShowID, deps)
+		}
+		gmMsgf(sess, "%s成功被您召喚回來。", target.Name)
+		gmMsg(target.Session, "您被召喚到GM身邊。")
+	}
+}
+
+// recallFront 是 Eddy L1Teleport.teleportToTargetFront 的落點。
+// 面向 0 為北，順時針到 7。不認識的面向留在目標腳下。
+func recallFront(x, y int32, heading int16, distance int32) (int32, int32) {
+	switch heading {
+	case 0:
+		y -= distance
+	case 1:
+		x += distance
+		y -= distance
+	case 2:
+		x += distance
+	case 3:
+		x += distance
+		y += distance
+	case 4:
+		y += distance
+	case 5:
+		x -= distance
+		y += distance
+	case 6:
+		x -= distance
+	case 7:
+		x -= distance
+		y -= distance
+	}
+	return x, y
 }
 
 func gmExp(sess *net.Session, player *world.PlayerInfo, args []string, deps *Deps) {
