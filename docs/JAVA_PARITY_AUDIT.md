@@ -107,7 +107,7 @@
 | 2-21 | GM 傳送到玩家 | `C_CallPlayer`（opcode 185） | 已接 opcode 185。GM 傳至目標旁 Chebyshev 1～2 格，保留自己朝向與目標副本；名稱不分大小寫。`.goto` 仍落在目標正中心 | 已完成 | 地圖邊緣以拒絕越界再重試，Java 先把隨機框裁進地圖 |
 | 2-22 | 精靈森林守護者 | `L1GuardianInstance` 主動攻擊非精靈；精靈空手採集 40505/40506/40507/40519/40503 | `combat.go:1090` 只能被打，無 AI | 待辦 | |
 | 2-23 | 護送任務 | `L1FollowerInstance`（調查員、安迪亞、卡米特、蜥蜴人、羅伊、女間諜） | `world/follower.go`、`companion_ai.go:442` 有框架，`AddFollower` 無呼叫 | 待辦 | |
-| 2-24 | 其他小系統 | 精靈之石生成 `ElementalStoneGenerator`；娃娃產道具 `ItemMakeByDoll` 與 regist/sleep/sustain/blind 抗性；底比斯追擊 `L1Chaser`；NPC 自然回復 hpr；寵物飽食度 `L1PetFood`；便箋 `LetterTable`；家具持久化 `spawnlist_furniture`；血盟推薦持久化；神力／媽祖／戰鬥藥水 47000-47006；`magicdmgmodifier`；龍之血痕圖示；三段加速圖示 0x3c；登入 buff 子碼 21；`S_SignboardPack`；`S_NoSee`；`S_RuneSlot` 登入時發送；道具／技能音效 `S_Sound`；記錄表 log_chat/log_enchant/log_delete_item | 無 | 待辦 | 可拆成多個小任務 |
+| 2-24 | 其他小系統 | 精靈之石生成 `ElementalStoneGenerator`；娃娃產道具 `ItemMakeByDoll` 與 regist/sleep/sustain/blind 抗性；底比斯追擊 `L1Chaser`；NPC 自然回復 hpr；便箋 `LetterTable`；家具持久化 `spawnlist_furniture`；血盟推薦持久化；神力／媽祖／戰鬥藥水 47000-47006；`magicdmgmodifier`；龍之血痕圖示；三段加速圖示 0x3c；登入 buff 子碼 21；`S_SignboardPack`；`S_NoSee`；`S_RuneSlot` 登入時發送；道具／技能音效 `S_Sound`；記錄表 log_chat/log_enchant/log_delete_item | 無 | 待辦 | 可拆成多個小任務 |
 
 ## 三、部分實作的封包與指令
 

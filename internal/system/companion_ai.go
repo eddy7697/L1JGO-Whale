@@ -2,6 +2,7 @@ package system
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	coresys "github.com/l1jgo/server/internal/core/system"
@@ -24,11 +25,11 @@ func NewCompanionAISystem(ws *world.State, deps *handler.Deps) *CompanionAISyste
 
 func (s *CompanionAISystem) Phase() coresys.Phase { return coresys.PhaseUpdate }
 
-func (s *CompanionAISystem) Update(_ time.Duration) {
+func (s *CompanionAISystem) Update(dt time.Duration) {
 	s.tickSummons()
 	s.tickDolls()
 	s.tickFollowers()
-	s.tickPets()
+	s.tickPets(dt)
 	s.tickHierarchs()
 	// 寵物比賽計時器
 	if s.deps.PetMatch != nil {
@@ -544,7 +545,7 @@ func (s *CompanionAISystem) respawnOriginalNpc(f *world.FollowerInfo) {
 //  Pet AI
 // ========================================================================
 
-func (s *CompanionAISystem) tickPets() {
+func (s *CompanionAISystem) tickPets(dt time.Duration) {
 	ws := s.world
 	var toRemove []int32
 
@@ -559,6 +560,8 @@ func (s *CompanionAISystem) tickPets() {
 			toRemove = append(toRemove, pet.ID)
 			return
 		}
+
+		s.advancePetHunger(pet, dt)
 
 		// Decrement cooldowns
 		if pet.AttackTimer > 0 {
@@ -703,6 +706,59 @@ func (s *CompanionAISystem) tickPets() {
 		nearby := companionViewersAt(ws, pet.X, pet.Y, pet.MapID, pet.ShowID)
 		for _, viewer := range nearby {
 			sendCompanionRemove(viewer.Session, pet.ID)
+		}
+	}
+}
+
+const (
+	petHungerFirstMs = 1000
+	petHungerEveryMs = 200000
+)
+
+// advancePetHunger 對應 Eddy L1PetFood：召喚後 1 秒先扣一次，之後每 200 秒扣 2。
+// 降到 0 時改為休息，並重複廣播不服從的訊息。
+func (s *CompanionAISystem) advancePetHunger(pet *world.PetInfo, dt time.Duration) {
+	if pet == nil || dt <= 0 {
+		return
+	}
+	if !pet.HungerStarted {
+		pet.HungerStarted = true
+		pet.HungerLeftMs = petHungerFirstMs
+	}
+	pet.HungerLeftMs -= int(dt / time.Millisecond)
+	for pet.HungerLeftMs <= 0 {
+		pet.HungerLeftMs += petHungerEveryMs
+		s.applyPetHunger(pet)
+	}
+}
+
+func (s *CompanionAISystem) applyPetHunger(pet *world.PetInfo) {
+	pet.Food -= 2
+	if pet.Food <= 0 {
+		pet.Food = 0
+		pet.Status = world.PetStatusRest
+		s.broadcastPetHunger(pet)
+	}
+	pet.Dirty = true
+	s.savePetToDB(pet)
+}
+
+func (s *CompanionAISystem) broadcastPetHunger(pet *world.PetInfo) {
+	if s.deps == nil || s.deps.PetTypes == nil || s.deps.World == nil {
+		return
+	}
+	kind := s.deps.PetTypes.Get(pet.NpcID)
+	if kind == nil || kind.DefyMsgID == 0 {
+		return
+	}
+	w := packet.NewWriterWithOpcode(packet.S_OPCODE_NPCSHOUT)
+	w.WriteC(0)
+	w.WriteD(pet.ID)
+	w.WriteS(pet.Name + ": $" + strconv.Itoa(kind.DefyMsgID))
+	data := w.Bytes()
+	for _, viewer := range companionViewersAt(s.deps.World, pet.X, pet.Y, pet.MapID, pet.ShowID) {
+		if viewer.Session != nil {
+			viewer.Session.Send(data)
 		}
 	}
 }

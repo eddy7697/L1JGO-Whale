@@ -43,6 +43,11 @@ type PetInfo struct {
 	Lawful      int32
 	Food        int // 飽食度 0–100。Eddy 新寵物從 50 起，100 為非常飽。
 
+	// HungerStarted 為 true 後，HungerLeftMs 是距離下次扣飽食的毫秒。
+	// Eddy L1PetFood 第一次在 1 秒後，之後每 200 秒扣 2。
+	HungerStarted bool
+	HungerLeftMs  int
+
 	// Appearance (from NPC template)
 	GfxID     int32
 	NameID    string // client string table key (e.g. "$1554")

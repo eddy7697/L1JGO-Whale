@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/l1jgo/server/internal/data"
 	"github.com/l1jgo/server/internal/handler"
@@ -38,7 +39,7 @@ func newPetTargetFixture(t *testing.T) *petTargetFixture {
 	})
 	f.pet = &world.PetInfo{
 		ID: 2001, OwnerCharID: f.master.CharID, X: 100, Y: 100, MapID: 900, ShowID: 7,
-		HP: 500, MaxHP: 500, Level: 40, STR: 20, AtkDmg: 80, Ranged: 1, Status: world.PetStatusAggressive,
+		HP: 500, MaxHP: 500, Level: 40, STR: 20, AtkDmg: 80, Ranged: 1, Food: 50, Status: world.PetStatusAggressive,
 	}
 	f.npc = &world.NpcInfo{ID: 3001, NpcID: 45001, Impl: "L1Monster", X: 101, Y: 100, MapID: 900, ShowID: 7, HP: 1000, MaxHP: 1000, Level: 1}
 	f.other = &world.PetInfo{ID: 3002, OwnerCharID: f.victim.CharID, X: 101, Y: 100, MapID: 900, ShowID: 7, HP: 1000, MaxHP: 1000, Status: world.PetStatusRest}
@@ -81,7 +82,7 @@ func TestPetSelectTargetReachesCombatForEveryTargetType(t *testing.T) {
 					id, hp = f.summon.ID, &f.summon.HP
 				}
 				f.selectTarget(id)
-				f.ai.tickPets()
+				f.ai.tickPets(200 * time.Millisecond)
 				if *hp >= 1000 || f.pet.AttackTimer == 0 {
 					t.Fatalf("selected %s was not attacked: hp=%d cooldown=%d", kind, *hp, f.pet.AttackTimer)
 				}
@@ -215,14 +216,14 @@ func TestPetSelectedTargetChasesAndHonorsWalls(t *testing.T) {
 	f.deps.World.RemoveSummon(f.summon.ID)
 	f.deps.MapData = newSkillLOSTestMap(t)
 	f.selectTarget(f.victim.CharID)
-	f.ai.tickPets()
+	f.ai.tickPets(200 * time.Millisecond)
 	if f.pet.X != 101 || f.victim.HP != 1000 {
 		t.Fatalf("pet should move before attacking: x=%d hp=%d", f.pet.X, f.victim.HP)
 	}
 	f.pet.Ranged = 8
 	f.pet.MoveTimer = 0
 	// The map's wall at (102,100) prevents ranged damage.
-	f.ai.tickPets()
+	f.ai.tickPets(200 * time.Millisecond)
 	if f.victim.HP != 1000 {
 		t.Fatal("pet attacked through wall")
 	}
@@ -235,7 +236,7 @@ func TestPetSelectTargetPreservesMatchOpponent(t *testing.T) {
 	if f.pet.AggroPetID != f.other.ID || f.pet.AggroPlayerID != 0 {
 		t.Fatal("manual target replaced match opponent")
 	}
-	f.ai.tickPets()
+	f.ai.tickPets(200 * time.Millisecond)
 	if f.other.HP >= 1000 || f.victim.HP != 1000 {
 		t.Fatal("match pet attack regressed")
 	}
@@ -255,7 +256,7 @@ func TestPetPlayerDamageHonorsInvulnerabilityAndReflection(t *testing.T) {
 			f.victim.AbsoluteBarrier = true
 		}
 		f.selectTarget(f.victim.CharID)
-		f.ai.tickPets()
+		f.ai.tickPets(200 * time.Millisecond)
 		if f.victim.HP != 1000 {
 			t.Fatalf("pet bypassed invulnerability %d", skill)
 		}
@@ -264,7 +265,7 @@ func TestPetPlayerDamageHonorsInvulnerabilityAndReflection(t *testing.T) {
 	f.victim.Level = 200 // counter-barrier chance > 100%, deterministic
 	f.victim.AddBuff(&world.ActiveBuff{SkillID: 91, TicksLeft: 100})
 	f.selectTarget(f.victim.CharID)
-	f.ai.tickPets()
+	f.ai.tickPets(200 * time.Millisecond)
 	if f.victim.HP != 1000 || f.pet.HP >= 500 {
 		t.Fatal("pet bypassed counter barrier")
 	}
@@ -303,7 +304,7 @@ func TestPetTargetDeathsUseExistingLifecycleAndOwnerPKAttribution(t *testing.T) 
 				f.master.FightId, f.victim.FightId = f.victim.CharID, f.master.CharID
 			}
 			f.selectTarget(id)
-			f.ai.tickPets()
+			f.ai.tickPets(200 * time.Millisecond)
 			switch kind {
 			case "pet":
 				if !f.other.Dead || f.other.Exp != 950 {
@@ -331,7 +332,7 @@ func TestPetTargetSpecialMonsterRequiresMasterStatus(t *testing.T) {
 	f.npc.NpcID = 45912
 	f.master.AddBuff(&world.ActiveBuff{SkillID: 1013, TicksLeft: 100})
 	f.selectTarget(f.npc.ID)
-	f.ai.tickPets()
+	f.ai.tickPets(200 * time.Millisecond)
 	if f.npc.HP >= 1000 {
 		t.Fatal("master holy water status did not permit target")
 	}

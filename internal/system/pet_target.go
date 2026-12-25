@@ -7,9 +7,9 @@ import (
 )
 
 // SelectPetTarget mirrors C_SelectTarget / L1PetInstance.setMasterTarget.
-// 飽食度已能餵食並存檔，但選取目標仍不看食物。飢餓計時另做。
+// Eddy 飽食度為 0 時不接受指定目標。
 func (s *PetSystem) SelectPetTarget(sess *net.Session, player *world.PlayerInfo, pet *world.PetInfo, targetID int32) {
-	if player == nil || pet == nil || pet.OwnerCharID != player.CharID ||
+	if player == nil || pet == nil || pet.OwnerCharID != player.CharID || pet.Food <= 0 ||
 		(pet.Status != world.PetStatusAggressive && pet.Status != world.PetStatusAlert) {
 		return
 	}
