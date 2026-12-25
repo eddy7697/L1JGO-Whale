@@ -3,6 +3,7 @@ package handler
 import (
 	"fmt"
 
+	"github.com/l1jgo/server/internal/data"
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
 	"github.com/l1jgo/server/internal/world"
@@ -20,18 +21,18 @@ func HandleBookmark(sess *net.Session, r *packet.Reader, deps *Deps) {
 	}
 
 	player := deps.World.GetBySession(sess.ID)
-	if player == nil {
+	if player == nil || player.Dead {
+		return
+	}
+
+	// Eddy：不可標記的地圖連 GM 也不行。攻城區域與血盟小屋只擋一般玩家。
+	if bookmarkLocationBlocked(player, deps) {
+		sendServerMessage(sess, 214)
 		return
 	}
 
 	if len(player.Bookmarks) >= maxBookmarks {
 		sendServerMessage(sess, 82) // "Bookmark limit reached"
-		return
-	}
-
-	// Java: C_AddBookmark — 血盟小屋範圍內不可標記書籤
-	if deps.Houses != nil && deps.Houses.FindHouseAt(player.X, player.Y, player.MapID) != nil {
-		sendServerMessage(sess, 214) // "這個地點不能夠標記。"
 		return
 	}
 
@@ -64,6 +65,28 @@ func HandleBookmark(sess *net.Session, r *packet.Reader, deps *Deps) {
 	sendAddBookmark(sess, &bm)
 
 	deps.Log.Info(fmt.Sprintf("書籤已新增  角色=%s  書籤=%s  x=%d  y=%d  地圖=%d", player.Name, name, bm.X, bm.Y, bm.MapID))
+}
+
+// bookmarkLocationBlocked 對應 C_AddBookmark 與 L1BookMark.addBookmark 的地點限制。
+func bookmarkLocationBlocked(player *world.PlayerInfo, deps *Deps) bool {
+	if !mapIsMarkable(player.MapID, deps.MapData) {
+		return true
+	}
+	if player.IsGM() {
+		return false
+	}
+	if deps.Castles != nil && deps.Castles.GetCastleIDByArea(player.X, player.Y, player.MapID) != 0 {
+		return true
+	}
+	return deps.Houses != nil && deps.Houses.FindHouseAt(player.X, player.Y, player.MapID) != nil
+}
+
+func mapIsMarkable(mapID int16, maps *data.MapDataTable) bool {
+	if maps == nil {
+		return true
+	}
+	info := maps.GetInfo(mapID)
+	return info != nil && info.Markable
 }
 
 // HandleDeleteBookmark processes C_DELETE_BOOKMARK (opcode 3) — player deletes a bookmark.
