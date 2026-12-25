@@ -962,6 +962,30 @@ func (s *State) GetNpc(id int32) *NpcInfo {
 	return s.npcs[id]
 }
 
+// HasObject 回報這個物件 ID 是否已在世界上。
+// 對應 Eddy L1World.findObject：舊寵物 ID 不能覆蓋已登錄的物件。
+func (s *State) HasObject(id int32) bool {
+	if s == nil || id == 0 {
+		return false
+	}
+	if s.byCharID != nil && s.byCharID[id] != nil {
+		return true
+	}
+	if s.npcs != nil && s.npcs[id] != nil {
+		return true
+	}
+	if s.GetPet(id) != nil || s.GetSummon(id) != nil || s.GetDoll(id) != nil || s.GetFollower(id) != nil || s.GetHierarch(id) != nil {
+		return true
+	}
+	if s.groundItems != nil && s.groundItems[id] != nil {
+		return true
+	}
+	if s.doors != nil && s.doors[id] != nil {
+		return true
+	}
+	return false
+}
+
 // GetNearbyNpcs returns all alive NPCs visible from the given position (Chebyshev <= 20).
 // Uses NPC AOI grid for O(cells) lookup instead of O(N) full scan.
 func (s *State) GetNearbyNpcs(x, y int32, mapID int16) []*NpcInfo {

@@ -793,7 +793,7 @@ type Deps struct {
 	ExcludeRepo      *persist.ExcludeRepo
 	BoardRepo        *persist.BoardRepo
 	MailRepo         *persist.MailRepo
-	PetRepo          *persist.PetRepo
+	PetRepo          PetRecords // *persist.PetRepo；測試可換記憶體實作
 	PetTypes         *data.PetTypeTable
 	PetItems         *data.PetItemTable
 	Dolls            *data.DollTable

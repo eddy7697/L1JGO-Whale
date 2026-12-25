@@ -16,8 +16,11 @@ func HandleBuySell(sess *net.Session, r *packet.Reader, deps *Deps) {
 	resultType := r.ReadC()
 	count := int(r.ReadH())
 
-	// 強化物品商店攔截（resultType 12 = S_PowerItemList type）
+	// 商人的 type 12 是領取寵物。其他 NPC 的 type 12 仍是強化物品商店。
 	if resultType == 12 {
+		if handleMerchantPetWithdraw(sess, r, npcObjID, count, deps) {
+			return
+		}
 		player := deps.World.GetBySession(sess.ID)
 		if player != nil {
 			pNpc := deps.World.GetNpc(npcObjID)

@@ -94,7 +94,7 @@
 | 2-8 | 裝備觸發魔法 | `L1EquipSpell`、`equip_spell_def`、`weapon_spell`、`armor_spell`、`spell_scroll`、`character_item_spell` | 無 | 待辦 | |
 | 2-9 | 限時道具 | `ItemExpireTimeController`（`delete_day`/`unit_type`）、`L1EquipmentTimer`（`max_use_time`）、封印 `can_seal` | `InvItem` 無 deleteTime/remainingTime；封印只有顯示旗標（`handler/item.go:632`） | 待辦 | |
 | 2-10 | 業／友好度 | `L1Karma`：NPC karma、擊殺增減、依業等級主動攻擊、NPC 兌換 | 只有欄位與 `S_Karma`（`pk.go:154`） | 待辦 | |
-| 2-11 | 寵物保管所 | NPC 動作 depositnpc/withdrawnpc；`C_Result` type 12 領取寵物 | type 12 被強化商店佔用（`poweritem.go:72`）；`companion_pack.go:417` `sendPetList` 無呼叫 | 待辦 | |
+| 2-11 | 寵物保管所 | NPC 動作 depositnpc/withdrawnpc；`C_Result` type 12 領取寵物 | 商人 withdrawnpc 送 opcode 176 清單（type 0x0c、每隻 115 金幣）。領取整批檢查魅力與金幣後才生成；depositnpc 先交回寵物物品再收回。商人的 type 12 不再進入強化商店 | 已完成 | 清單視窗需實機確認 |
 | 2-12 | 經驗回復與贖罪 | NPC 動作 exp（YN 738）、pk 扣 PK 次數 | `npcaction.go:214` 只送頁面 | 待辦 | |
 | 2-13 | 賽狗與變身賽跑 | `L1BugBearRace`、`L1PolyRace`、`S_Race`、`race_ticket`、YN 1256 | 無 | 低優先 | |
 | 2-14 | 傭兵 | `C_HireSoldier`、NPC 動作 employ/arrange | `mercenary.go:11` stub | 低優先 | Java 本身也近乎空殼 |
@@ -122,7 +122,7 @@
 | `C_Mail` | `handler/mail.go:18` | 0x11 讀血盟信、0x21 寄血盟信、0x01 開血盟信箱 | 待辦 |
 | `C_SendLocation` | `handler/windows.go:12` | 0x0b 傳座標給玩家（`S_SendLocation` 0x6f）、0x2e 盟徽開關、0x30 村莊傳送；龍門無 8-12 點禁用（1643）；0x22/0x27 書籤 TODO | 待辦 |
 | `C_RestartMenu` | `handler/clan.go` | 無。CTRL+E 依 Eddy 公式回復（強化 6 以下沿用約 20 倍 MaxHP 的原式），播放兩段特效，回復量不為 0 才清空飽食並保留計時；ALT+0 只播放頭頂特效 | 已完成 |
-| `C_Result` | `handler/shop.go:14` | type 12 領取寵物 | 待辦 |
+| `C_Result` | `handler/shop.go`、`pet_keeper.go` | 無。商人 type 12 領出項圈裡的寵物；長度不符、數量不是 1、魅力不足（489）或金幣不足（189）都不生成。其他 NPC 的 type 12 仍是強化商店 | 已完成 |
 | `C_Title` | `system/clan_sys.go` | 無。空名稱或空稱號回 196；GM 可改任何在線角色；非盟主王族改同血盟成員回 201 | 已完成 |
 | `C_EmblemUpload` | `system/clan_sys.go` | 無。階級 4 與 10 可上傳盟徽，其他階級直接返回 | 已完成 |
 | `C_PledgeContent` | `system/clan_sys.go` | 無。公告與備註寫入成功後回 168／169；君主（10）與聯盟君主（4）可寫公告，其他階級直接返回 | 已完成 |

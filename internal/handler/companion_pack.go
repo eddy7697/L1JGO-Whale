@@ -231,8 +231,8 @@ func SendFollowerPack(viewer *net.Session, f *world.FollowerInfo) {
 
 // ========================================================================
 //  Pet packets — Java: S_NPCPack_Pet, S_PetMenuPacket, S_PetCtrlMenu,
-//                       S_PetInventory, S_PetEquipment, S_PetList,
-//                       S_SelectTarget
+//                       S_PetInventory, S_PetEquipment, S_SelectTarget
+//  S_PetList（保管所領取清單）在 pet_keeper.go。
 // ========================================================================
 
 // SendPetPack sends S_PUT_OBJECT (opcode 87) for a pet to the viewer.
@@ -409,19 +409,6 @@ func sendPetEquipUpdate(sess *net.Session, pet *world.PetInfo, equipMode byte, e
 	w.WriteD(pet.ID)     // pet object ID
 	w.WriteC(equipStatus)
 	w.WriteC(byte(-pet.AC)) // pet AC
-	sess.Send(w.Bytes())
-}
-
-// sendPetList sends S_PetList (opcode 83) listing available pet amulets for withdrawal.
-// Java: S_PetList uses S_OPCODE_SELECTLIST with price constant 0x46.
-func sendPetList(sess *net.Session, amulets []*world.InvItem) {
-	w := packet.NewWriterWithOpcode(packet.S_OPCODE_SELECTLIST)
-	w.WriteD(0x46) // price constant (always 0x46 for pets)
-	w.WriteH(uint16(len(amulets)))
-	for _, item := range amulets {
-		w.WriteD(item.ObjectID)
-		w.WriteC(1) // count (always 1 per amulet)
-	}
 	sess.Send(w.Bytes())
 }
 

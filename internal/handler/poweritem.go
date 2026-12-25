@@ -67,7 +67,7 @@ func handlePowerItemList(sess *net.Session, npcID, objID int32, deps *Deps) {
 }
 
 // handlePowerItemBuy 處理購買強化物品。
-// 從 HandleBuySell 路由（resultType == 12 且 NPC Impl == "L1PowerItem"）。
+// 從 HandleBuySell 路由（resultType == 12 且 NPC 不是 L1Merchant）。
 // 封包格式：per item: readD(orderId) + readD(count)
 func handlePowerItemBuy(sess *net.Session, r *packet.Reader, count int, player *world.PlayerInfo, npc *world.NpcInfo, deps *Deps) {
 	if deps.PowerItems == nil {

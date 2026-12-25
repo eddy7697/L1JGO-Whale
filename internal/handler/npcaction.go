@@ -101,6 +101,10 @@ func HandleNpcAction(sess *net.Session, r *packet.Reader, deps *Deps) {
 		}
 		return
 	}
+	// 寵物保管員用 Eddy 的 10 格，不走下面一般 NPC 動作的 5 格。
+	if handleMerchantPetAction(sess, player, npc, action, deps) {
+		return
+	}
 	dx := int32(math.Abs(float64(player.X - npc.X)))
 	dy := int32(math.Abs(float64(player.Y - npc.Y)))
 	if dx > 5 || dy > 5 {

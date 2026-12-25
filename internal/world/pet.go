@@ -55,6 +55,10 @@ type PetInfo struct {
 
 	Status PetStatus // current AI behavior mode
 
+	// PetCost 是這隻寵物佔用的魅力。0 表示項圈召喚的一般 6 點。
+	// 從保管所領出的虎男與高麗犬是 12（Eddy StoredPet.charismaCost）。
+	PetCost int
+
 	// Combat stats (base from NPC template)
 	AC       int16
 	STR      int16
@@ -199,6 +203,33 @@ func (s *State) PetRevive(pet *PetInfo) {
 // PetCount returns total pet count in-world.
 func (s *State) PetCount() int {
 	return len(s.pets)
+}
+
+// UsedCompanionCost 是玩家目前寵物與召喚獸佔用的魅力。
+// 寵物未標 PetCost 時依項圈召喚的 6 點計算。GM 召喚的 petcost 為 0。
+func (s *State) UsedCompanionCost(charID int32) int {
+	if s == nil {
+		return 0
+	}
+	cost := 0
+	for _, pet := range s.GetPetsByOwner(charID) {
+		c := pet.PetCost
+		if c <= 0 {
+			c = 6
+		}
+		cost += c
+	}
+	for _, sum := range s.GetSummonsByOwner(charID) {
+		if sum.GMSummoned {
+			continue
+		}
+		c := sum.PetCost
+		if c <= 0 {
+			c = 6
+		}
+		cost += c
+	}
+	return cost
 }
 
 // AllPets iterates all in-world pets.

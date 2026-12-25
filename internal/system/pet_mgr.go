@@ -409,25 +409,10 @@ func (s *PetSystem) PetExpPercent(pet *world.PetInfo) int {
 
 // CalcUsedPetCost 計算玩家已使用的寵物/召喚獸 CHA 消耗。
 func (s *PetSystem) CalcUsedPetCost(charID int32) int {
-	ws := s.deps.World
-	cost := 0
-	// 寵物：每隻消耗 6 CHA
-	for _, pet := range ws.GetPetsByOwner(charID) {
-		_ = pet
-		cost += 6
+	if s == nil || s.deps == nil {
+		return 0
 	}
-	// 召喚獸：使用實際 PetCost（指環召喚獸有不同消耗 8-50）
-	for _, sum := range ws.GetSummonsByOwner(charID) {
-		if sum.GMSummoned {
-			continue
-		}
-		c := sum.PetCost
-		if c <= 0 {
-			c = 6
-		}
-		cost += c
-	}
-	return cost
+	return s.deps.World.UsedCompanionCost(charID)
 }
 
 // collectPetItems 收回寵物身上所有物品到主人背包。

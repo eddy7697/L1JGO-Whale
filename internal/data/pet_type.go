@@ -55,7 +55,21 @@ type PetTypeTable struct {
 
 // Get returns the pet type for the given NPC ID, or nil if not found.
 func (t *PetTypeTable) Get(npcID int32) *PetTypeInfo {
+	if t == nil {
+		return nil
+	}
 	return t.types[npcID]
+}
+
+// NewPetTypeTable 以程式建立寵物類型表（測試用）。
+func NewPetTypeTable(types ...*PetTypeInfo) *PetTypeTable {
+	t := &PetTypeTable{types: make(map[int32]*PetTypeInfo, len(types))}
+	for _, info := range types {
+		if info != nil {
+			t.types[info.BaseNpcID] = info
+		}
+	}
+	return t
 }
 
 // Count returns the number of loaded pet types.
