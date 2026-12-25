@@ -1,12 +1,16 @@
 package handler
 
 import (
+	"math/rand"
 	"time"
 
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
 	"github.com/l1jgo/server/internal/world"
 )
+
+// survivalShoutIntn 讓測試固定 Eddy Random.nextInt 的結果。正式路徑用全域產生器。
+var survivalShoutIntn = rand.Intn
 
 // ==================== 封包處理器（薄層：解封包 → 委派 ClanSystem） ====================
 
@@ -154,8 +158,11 @@ func HandleRankControl(sess *net.Session, r *packet.Reader, deps *Deps) {
 		// 退出聯盟（Java: C_Rank case 4）
 		handleAllianceLeave(sess, player, deps)
 	case 5:
-		// 生存吶喊（Java: C_Rank case 5）
+		// CTRL+E 施放生存吶喊（Java: C_RestartMenu data 5）
 		handleSurvivalShout(sess, player, deps)
+	case 6:
+		// ALT+0 只播放頭頂特效（Java: C_RestartMenu data 6）
+		handleSurvivalShoutPreview(sess, player, deps)
 	case 9:
 		// Ctrl+Q 查詢限時地圖剩餘時間
 		// Java: pc.sendPackets(new S_PacketBoxMapTimer(pc))
@@ -163,69 +170,120 @@ func HandleRankControl(sess *net.Session, r *packet.Reader, deps *Deps) {
 	}
 }
 
-// handleSurvivalShout 處理生存吶喊（Java: C_Rank case 5）。
-// 前置條件：飽食度 225、裝備武器、距吃飽至少 1 分鐘。
-// 效果：依飽食飽和持續時間回復 HP，然後飽食度歸零。
-// 1-29 分鐘: (分鐘數/100) × MaxHP
-// 30+ 分鐘: 依武器強化等級回復 20%-70%
+// handleSurvivalShout 施放生存吶喊。順序跟 Eddy 相同：沒武器 1973、HP 已滿 1974、
+// 飽食未滿 225 則不回應、經過分鐘數不足 1 則 1974。兩段特效一定播放；
+// 回復量被截成 0 時不消耗飽食，也不清掉計時。
 func handleSurvivalShout(sess *net.Session, player *world.PlayerInfo, deps *Deps) {
-	// 條件 1：飽食度必須 225
-	if player.Food < 225 {
-		SendSystemMessage(sess, "飽食度不足，無法使用生存的吶喊。")
+	weapon := player.Equip.Weapon()
+	if weapon == nil {
+		SendServerMessage(sess, 1973)
 		return
 	}
-
-	// 條件 2：必須裝備武器
-	if player.Equip.Weapon() == nil {
-		SendSystemMessage(sess, "必須裝備武器才能使用生存的吶喊。")
-		return
-	}
-
-	// 條件 3：距吃飽至少 1 分鐘
-	if player.FoodFullTime <= 0 {
-		// 1974：還無法使用生存的吶喊。
+	if player.HP >= player.MaxHP {
 		SendServerMessage(sess, 1974)
 		return
 	}
-	now := time.Now().Unix()
-	minutes := int((now - player.FoodFullTime) / 60)
+	if player.Food < 225 {
+		return
+	}
+	minutes := survivalShoutMinutes(player.FoodFullTime, time.Now().Unix())
 	if minutes <= 0 {
 		SendServerMessage(sess, 1974)
 		return
 	}
+	addHP, gfx1, gfx2 := survivalShoutBonus(player.MaxHP, minutes, int(weapon.EnchantLvl))
+	broadcastSurvivalGfx(sess, player, deps, gfx1)
+	broadcastSurvivalGfx(sess, player, deps, gfx2)
+	ApplySurvivalShoutHeal(sess, player, deps, addHP)
+}
 
-	// 計算回復量
-	addHP := int32(0)
-	if minutes >= 30 {
-		// 30 分鐘後：依武器強化等級
-		enchant := int(player.Equip.Weapon().EnchantLvl)
-		var pct float64
-		switch {
-		case enchant >= 11:
-			pct = 0.70
-		case enchant >= 9:
-			pct = 0.55 // 9-10 平均
-		case enchant >= 7:
-			pct = 0.45 // 7-8 平均
-		default:
-			pct = 0.30 // 0-6 平均
-		}
-		addHP = int32(float64(player.MaxHP) * pct)
-	} else {
-		// 1-29 分鐘: (分鐘數/100) × MaxHP
-		addHP = int32(float64(player.MaxHP) * float64(minutes) / 100.0)
-	}
-
-	if addHP <= 0 {
-		SendServerMessage(sess, 1974)
+// handleSurvivalShoutPreview 只播頭頂特效。不看飽食、HP，也不改狀態。
+// 未滿 30 分鐘固定 8683；滿 30 分鐘才依武器強化換圖。
+func handleSurvivalShoutPreview(sess *net.Session, player *world.PlayerInfo, deps *Deps) {
+	weapon := player.Equip.Weapon()
+	if weapon == nil {
+		SendServerMessage(sess, 1973)
 		return
 	}
+	minutes := survivalShoutMinutes(player.FoodFullTime, time.Now().Unix())
+	broadcastSurvivalGfx(sess, player, deps, survivalPreviewGfx(minutes, int(weapon.EnchantLvl)))
+}
 
-	// 委派給 ClanSystem 處理飽食度消耗 + HP 回復
-	deps.Clan.HealMember(sess, player, addHP)
+func survivalShoutMinutes(fullTime, now int64) int {
+	return int((now - fullTime) / 60)
+}
 
-	// 特效音效（Java: S_SkillSound(4013)）
-	SendSkillEffect(sess, player.CharID, 4013)
+func survivalPreviewGfx(minutes, enchant int) int32 {
+	if minutes < 30 {
+		return 8683
+	}
+	switch {
+	case enchant <= 6:
+		return 8684
+	case enchant <= 8:
+		return 8685
+	case enchant <= 10:
+		return 8773
+	default:
+		return 8686
+	}
+}
+
+// survivalShoutBonus 複製 C_RestartMenu data 5 的回復量與兩段特效。
+// 強化 6 以下的原式是 20 + nextInt(20)/100，約 20 倍 MaxHP，不是 20%。
+func survivalShoutBonus(maxHP int32, minutes, enchant int) (add, gfx1, gfx2 int32) {
+	gfx1, gfx2 = 8683, 829
+	if minutes <= 0 {
+		return 0, gfx1, gfx2
+	}
+	if minutes < 30 {
+		return int32(float64(maxHP) * (float64(minutes) / 100.0)), gfx1, gfx2
+	}
+	switch {
+	case enchant <= 6:
+		gfx1, gfx2 = 8684, 8907
+		roll := survivalShoutIntn(20)
+		add = int32(float64(maxHP) * (20 + float64(roll)/100.0))
+	case enchant <= 8:
+		gfx1, gfx2 = 8685, 8909
+		add = int32(float64(maxHP) * (float64(30+survivalShoutIntn(20)) / 100.0))
+	case enchant <= 10:
+		gfx1, gfx2 = 8773, 8910
+		add = int32(float64(maxHP) * (float64(50+survivalShoutIntn(10)) / 100.0))
+	default:
+		gfx1, gfx2 = 8686, 8908
+		add = int32(float64(maxHP) * 0.7)
+	}
+	return add, gfx1, gfx2
+}
+
+func broadcastSurvivalGfx(sess *net.Session, player *world.PlayerInfo, deps *Deps, gfx int32) {
+	SendSkillEffect(sess, player.CharID, gfx)
+	if deps == nil || deps.World == nil {
+		return
+	}
+	BroadcastToVisiblePlayers(deps.World, player.X, player.Y, player.MapID, player.SessionID, player.ShowID, BuildSkillEffect(player.CharID, gfx))
+}
+
+// ApplySurvivalShoutHeal 在 Eddy 算出的回復量不為 0 時清空飽食並補 HP。
+// set_food(0) 不會重設吶喊計時，所以 FoodFullTime 保留。
+func ApplySurvivalShoutHeal(sess *net.Session, player *world.PlayerInfo, deps *Deps, addHP int32) {
+	if player == nil || addHP <= 0 {
+		return
+	}
+	player.Food = 0
+	player.HP += addHP
+	if player.HP > player.MaxHP {
+		player.HP = player.MaxHP
+	}
+	player.Dirty = true
+	if sess != nil {
+		SendFoodUpdate(sess, player.Food)
+		SendHpUpdate(sess, player)
+	}
+	if deps != nil {
+		UpdatePartyMiniHP(player, deps)
+	}
 }
 
 // HandleTitle 處理 C_TITLE (opcode 90) — 設定稱號。

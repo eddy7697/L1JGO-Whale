@@ -1036,17 +1036,7 @@ func truncateBig5(s string, maxLen int) []byte {
 	return b
 }
 
-// HealMember 處理血盟飽食度 HP 回復（含飽食度消耗）。
+// HealMember 消耗飽食並回復 HP。計時保留，與 Eddy set_food(0) 不清除吶喊時間相同。
 func (s *ClanSystem) HealMember(sess *net.Session, player *world.PlayerInfo, addHP int32) {
-	// 消耗飽食度
-	player.Food = 0
-	player.FoodFullTime = -1
-	handler.SendFoodUpdate(sess, player.Food)
-
-	// 回復 HP
-	player.HP += addHP
-	if player.HP > player.MaxHP {
-		player.HP = player.MaxHP
-	}
-	handler.SendHpUpdate(sess, player)
+	handler.ApplySurvivalShoutHeal(sess, player, s.deps, addHP)
 }

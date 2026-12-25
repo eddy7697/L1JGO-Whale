@@ -121,7 +121,7 @@
 | `C_GiveItem` | `handler/pet_tame.go:14` | 交給一般 NPC／守衛／傳送師（`onGetItem`）、負重 942、娃娃 1181；馴服是消耗而非轉移物品 | 待辦 |
 | `C_Mail` | `handler/mail.go:18` | 0x11 讀血盟信、0x21 寄血盟信、0x01 開血盟信箱 | 待辦 |
 | `C_SendLocation` | `handler/windows.go:12` | 0x0b 傳座標給玩家（`S_SendLocation` 0x6f）、0x2e 盟徽開關、0x30 村莊傳送；龍門無 8-12 點禁用（1643）；0x22/0x27 書籤 TODO | 待辦 |
-| `C_RestartMenu` | `handler/clan.go:131` | data 6 生存吶喊（ALT+0） | 待辦 |
+| `C_RestartMenu` | `handler/clan.go` | 無。CTRL+E 依 Eddy 公式回復（強化 6 以下沿用約 20 倍 MaxHP 的原式），播放兩段特效，回復量不為 0 才清空飽食並保留計時；ALT+0 只播放頭頂特效 | 已完成 |
 | `C_Result` | `handler/shop.go:14` | type 12 領取寵物 | 待辦 |
 | `C_Title` | `system/clan_sys.go` | 無。空名稱或空稱號回 196；GM 可改任何在線角色；非盟主王族改同血盟成員回 201 | 已完成 |
 | `C_EmblemUpload` | `system/clan_sys.go` | 無。階級 4 與 10 可上傳盟徽，其他階級直接返回 | 已完成 |
