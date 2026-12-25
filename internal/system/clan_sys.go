@@ -708,9 +708,24 @@ func canGrantRank(myRank, targetRank int16) bool {
 
 // SetTitle 設定稱號。
 func (s *ClanSystem) SetTitle(sess *net.Session, player *world.PlayerInfo, charName, title string) {
+	// Eddy 先拒絕空名稱或空稱號，再做其他判斷。
+	if charName == "" || title == "" {
+		handler.SendServerMessage(sess, 196)
+		return
+	}
 	// 截斷稱號（Java: 16 字元）
 	if len(title) > 48 { // ~16 CJK 字 × 3 bytes UTF-8
 		title = title[:48]
+	}
+
+	// GM 可改任何在線角色，不受血盟、等級與職業限制。
+	if player.IsGM() {
+		target := s.deps.World.GetByName(charName)
+		if target == nil {
+			return
+		}
+		s.applyTitle(target, title)
+		return
 	}
 
 	settingSelf := charName == player.Name
@@ -741,23 +756,19 @@ func (s *ClanSystem) SetTitle(sess *net.Session, player *world.PlayerInfo, charN
 			}
 		}
 
-		// 套用稱號
-		player.Title = title
-		player.Dirty = true
-		sendCharTitle(sess, player.CharID, title)
-
-		// 廣播到附近
-		nearby := s.clanVisiblePlayers(player, sess.ID)
-		for _, other := range nearby {
-			sendCharTitle(other.Session, player.CharID, title)
-		}
+		s.applyTitle(player, title)
 	} else {
 		// --- 設定他人稱號 ---
-		if player.ClanID == 0 {
-			return
+		target := s.deps.World.GetByName(charName)
+		clan := (*world.ClanInfo)(nil)
+		if player.ClanID != 0 {
+			clan = s.deps.World.Clans.GetClan(player.ClanID)
 		}
-		clan := s.deps.World.Clans.GetClan(player.ClanID)
 		if clan == nil || clan.LeaderID != player.CharID {
+			// 非盟主的王族改同血盟成員時，Eddy 回 201 並不改稱號。
+			if target != nil && player.ClassType == 0 && player.ClanID == target.ClanID {
+				handler.SendServerMessageArgs(sess, 201, player.ClanName)
+			}
 			return
 		}
 
@@ -766,7 +777,6 @@ func (s *ClanSystem) SetTitle(sess *net.Session, player *world.PlayerInfo, charN
 			return
 		}
 
-		target := s.deps.World.GetByName(charName)
 		if target == nil {
 			return
 		}
@@ -781,14 +791,7 @@ func (s *ClanSystem) SetTitle(sess *net.Session, player *world.PlayerInfo, charN
 			return
 		}
 
-		target.Title = title
-		target.Dirty = true
-		sendCharTitle(target.Session, target.CharID, title)
-
-		nearby := s.clanVisiblePlayers(target, target.SessionID)
-		for _, other := range nearby {
-			sendCharTitle(other.Session, target.CharID, title)
-		}
+		s.applyTitle(target, title)
 
 		for charID := range clan.Members {
 			member := s.deps.World.GetByCharID(charID)
@@ -796,6 +799,16 @@ func (s *ClanSystem) SetTitle(sess *net.Session, player *world.PlayerInfo, charN
 				handler.SendServerMessageArgs(member.Session, 203, charName, title)
 			}
 		}
+	}
+}
+
+// applyTitle 寫入稱號並送給本人與同副本附近的玩家。
+func (s *ClanSystem) applyTitle(target *world.PlayerInfo, title string) {
+	target.Title = title
+	target.Dirty = true
+	sendCharTitle(target.Session, target.CharID, title)
+	for _, other := range s.clanVisiblePlayers(target, target.SessionID) {
+		sendCharTitle(other.Session, target.CharID, title)
 	}
 }
 

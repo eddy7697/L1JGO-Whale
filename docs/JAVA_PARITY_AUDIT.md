@@ -123,7 +123,7 @@
 | `C_SendLocation` | `handler/windows.go:12` | 0x0b 傳座標給玩家（`S_SendLocation` 0x6f）、0x2e 盟徽開關、0x30 村莊傳送；龍門無 8-12 點禁用（1643）；0x22/0x27 書籤 TODO | 待辦 |
 | `C_RestartMenu` | `handler/clan.go:131` | data 6 生存吶喊（ALT+0） | 待辦 |
 | `C_Result` | `handler/shop.go:14` | type 12 領取寵物 | 待辦 |
-| `C_Title` | `clan_sys.go:688` | GM 改任何人封號、訊息 196/201 | 待辦 |
+| `C_Title` | `system/clan_sys.go` | 無。空名稱或空稱號回 196；GM 可改任何在線角色；非盟主王族改同血盟成員回 201 | 已完成 |
 | `C_EmblemUpload` | `system/clan_sys.go` | 無。階級 4 與 10 可上傳盟徽，其他階級直接返回 | 已完成 |
 | `C_PledgeContent` | `system/clan_sys.go` | 無。公告與備註寫入成功後回 168／169；君主（10）與聯盟君主（4）可寫公告，其他階級直接返回 | 已完成 |
 | `C_AddBuddy` | `handler/buddy.go:27` | 重複好友訊息 1052 | 低優先 |
