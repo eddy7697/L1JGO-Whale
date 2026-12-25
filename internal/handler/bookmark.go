@@ -2,23 +2,29 @@ package handler
 
 import (
 	"fmt"
+	"regexp"
+	"strings"
 
 	"github.com/l1jgo/server/internal/data"
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
 	"github.com/l1jgo/server/internal/world"
 	"go.uber.org/zap"
+	"golang.org/x/text/encoding/traditionalchinese"
 )
 
-const maxBookmarks = 50
+const (
+	maxBookmarks        = 50
+	bookmarkNameMaxByte = 32
+)
+
+// Eddy L1BookMark：色碼是 \f 再加一個 0x30–0x5e 的字元。
+var bookmarkColor = regexp.MustCompile(`\\f[\x30-\x5e]`)
 
 // HandleBookmark processes C_BOOKMARK (opcode 165) — player adds a bookmark at current location.
 // Format: [S name]
 func HandleBookmark(sess *net.Session, r *packet.Reader, deps *Deps) {
 	name := r.ReadS()
-	if name == "" {
-		return
-	}
 
 	player := deps.World.GetBySession(sess.ID)
 	if player == nil || player.Dead {
@@ -30,15 +36,19 @@ func HandleBookmark(sess *net.Session, r *packet.Reader, deps *Deps) {
 		sendServerMessage(sess, 214)
 		return
 	}
-
-	if len(player.Bookmarks) >= maxBookmarks {
-		sendServerMessage(sess, 82) // "Bookmark limit reached"
+	if reason := bookmarkNameError(name); reason != "" {
+		SendSystemMessage(sess, reason)
 		return
 	}
 
-	// Check for duplicate name
+	if len(player.Bookmarks) >= maxBookmarks {
+		SendSystemMessage(sess, "記憶空間已滿。")
+		return
+	}
+
 	for _, bm := range player.Bookmarks {
 		if bm.Name == name {
+			sendServerMessage(sess, 327)
 			return
 		}
 	}
@@ -79,6 +89,21 @@ func bookmarkLocationBlocked(player *world.PlayerInfo, deps *Deps) bool {
 		return true
 	}
 	return deps.Houses != nil && deps.Houses.FindHouseAt(player.X, player.Y, player.MapID) != nil
+}
+
+func bookmarkNameError(name string) string {
+	if strings.TrimSpace(bookmarkColor.ReplaceAllString(name, "")) == "" {
+		return "書籤名稱不能只有空白或色碼。"
+	}
+	text := name
+	if loc := bookmarkColor.FindStringIndex(name); loc != nil && loc[0] == 0 {
+		text = name[loc[1]:]
+	}
+	encoded, err := traditionalchinese.Big5.NewEncoder().Bytes([]byte(text))
+	if err != nil || len(encoded) > bookmarkNameMaxByte {
+		return "書籤名稱須為 Big5 文字，最多 32 位元組。"
+	}
+	return ""
 }
 
 func mapIsMarkable(mapID int16, maps *data.MapDataTable) bool {
