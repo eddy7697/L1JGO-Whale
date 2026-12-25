@@ -120,6 +120,7 @@ func (s *PetSystem) UsePetCollar(sess *net.Session, player *world.PlayerInfo, in
 		MaxMP:       maxMP,
 		Exp:         petRow.Exp,
 		Lawful:      petRow.Lawful,
+		Food:        petRow.Food,
 		GfxID:       tmpl.GfxID,
 		NameID:      tmpl.NameID,
 		MoveSpeed:   tmpl.PassiveSpeed,
@@ -302,19 +303,7 @@ func (s *PetSystem) CollectPet(pet *world.PetInfo, player *world.PlayerInfo) {
 	// 儲存到 DB
 	if s.deps.PetRepo != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		s.deps.PetRepo.Save(ctx, &persist.PetRow{
-			ItemObjID: pet.ItemObjID,
-			ObjID:     pet.ID,
-			NpcID:     pet.NpcID,
-			Name:      pet.Name,
-			Level:     pet.Level,
-			HP:        pet.HP,
-			MaxHP:     pet.MaxHP,
-			MP:        pet.MP,
-			MaxMP:     pet.MaxMP,
-			Exp:       pet.Exp,
-			Lawful:    pet.Lawful,
-		})
+		s.deps.PetRepo.Save(ctx, petPersistRow(pet))
 		cancel()
 	}
 
@@ -462,9 +451,9 @@ func broadcastNpcChat(ws *world.State, npcID int32, x, y int32, mapID int16, sho
 // ========================================================================
 
 // GiveToPet 處理給予寵物物品。
-// Java 流程：tradeItem → onGetItem（藥水自動使用 / 消化計時器）→ 進化 / 裝備。
-// Go 簡化：消耗玩家物品 → 對應效果（進化 > 裝備 > 治療藥水 > 加速藥水 > 一般物品消化）。
-func (s *PetSystem) GiveToPet(sess *net.Session, player *world.PlayerInfo, pet *world.PetInfo, invItem *world.InvItem) {
+// Java 流程：tradeItem → onGetItem（藥水自動使用 / 消化計時器）→ 進化 / 裝備 / 食物。
+// Go 簡化：消耗玩家物品 → 對應效果（進化 > 裝備 > 治療藥水 > 加速藥水 > 食物 > 一般物品消化）。
+func (s *PetSystem) GiveToPet(sess *net.Session, player *world.PlayerInfo, pet *world.PetInfo, invItem *world.InvItem, count int32) {
 	petType := s.deps.PetTypes.Get(pet.NpcID)
 	if petType == nil {
 		return
@@ -542,10 +531,89 @@ func (s *PetSystem) GiveToPet(sess *net.Session, player *world.PlayerInfo, pet *
 		return
 	}
 
-	// 一般物品（食物等）— 消耗（寵物吃掉）。
+	// 食物：依營養度提高飽食度，只消耗吃掉的數量。
+	if s.feedPet(sess, player, pet, invItem, count) {
+		return
+	}
+
+	// 一般物品 — 消耗 1 個（寵物吃掉）。
 	// Java: 物品轉移到寵物背包後由 digestItem 計時器自動消化。
 	// Go 簡化：直接從玩家背包消耗，不需要轉移到寵物背包。
 	consumePlayerItem(sess, player, invItem, 1)
+}
+
+const (
+	petFoodFull    = 100
+	petFoodInitial = 50
+)
+
+// feedPet 對應 Eddy C_GiveItem.eatFood。
+// 回傳 true 表示這件物品是食物，已處理完畢。
+// 每次加 FoodVolume/10，達到 100 就停止，只消耗實際吃下的數量。
+// 已飽、死亡或營養為 0 時不消耗。剩餘食物留在主人身上。
+func (s *PetSystem) feedPet(sess *net.Session, player *world.PlayerInfo, pet *world.PetInfo, invItem *world.InvItem, count int32) bool {
+	if pet == nil || invItem == nil || s.deps == nil || s.deps.Items == nil {
+		return false
+	}
+	info := s.deps.Items.Get(invItem.ItemID)
+	if info == nil || info.ItemType != "food" {
+		return false
+	}
+	if pet.Dead || pet.Food >= petFoodFull || info.FoodVolume == 0 || count <= 0 {
+		return true
+	}
+	if count > invItem.Count {
+		count = invItem.Count
+	}
+	gain := info.FoodVolume / 10
+	food := pet.Food
+	eaten := int32(0)
+	for i := int32(0); i < count; i++ {
+		next := gain + food
+		eaten++
+		if next >= petFoodFull {
+			food = petFoodFull
+			break
+		}
+		food = next
+	}
+	if eaten == 0 {
+		return true
+	}
+	pet.Food = food
+	pet.Dirty = true
+	consumePlayerItem(sess, player, invItem, eaten)
+	s.storePetFood(pet)
+	return true
+}
+
+func (s *PetSystem) storePetFood(pet *world.PetInfo) {
+	if s.deps == nil || s.deps.PetRepo == nil || pet == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = s.deps.PetRepo.Save(ctx, petPersistRow(pet))
+}
+
+func petPersistRow(pet *world.PetInfo) *persist.PetRow {
+	if pet == nil {
+		return &persist.PetRow{}
+	}
+	return &persist.PetRow{
+		ItemObjID: pet.ItemObjID,
+		ObjID:     pet.ID,
+		NpcID:     pet.NpcID,
+		Name:      pet.Name,
+		Level:     pet.Level,
+		HP:        pet.HP,
+		MaxHP:     pet.MaxHP,
+		MP:        pet.MP,
+		MaxMP:     pet.MaxMP,
+		Exp:       pet.Exp,
+		Lawful:    pet.Lawful,
+		Food:      pet.Food,
+	}
 }
 
 // petHealPotion 治療藥水效果定義（Java: L1NpcInstance.useItem USEITEM_HEAL）。
@@ -722,6 +790,7 @@ func (s *PetSystem) TameNpc(sess *net.Session, player *world.PlayerInfo, npc *wo
 			MaxMP:     npc.MaxMP,
 			Exp:       750, // Java 預設馴服初始經驗
 			Lawful:    0,
+			Food:      petFoodInitial,
 		})
 		cancel()
 	}
@@ -742,6 +811,7 @@ func (s *PetSystem) TameNpc(sess *net.Session, player *world.PlayerInfo, npc *wo
 		MaxMP:       npc.MaxMP,
 		Exp:         750,
 		Lawful:      0,
+		Food:        petFoodInitial,
 		GfxID:       tmpl.GfxID,
 		NameID:      tmpl.NameID,
 		MoveSpeed:   tmpl.PassiveSpeed,
@@ -884,18 +954,7 @@ func (s *PetSystem) evolvePet(sess *net.Session, player *world.PlayerInfo, pet *
 	// 儲存新 DB 記錄
 	if s.deps.PetRepo != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		s.deps.PetRepo.Save(ctx, &persist.PetRow{
-			ItemObjID: newCollar.ObjectID,
-			NpcID:     pet.NpcID,
-			Name:      pet.Name,
-			Level:     pet.Level,
-			HP:        pet.HP,
-			MaxHP:     pet.MaxHP,
-			MP:        pet.MP,
-			MaxMP:     pet.MaxMP,
-			Exp:       pet.Exp,
-			Lawful:    pet.Lawful,
-		})
+		s.deps.PetRepo.Save(ctx, petPersistRow(pet))
 		cancel()
 	}
 

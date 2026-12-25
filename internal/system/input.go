@@ -567,19 +567,7 @@ func (s *InputSystem) cleanupCompanions(player *world.PlayerInfo) {
 		// Save pet state to DB
 		if s.petRepo != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			s.petRepo.Save(ctx, &persist.PetRow{
-				ItemObjID: pet.ItemObjID,
-				ObjID:     pet.ID,
-				NpcID:     pet.NpcID,
-				Name:      pet.Name,
-				Level:     pet.Level,
-				HP:        pet.HP,
-				MaxHP:     pet.MaxHP,
-				MP:        pet.MP,
-				MaxMP:     pet.MaxMP,
-				Exp:       pet.Exp,
-				Lawful:    pet.Lawful,
-			})
+			s.petRepo.Save(ctx, petPersistRow(pet))
 			cancel()
 		}
 		ws.RemovePet(pet.ID)

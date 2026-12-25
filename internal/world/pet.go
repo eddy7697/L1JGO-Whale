@@ -41,6 +41,7 @@ type PetInfo struct {
 	MaxMP       int32
 	Exp         int32
 	Lawful      int32
+	Food        int // 飽食度 0–100。Eddy 新寵物從 50 起，100 為非常飽。
 
 	// Appearance (from NPC template)
 	GfxID     int32

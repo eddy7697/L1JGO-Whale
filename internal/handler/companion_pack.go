@@ -316,8 +316,8 @@ func sendPetMenu(sess *net.Session, pet *world.PetInfo, expPercent int) {
 	// Parameter 7: pet name
 	w.WriteS(pet.Name)
 
-	// Parameter 8: "$611" (satiation label — fixed by client)
-	w.WriteS("$611")
+	// Parameter 8: 飽食度文字。Eddy foodMessage 依 0–100 分成五段。
+	w.WriteS(petFoodLabel(pet.Food))
 
 	// Parameter 9: experience percentage (0-100)
 	w.WriteS(fmt.Sprintf("%d", expPercent))
@@ -326,6 +326,22 @@ func sendPetMenu(sess *net.Session, pet *world.PetInfo, expPercent int) {
 	w.WriteS(fmt.Sprintf("%d", pet.Lawful))
 
 	sess.Send(w.Bytes())
+}
+
+// petFoodLabel 對應 Eddy S_PetMenuPacket.foodMessage。
+func petFoodLabel(food int) string {
+	switch {
+	case food > 80:
+		return "$612"
+	case food > 60:
+		return "$611"
+	case food > 30:
+		return "$610"
+	case food > 10:
+		return "$609"
+	default:
+		return "$608"
+	}
 }
 
 // SendPetHpMeter 匯出 sendPetHpMeter — 供 system 套件發送寵物 HP 條更新。

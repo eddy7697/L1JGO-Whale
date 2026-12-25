@@ -7,7 +7,7 @@ import (
 )
 
 // SelectPetTarget mirrors C_SelectTarget / L1PetInstance.setMasterTarget.
-// Pet food is not modelled yet; the existing pet hunger audit remains separate.
+// 飽食度已能餵食並存檔，但選取目標仍不看食物。飢餓計時另做。
 func (s *PetSystem) SelectPetTarget(sess *net.Session, player *world.PlayerInfo, pet *world.PetInfo, targetID int32) {
 	if player == nil || pet == nil || pet.OwnerCharID != player.CharID ||
 		(pet.Status != world.PetStatusAggressive && pet.Status != world.PetStatusAlert) {

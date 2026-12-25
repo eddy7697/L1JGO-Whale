@@ -8,7 +8,6 @@ import (
 	"github.com/l1jgo/server/internal/handler"
 	gonet "github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
-	"github.com/l1jgo/server/internal/persist"
 	"github.com/l1jgo/server/internal/world"
 )
 
@@ -918,19 +917,7 @@ func (s *CompanionAISystem) savePetToDB(pet *world.PetInfo) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	s.deps.PetRepo.Save(ctx, &persist.PetRow{
-		ItemObjID: pet.ItemObjID,
-		ObjID:     pet.ID,
-		NpcID:     pet.NpcID,
-		Name:      pet.Name,
-		Level:     pet.Level,
-		HP:        pet.HP,
-		MaxHP:     pet.MaxHP,
-		MP:        pet.MP,
-		MaxMP:     pet.MaxMP,
-		Exp:       pet.Exp,
-		Lawful:    pet.Lawful,
-	})
+	s.deps.PetRepo.Save(ctx, petPersistRow(pet))
 }
 
 // ========================================================================

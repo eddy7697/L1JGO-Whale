@@ -297,8 +297,8 @@ type PetLifecycleManager interface {
 	PetExpPercent(pet *world.PetInfo) int
 	// CalcUsedPetCost 計算玩家已使用的寵物/召喚獸 CHA 消耗。
 	CalcUsedPetCost(charID int32) int
-	// GiveToPet 處理給予寵物物品（裝備/進化）。
-	GiveToPet(sess *net.Session, player *world.PlayerInfo, pet *world.PetInfo, invItem *world.InvItem)
+	// GiveToPet 處理給予寵物物品（裝備/進化/食物）。count 是這次給出的數量。
+	GiveToPet(sess *net.Session, player *world.PlayerInfo, pet *world.PetInfo, invItem *world.InvItem, count int32)
 	// TameNpc 處理馴服野生 NPC 為寵物。
 	TameNpc(sess *net.Session, player *world.PlayerInfo, npc *world.NpcInfo)
 	// UsePetItem 處理寵物裝備穿脫。

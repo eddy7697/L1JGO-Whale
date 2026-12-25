@@ -97,7 +97,7 @@ func HandleGiveItem(sess *net.Session, r *packet.Reader, deps *Deps) {
 			return
 		}
 		if pet.OwnerCharID == player.CharID && deps.PetLife != nil {
-			deps.PetLife.GiveToPet(sess, player, pet, invItem)
+			deps.PetLife.GiveToPet(sess, player, pet, invItem, count)
 		}
 		return
 	}

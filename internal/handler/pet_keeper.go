@@ -282,6 +282,7 @@ func spawnWithdrawnPet(sess *net.Session, player *world.PlayerInfo, stored *stor
 		MaxMP:       stored.mp,
 		Exp:         row.Exp,
 		Lawful:      row.Lawful,
+		Food:        row.Food,
 		GfxID:       tmpl.GfxID,
 		NameID:      tmpl.NameID,
 		MoveSpeed:   tmpl.PassiveSpeed,
@@ -368,6 +369,7 @@ func savePetRow(deps *Deps, pet *world.PetInfo) {
 		MaxMP:     pet.MaxMP,
 		Exp:       pet.Exp,
 		Lawful:    pet.Lawful,
+		Food:      pet.Food,
 	})
 }
 
