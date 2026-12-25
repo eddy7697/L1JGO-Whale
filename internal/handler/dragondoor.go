@@ -13,6 +13,8 @@ package handler
 //   70934 林德拜爾門衛（火燒雷歐）— 被擊殺後開橋
 
 import (
+	"time"
+
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
 	"github.com/l1jgo/server/internal/world"
@@ -20,15 +22,25 @@ import (
 
 // 龍門常數
 const (
-	dragonKeyItemID  int32 = 47010 // 龍之鑰匙物品 ID
-	keeperAntharas   int32 = 70932 // 安塔瑞斯門衛 NPC ID
-	keeperFafurion   int32 = 70937 // 法利昂門衛 NPC ID
-	keeperLindvior   int32 = 70934 // 林德拜爾門衛 NPC ID
-	keeperMaxPerType       = 6     // 每種門衛最大數量
-	keeperLifetimeSec      = 7200  // 門衛存活時間（秒）
+	dragonKeyItemID   int32 = 47010 // 龍之鑰匙物品 ID
+	keeperAntharas    int32 = 70932 // 安塔瑞斯門衛 NPC ID
+	keeperFafurion    int32 = 70937 // 法利昂門衛 NPC ID
+	keeperLindvior    int32 = 70934 // 林德拜爾門衛 NPC ID
+	keeperMaxPerType        = 6     // 每種門衛最大數量
+	keeperLifetimeSec       = 7200  // 門衛存活時間（秒）
 
 	msgCannotUseHere int = 1892 // 此處無法使用
+	msgDragonKeyHour int = 1643 // 每日上午 8 點到 12 點為止，暫時無法使用龍之鑰匙。
 )
+
+// dragonKeyNow 是龍之鑰匙時段的時鐘。Java Calendar.HOUR_OF_DAY 用伺服器本地時區。
+var dragonKeyNow = time.Now
+
+// dragonKeyBlocked 對應 Eddy 的 8 <= HOUR_OF_DAY < 12。7 點與 12 點可以用。
+func dragonKeyBlocked(now time.Time) bool {
+	hour := now.Hour()
+	return hour >= 8 && hour < 12
+}
 
 // selectDoor → NPC ID 對應表
 var dragonDoorNpcMap = [3]int32{
@@ -67,6 +79,13 @@ func HandleDragonKeyUse(sess *net.Session, player *world.PlayerInfo, invItem *wo
 func HandleDragonDoorSelect(sess *net.Session, player *world.PlayerInfo, r *packet.Reader, deps *Deps) {
 	itemObjID := r.ReadD()
 	selectDoor := r.ReadD()
+
+	// Eddy C_SendLocation 0x06：門 0–3 在此時段直接回 1643。
+	// 不檢查鑰匙、不消耗、不生成，第四門也不再顯示「尚未實裝」。
+	if selectDoor >= 0 && selectDoor <= 3 && dragonKeyBlocked(dragonKeyNow()) {
+		sendServerMessage(sess, uint16(msgDragonKeyHour))
+		return
+	}
 
 	// 驗證物品仍在背包中
 	invItem := player.Inv.FindByObjectID(itemObjID)

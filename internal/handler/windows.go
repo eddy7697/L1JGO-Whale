@@ -51,8 +51,7 @@ func HandleWindows(sess *net.Session, r *packet.Reader, deps *Deps) {
 		// TODO: 實作書籤名稱修改
 
 	case 6:
-		// 龍門（副本傳送門）
-		// Java: C_Windows.java case 6 — readD(itemObjID) + readD(selectDoor) → 消耗鑰匙 + 生成門衛
+		// 龍門。本地 8 點到 12 點前由 HandleDragonDoorSelect 回 1643。
 		HandleDragonDoorSelect(sess, player, r, deps)
 
 	case 13:
