@@ -16,6 +16,7 @@ const (
 	S_OPCODE_CHANGE_ITEM_USE        byte = 24 // S_ItemAmount (stack count update)
 	S_OPCODE_ATTACK                 byte = 30
 	S_OPCODE_MANA_POINT             byte = 33 // S_MPUpdate
+	S_OPCODE_ABILITY                byte = 36 // S_Ability（傳送／變形／召喚控制戒指）
 	S_OPCODE_MAGIC_STATUS           byte = 37 // S_SPMR
 	S_OPCODE_HYPERTEXT              byte = 39
 	S_OPCODE_CHANGE_LIGHT           byte = 40

@@ -274,6 +274,10 @@ func (s *EquipSystem) EquipArmor(sess *net.Session, player *world.PlayerInfo, in
 	if itemInfo.HasteItem {
 		s.applyHasteItemOnEquip(sess, player)
 	}
+	// Eddy L1EquipmentSlot.setArmor：控制戒指通知客戶端開啟選單。
+	if ability, ok := controlRingAbility(invItem.ItemID); ok {
+		sendControlRingAbility(sess, ability, true)
+	}
 
 	s.deps.Log.Debug("防具裝備",
 		zap.String("player", player.Name),
@@ -293,6 +297,8 @@ func (s *EquipSystem) UnequipSlot(sess *net.Session, player *world.PlayerInfo, s
 
 	item.Equipped = false
 	player.Equip.Set(slot, nil)
+	// 傳送／召喚戒指卸下一枚後，另一枚仍戴著要維持開啟。變形戒指一律送關閉。
+	notifyControlRingUnequip(sess, player, item.ItemID)
 
 	// 檢查是否破壞了護甲套裝
 	brokenSetPoly := s.updateArmorSetOnUnequip(player)
@@ -387,6 +393,19 @@ func (s *EquipSystem) InitEquipStats(player *world.PlayerInfo) {
 // SendEquipList 發送完整裝備欄位列表封包（登入時用）。
 func (s *EquipSystem) SendEquipList(sess *net.Session, player *world.PlayerInfo) {
 	sendEquipSlotList(sess, player)
+	// 登入還原裝備會走 setArmor，已戴上的控制戒指同樣要通知客戶端。
+	if player == nil {
+		return
+	}
+	for slot := world.EquipSlot(1); slot < world.SlotMax; slot++ {
+		item := player.Equip.Get(slot)
+		if item == nil {
+			continue
+		}
+		if ability, ok := controlRingAbility(item.ItemID); ok {
+			sendControlRingAbility(sess, ability, true)
+		}
+	}
 }
 
 // ==================== 套裝系統 ====================
@@ -683,6 +702,48 @@ func calcEquipStats(player *world.PlayerInfo, items *data.ItemTable, armorSets *
 		}
 	}
 	return stats
+}
+
+// controlRingAbility 對應 Eddy S_Ability 的 type。祝福版戒指不在此列。
+func controlRingAbility(itemID int32) (byte, bool) {
+	switch itemID {
+	case 20288:
+		return 1, true // 傳送控制戒指
+	case 20281:
+		return 2, true // 變形控制戒指
+	case 20284:
+		return 5, true // 召喚控制戒指
+	default:
+		return 0, false
+	}
+}
+
+func sendControlRingAbility(sess *net.Session, ability byte, equipped bool) {
+	if sess == nil {
+		return
+	}
+	w := packet.NewWriterWithOpcode(packet.S_OPCODE_ABILITY)
+	w.WriteC(ability)
+	if equipped {
+		w.WriteC(1)
+	} else {
+		w.WriteC(0)
+	}
+	w.WriteC(0)
+	w.WriteH(0)
+	sess.Send(w.Bytes())
+}
+
+func notifyControlRingUnequip(sess *net.Session, player *world.PlayerInfo, itemID int32) {
+	ability, ok := controlRingAbility(itemID)
+	if !ok {
+		return
+	}
+	enabled := false
+	if itemID == 20288 || itemID == 20284 {
+		enabled = playerHasEquippedItem(player, itemID)
+	}
+	sendControlRingAbility(sess, ability, enabled)
 }
 
 // ==================== 輔助函式 ====================

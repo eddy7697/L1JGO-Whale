@@ -102,7 +102,7 @@
 | 2-16 | NPC 依現實時間喊話 | `NpcChatTimeController`；`L1NpcChatTimer` 解除隱身時機 | `data/npcchat.go:15` `ChatTimingGameTime` 標「保留」；`ChatTimingHide` 無呼叫 | 待辦 | |
 | 2-17 | 反作弊 | `AcceleratorChecker`（移動/攻擊/施法速度，用 `SprTable`）、`BadNamesList`、`L1ItemCheck`、`L1PcDeleteTimer`（死亡 10 分鐘斷線） | `movement.go:81-85` 只記錄時間；`createchar.go:40-44` 只檢查空字串；`item_ground.go:60-80` 只夾數量 | 待辦 | |
 | 2-18 | 戰鬥特化 | `FightIsActive`：依 lawful/10000 給 AC/MR 或 Dmg/SP；`S_Fight`（PacketBox 0x72） | 無 | 待辦 | |
-| 2-19 | 控制戒指通知 | `S_Ability`（op 36）傳送／變形／召喚控制 | 無 36 常數 | 待辦 | 傳送控制戒指選點介面可能出不來 |
+| 2-19 | 控制戒指通知 | `S_Ability`（op 36）傳送／變形／召喚控制 | 裝備 20288／20281／20284 送 opcode 36 type 1／2／5。卸下傳送與召喚戒指會再檢查另一枚；卸下變形戒指一律送關閉。登入已裝備時一併送出。祝福戒指不送 | 已完成 | 選點介面需實機確認 |
 | 2-20 | 頻道開關 | `C_LoginToServerOK`（opcode 26）全體／密語／交易／血盟／組隊開關 | 未註冊；無對應旗標 | 待辦 | |
 | 2-21 | GM 傳送到玩家 | `C_CallPlayer`（opcode 185） | 已接 opcode 185。GM 傳至目標旁 Chebyshev 1～2 格，保留自己朝向與目標副本；名稱不分大小寫。`.goto` 仍落在目標正中心 | 已完成 | 地圖邊緣以拒絕越界再重試，Java 先把隨機框裁進地圖 |
 | 2-22 | 精靈森林守護者 | `L1GuardianInstance` 主動攻擊非精靈；精靈空手採集 40505/40506/40507/40519/40503 | `combat.go:1090` 只能被打，無 AI | 待辦 | |
