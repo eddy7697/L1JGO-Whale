@@ -1,25 +1,24 @@
 package handler
 
 import (
+	"fmt"
 	"log"
 	"math"
 
+	"github.com/l1jgo/server/internal/data"
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
+	"github.com/l1jgo/server/internal/world"
 )
 
 // HandleGiveItem processes C_GIVE (opcode 45).
-// Java: C_GiveItem — 給予 NPC / 寵物 / 召喚獸物品。
-// 路由：馴服、寵物裝備、寵物進化、藥水自動使用、一般物品消化。
+// Java: C_GiveItem — 給予玩家、怪物、寵物或召喚獸。一般 NPC 靜默忽略。
 func HandleGiveItem(sess *net.Session, r *packet.Reader, deps *Deps) {
 	targetID := r.ReadD()
 	_ = r.ReadH() // x（封包座標，伺服器使用實體座標）
 	_ = r.ReadH() // y
 	itemObjID := r.ReadD()
 	count := r.ReadD()
-	if count <= 0 {
-		count = 1
-	}
 
 	log.Printf("[GiveItem] targetID=%d itemObjID=%d count=%d sessID=%d", targetID, itemObjID, count, sess.ID)
 
@@ -32,6 +31,9 @@ func HandleGiveItem(sess *net.Session, r *packet.Reader, deps *Deps) {
 	invItem := player.Inv.FindByObjectID(itemObjID)
 	if invItem == nil || invItem.Count <= 0 {
 		log.Printf("[GiveItem] 物品未找到 itemObjID=%d", itemObjID)
+		return
+	}
+	if count <= 0 || count > invItem.Count {
 		return
 	}
 
@@ -59,14 +61,29 @@ func HandleGiveItem(sess *net.Session, r *packet.Reader, deps *Deps) {
 		}
 	}
 
-	// 寵物項圈保護 — 不可給出正在使用的寵物項圈（Java: pet collar check）
+	// 使用中的寵物項圈（Java: S_ServerMessage 1187）。
 	if isPetCollar(invItem.ItemID) {
 		for _, pet := range deps.World.GetPetsByOwner(player.CharID) {
 			if pet.ItemObjID == invItem.ObjectID {
-				sendServerMessage(sess, 210) // 不可轉移
+				sendServerMessage(sess, 1187)
 				return
 			}
 		}
+	}
+	// 使用中的魔法娃娃（Java: S_ServerMessage 1181）。
+	for _, doll := range deps.World.GetDollsByOwner(player.CharID) {
+		if doll.ItemObjID == invItem.ObjectID {
+			sendServerMessage(sess, 1181)
+			return
+		}
+	}
+
+	if target := deps.World.GetByCharID(targetID); target != nil {
+		if target.CharID == player.CharID {
+			return
+		}
+		giveItemToPlayer(sess, player, target, invItem, count, deps)
+		return
 	}
 
 	// 目標是自己的寵物 → 委派給 PetLife
@@ -124,4 +141,146 @@ func HandleGiveItem(sess *net.Session, r *packet.Reader, deps *Deps) {
 	} else {
 		log.Printf("[GiveItem] 非馴服物品組合，忽略")
 	}
+}
+
+const (
+	givePlayerRange   int32 = 3
+	giveItemAmountMax int64 = 2000000000
+)
+
+// giveItemToPlayer 把物品拖到另一名玩家身上。
+// Eddy：同地圖且 Chebyshev 距離不大於 3；死亡或傳送中的對象不轉移。
+func giveItemToPlayer(sess *net.Session, player, target *world.PlayerInfo, item *world.InvItem, count int32, deps *Deps) {
+	if target.Dead || target.HasTeleport || target.Inv == nil {
+		return
+	}
+	if player.MapID != target.MapID || giveTileDistance(player.X, player.Y, target.X, target.Y) > givePlayerRange {
+		sendServerMessage(sess, 142)
+		return
+	}
+	if !targetCanReceiveGive(target, item, count) {
+		sendServerMessage(sess, 942)
+		return
+	}
+
+	var info *data.ItemInfo
+	if deps.Items != nil {
+		info = deps.Items.Get(item.ItemID)
+	}
+	itemName := giveItemNumberedName(item, info, count)
+	given := transferGiveItem(player, target, item, count, info)
+	if given == nil {
+		return
+	}
+	player.Dirty = true
+	target.Dirty = true
+	if player.Session != nil {
+		SendWeightUpdate(player.Session, player)
+	}
+	if target.Session != nil {
+		SendWeightUpdate(target.Session, target)
+		sendServerMessageArgs(target.Session, 143, player.Name, itemName)
+	}
+	if deps.World != nil {
+		UpdatePlayerLight(player, deps.World)
+		UpdatePlayerLight(target, deps.World)
+	}
+}
+
+func targetCanReceiveGive(target *world.PlayerInfo, item *world.InvItem, count int32) bool {
+	size := target.Inv.Size()
+	stacks := item.Stackable && target.Inv.FindByItemID(item.ItemID) != nil
+	if size > world.MaxInventorySize || (size == world.MaxInventorySize && !stacks) {
+		return false
+	}
+	if target.Inv.IsOverWeightAdd(item.Weight, count, world.PlayerMaxWeight(target)) {
+		return false
+	}
+	if existing := target.Inv.FindByItemID(item.ItemID); existing != nil {
+		if int64(existing.Count)+int64(count) > giveItemAmountMax {
+			return false
+		}
+	}
+	return true
+}
+
+func transferGiveItem(from, to *world.PlayerInfo, item *world.InvItem, count int32, info *data.ItemInfo) *world.InvItem {
+	partial := item.Stackable && item.Count > count
+	sourceID := item.ObjectID
+	if partial {
+		item.Count -= count
+		if from.Session != nil {
+			SendItemCountUpdate(from.Session, item)
+		}
+	} else {
+		from.Inv.RemoveItem(sourceID, count)
+		if from.Session != nil {
+			SendRemoveInventoryItem(from.Session, sourceID)
+		}
+	}
+
+	if item.Stackable {
+		if existing := to.Inv.FindByItemID(item.ItemID); existing != nil {
+			existing.Count += count
+			if to.Session != nil {
+				SendItemCountUpdate(to.Session, existing)
+			}
+			return existing
+		}
+	}
+
+	objID := int32(0)
+	if !partial {
+		objID = sourceID
+	}
+	created := to.Inv.AddItemWithID(objID, item.ItemID, count, item.Name, item.InvGfx, item.Weight, item.Stackable, item.Bless)
+	savedID, savedCount := created.ObjectID, created.Count
+	*created = *item
+	created.ObjectID = savedID
+	created.Count = savedCount
+	created.Equipped = false
+	if to.Session != nil {
+		SendAddItem(to.Session, created, info)
+	}
+	return created
+}
+
+func giveTileDistance(x1, y1, x2, y2 int32) int32 {
+	dx := x1 - x2
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := y1 - y2
+	if dy < 0 {
+		dy = -dy
+	}
+	if dx > dy {
+		return dx
+	}
+	return dy
+}
+
+// giveItemNumberedName 對應 Eddy getNumberedName(count)：已鑑定的武器與防具帶強化，數量大於 1 才加括號。
+func giveItemNumberedName(item *world.InvItem, info *data.ItemInfo, count int32) string {
+	name := item.Name
+	if item.Identified {
+		gear := info == nil || info.Category == data.CategoryWeapon || info.Category == data.CategoryArmor
+		if info != nil && info.Category == data.CategoryEtcItem {
+			gear = false
+		}
+		if gear && item.EnchantLvl > 0 {
+			name = fmt.Sprintf("+%d %s", item.EnchantLvl, name)
+		} else if gear && item.EnchantLvl < 0 {
+			name = fmt.Sprintf("%d %s", item.EnchantLvl, name)
+		}
+		if info != nil && info.Category == data.CategoryWeapon {
+			if prefix := world.AttrEnchantNamePrefix(item.AttrEnchantKind, item.AttrEnchantLevel); prefix != "" {
+				name = prefix + " " + name
+			}
+		}
+	}
+	if count > 1 {
+		name += fmt.Sprintf(" (%d)", count)
+	}
+	return name
 }
