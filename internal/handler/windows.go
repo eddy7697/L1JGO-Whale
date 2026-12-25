@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"strings"
+
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
+	"github.com/l1jgo/server/internal/world"
 	"go.uber.org/zap"
 )
 
@@ -22,6 +25,10 @@ func HandleWindows(sess *net.Session, r *packet.Reader, deps *Deps) {
 		// Ctrl+Q 查詢限時地圖剩餘時間
 		// Java: pc.sendPackets(new S_MapTimerOut(pc))
 		SendMapTimerOut(sess, player)
+
+	case 0x0b:
+		// Eddy C_SendLocation：把客戶端座標轉給在線玩家。
+		sendLocationToPlayer(sess, player, r, deps)
 
 	case 0x22:
 		// 書籤排序（記憶場所順序配置）
@@ -56,4 +63,47 @@ func HandleWindows(sess *net.Session, r *packet.Reader, deps *Deps) {
 			zap.String("角色", player.Name),
 		)
 	}
+}
+
+// sendLocationToPlayer 轉送地圖座標。空名稱或對方不在線上時不回任何封包。
+// 座標用客戶端帶來的值。1783 的參數是對方輸入的名字，圖示上的名字是寄件者角色名。
+func sendLocationToPlayer(sess *net.Session, player *world.PlayerInfo, r *packet.Reader, deps *Deps) {
+	name := r.ReadS()
+	mapID := r.ReadH()
+	x := r.ReadH()
+	y := r.ReadH()
+	msgID := r.ReadC()
+	if name == "" || deps == nil || deps.World == nil {
+		return
+	}
+	target := findOnlinePlayer(deps.World, name)
+	if target == nil || target.Session == nil {
+		return
+	}
+	sendLocationPin(target.Session, player.Name, mapID, x, y, msgID)
+	SendServerMessageArgs(sess, 1783, name)
+}
+
+func findOnlinePlayer(ws *world.State, name string) *world.PlayerInfo {
+	if p := ws.GetByName(name); p != nil {
+		return p
+	}
+	var found *world.PlayerInfo
+	ws.AllPlayers(func(p *world.PlayerInfo) {
+		if found == nil && p != nil && strings.EqualFold(p.Name, name) {
+			found = p
+		}
+	})
+	return found
+}
+
+func sendLocationPin(sess *net.Session, sender string, mapID, x, y uint16, msgID byte) {
+	w := packet.NewWriterWithOpcode(packet.S_OPCODE_EVENT)
+	w.WriteC(0x6f)
+	w.WriteS(sender)
+	w.WriteH(mapID)
+	w.WriteH(x)
+	w.WriteH(y)
+	w.WriteC(msgID)
+	sess.Send(w.Bytes())
 }
