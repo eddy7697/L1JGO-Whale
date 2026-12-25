@@ -116,7 +116,7 @@
 | Java 封包 | Go 位置 | 缺少 | 狀態 |
 |---|---|---|---|
 | `C_Attr` | `handler/attr.go` | 738（經驗回復）、1256（寵物競速）；223 聯盟為 stub。217/221/222 盟戰同意已接，見 1-6 | 待辦 |
-| `C_Chat` | `handler/chat.go:24` | 頻道 13（聯合血盟）、14（聊天組隊）、17（王族公告）；聯盟頻道 Go 用 15、Java 用 13 | 待辦 |
+| `C_Chat` | `handler/chat.go` | 無。13 只在幹部之間送出，封包用血盟 type 4 與 `{{名字}}`；17 僅君主與聯盟君主可發，全盟收到 `{名字}` 接原文。14 聊天組隊維持原實作。Eddy 這份 `C_Chat` 沒有 type 15，聯盟頻道仍用 15 | 已完成 | |
 | `C_Door` | `handler/door.go`、`system/door_key.go` | 無。鑰匙門 6006/6007 消耗 40163/40313，五秒後由遊戲迴圈關閉；水晶洞窟 5001–5010 不接受點擊，NPC 46143–46152 死亡時開啟；管家門只讓本盟住宅開關 | 已完成 |
 | `C_GiveItem` | `handler/pet_tame.go:14` | 交給一般 NPC／守衛／傳送師（`onGetItem`）、負重 942、娃娃 1181；馴服是消耗而非轉移物品 | 待辦 |
 | `C_Mail` | `handler/mail.go:18` | 0x11 讀血盟信、0x21 寄血盟信、0x01 開血盟信箱 | 待辦 |
@@ -135,7 +135,7 @@
 | Java 封包 | Go 現況 | 狀態 |
 |---|---|---|
 | `S_Disconnect` | 只有 GM 踢人（`gmcommand_admin.go:247`）；封鎖帳號、加速器、刪角計時器未送 | 待辦 |
-| `S_ChatPacket` | 缺 14、17；聯盟頻道號不一致 | 待辦 |
+| `S_ChatPacket` | 14 聊天組隊與 17 王族公告已送。13 依 Eddy 寫成血盟 type 4。聯盟廣播仍是 type 15，因為這份 `C_Chat` 沒有 type 15 | 已完成 | |
 | `S_Message_YN` | 缺 738/1256；217/221/222 已接（1-6，V-10） | 待辦 |
 | `S_PacketBox` 子碼 | 缺 21、168、176；12（LEVEL_OVER）、15（ELF）已接（V-6、V-12）；52（料理選單）已修正 Java 位元組格式（V-16）；80（WAR_IS_GOING_ALL）改逐城送 | 待辦 |
 | `S_OwnCharStatus2`（155）、`S_NpcChangeShape`（230） | Go 以完整版替代，影響小 | 保留差異 |

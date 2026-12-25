@@ -12,13 +12,15 @@ import (
 
 // Chat type constants matching Java C_Chat.
 const (
-	ChatNormal    = 0
-	ChatShout     = 2
-	ChatWorld     = 3
-	ChatClan      = 4
-	ChatParty     = 11
-	ChatTrade     = 12
-	ChatPartyOnly = 14
+	ChatNormal      = 0
+	ChatShout       = 2
+	ChatWorld       = 3
+	ChatClan        = 4
+	ChatParty       = 11
+	ChatTrade       = 12
+	ChatClanOfficer = 13 // Eddy 幹部頻道；封包仍以血盟 type 4 送出
+	ChatPartyOnly   = 14
+	ChatClanPrince  = 17 // Eddy 王族公告
 	// ChatAlliance 定義在 alliance.go（= 15）
 )
 
@@ -213,6 +215,11 @@ func HandleChat(sess *net.Session, r *packet.Reader, deps *Deps) {
 			}
 		}
 
+	case ChatClanOfficer:
+		handleClanOfficerChat(player, text, deps)
+	case ChatClanPrince:
+		handleClanPrinceChat(player, text, deps)
+
 	case ChatAlliance:
 		// 聯盟聊天：發送給聯盟中所有血盟的線上成員
 		handleAllianceChat(sess, player, text, deps)
@@ -220,6 +227,57 @@ func HandleChat(sess *net.Session, r *packet.Reader, deps *Deps) {
 	default:
 		deps.Log.Debug("unhandled chat type", zap.Uint8("type", chatType))
 	}
+}
+
+// clanChatOfficer 對應 Eddy C_Chat.isOfficer。
+func clanChatOfficer(rank int16) bool {
+	switch rank {
+	case world.ClanRankGuardian, world.ClanRankPrince,
+		world.ClanRankLeagueVicePrince, world.ClanRankLeaguePrince, world.ClanRankLeagueGuardian:
+		return true
+	default:
+		return false
+	}
+}
+
+func clanChatPrince(rank int16) bool {
+	return rank == world.ClanRankPrince || rank == world.ClanRankLeaguePrince
+}
+
+func deliverClanChannel(player *world.PlayerInfo, deps *Deps, allow func(int16) bool, packet []byte) {
+	if player.ClanID == 0 || deps == nil || deps.World == nil || !allow(player.ClanRank) {
+		return
+	}
+	clan := deps.World.Clans.GetClan(player.ClanID)
+	if clan == nil {
+		return
+	}
+	for charID := range clan.Members {
+		member := deps.World.GetByCharID(charID)
+		if member == nil || member.ClanID != player.ClanID || IsExcluded(member, player.Name) {
+			continue
+		}
+		if !allow(member.ClanRank) {
+			continue
+		}
+		member.Session.Send(packet)
+	}
+}
+
+// handleClanOfficerChat 對應 Eddy C_Chat type 13。
+// S_ChatPacket 把這個頻道寫成血盟 type 4，文字是 {{名字}}。
+func handleClanOfficerChat(player *world.PlayerInfo, text string, deps *Deps) {
+	msg := fmt.Sprintf("{{%s}} %s", player.Name, text)
+	deliverClanChannel(player, deps, clanChatOfficer, buildGlobalChat(ChatClan, msg))
+}
+
+// handleClanPrinceChat 對應 Eddy C_Chat type 17。只有君主與聯盟君主可發，全盟可收。
+func handleClanPrinceChat(player *world.PlayerInfo, text string, deps *Deps) {
+	if !clanChatPrince(player.ClanRank) {
+		return
+	}
+	msg := fmt.Sprintf("{%s}%s", player.Name, text)
+	deliverClanChannel(player, deps, func(int16) bool { return true }, buildGlobalChat(ChatClanPrince, msg))
 }
 
 // HandleSay processes C_SAY (opcode 136).
