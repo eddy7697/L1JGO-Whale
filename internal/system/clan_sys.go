@@ -26,6 +26,15 @@ var saveClanMemberNotes = func(s *ClanSystem, ctx context.Context, clanID, charI
 	return s.deps.ClanRepo.UpdateMemberNotes(ctx, clanID, charID, notes)
 }
 
+var saveClanEmblemID = func(s *ClanSystem, ctx context.Context, clanID, emblemID int32) error {
+	return s.deps.ClanRepo.UpdateEmblemID(ctx, clanID, emblemID)
+}
+
+// clanRulingRank 是 Eddy 允許寫血盟公告與上傳盟徽的階級：君主 10、聯盟君主 4。
+func clanRulingRank(rank int16) bool {
+	return rank == world.ClanRankPrince || rank == world.ClanRankLeaguePrince
+}
+
 // ClanSystem 負責所有血盟邏輯（建立、加入、離開、踢除、階級、稱號、盟徽）。
 // 實作 handler.ClanManager 介面。
 type ClanSystem struct {
@@ -553,7 +562,7 @@ func (s *ClanSystem) UpdateSettings(sess *net.Session, player *world.PlayerInfo,
 
 	switch dataType {
 	case 15: // 設定血盟公告。Eddy 只看階級：君主 10 或聯盟君主 4，不符就直接返回。
-		if player.ClanRank != world.ClanRankPrince && player.ClanRank != world.ClanRankLeaguePrince {
+		if !clanRulingRank(player.ClanRank) {
 			return
 		}
 
@@ -798,7 +807,8 @@ func (s *ClanSystem) UploadEmblem(sess *net.Session, player *world.PlayerInfo, e
 		return
 	}
 
-	if player.ClanRank != world.ClanRankPrince {
+	// Eddy C_EmblemUpload：階級不是 4 或 10 就直接返回。
+	if !clanRulingRank(player.ClanRank) {
 		return
 	}
 
@@ -825,7 +835,7 @@ func (s *ClanSystem) UploadEmblem(sess *net.Session, player *world.PlayerInfo, e
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := s.deps.ClanRepo.UpdateEmblemID(ctx, clan.ClanID, newEmblemID); err != nil {
+	if err := saveClanEmblemID(s, ctx, clan.ClanID, newEmblemID); err != nil {
 		s.deps.Log.Error(fmt.Sprintf("盟徽DB更新失敗  clanID=%d  err=%v", clan.ClanID, err))
 		return
 	}
