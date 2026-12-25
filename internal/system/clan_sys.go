@@ -30,6 +30,13 @@ var saveClanEmblemID = func(s *ClanSystem, ctx context.Context, clanID, emblemID
 	return s.deps.ClanRepo.UpdateEmblemID(ctx, clanID, emblemID)
 }
 
+var saveClanEmblemStatus = func(s *ClanSystem, ctx context.Context, clanID int32, status int16) error {
+	if s == nil || s.deps == nil || s.deps.ClanRepo == nil {
+		return nil
+	}
+	return s.deps.ClanRepo.UpdateEmblemStatus(ctx, clanID, status)
+}
+
 // clanRulingRank 是 Eddy 允許寫血盟公告與上傳盟徽的階級：君主 10、聯盟君主 4。
 func clanRulingRank(rank int16) bool {
 	return rank == world.ClanRankPrince || rank == world.ClanRankLeaguePrince
@@ -867,6 +874,38 @@ func (s *ClanSystem) UploadEmblem(sess *net.Session, player *world.PlayerInfo, e
 	}
 
 	s.deps.Log.Info(fmt.Sprintf("盟徽上傳  clan=%s  emblemID=%d", clan.ClanName, newEmblemID))
+}
+
+// SetEmblemStatus 切換盟徽顯示（C_SendLocation 0x2e）。
+// 階級不是 4 或 10 就返回。寫入失敗仍保留記憶體並通知在線成員，與 Eddy updateClan 吞掉 SQL 錯誤相同。
+func (s *ClanSystem) SetEmblemStatus(sess *net.Session, player *world.PlayerInfo, status int) {
+	if s == nil || s.deps == nil || player == nil || sess == nil || !clanRulingRank(player.ClanRank) {
+		return
+	}
+	if s.deps.World == nil || s.deps.World.Clans == nil {
+		return
+	}
+	clan := s.deps.World.Clans.GetClan(player.ClanID)
+	if clan == nil {
+		clan = s.deps.World.Clans.GetClanByName(player.ClanName)
+	}
+	if clan == nil {
+		return
+	}
+
+	clan.EmblemStatus = int16(status)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := saveClanEmblemStatus(s, ctx, clan.ClanID, clan.EmblemStatus); err != nil && s.deps.Log != nil {
+		s.deps.Log.Error(fmt.Sprintf("盟徽開關寫入失敗  clanID=%d  err=%v", clan.ClanID, err))
+	}
+	for charID := range clan.Members {
+		member := s.deps.World.GetByCharID(charID)
+		if member == nil || member.Session == nil {
+			continue
+		}
+		handler.SendPledgeEmblemStatus(member.Session, status)
+	}
 }
 
 // DownloadEmblem 下載盟徽。

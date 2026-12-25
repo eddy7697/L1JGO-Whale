@@ -348,14 +348,15 @@ func sendClanName(sess *net.Session, objID int32, clanName string, clanID int32,
 }
 
 // sendPledgeEmblemStatus 發送 S_PacketBox(173) — 盟徽狀態通知。
+// Eddy 只有值 1 寫開啟；其他值在補滿 8 byte 後與關閉相同。
 func sendPledgeEmblemStatus(sess *net.Session, emblemStatus int) {
 	w := packet.NewWriterWithOpcode(packet.S_OPCODE_EVENT)
 	w.WriteC(173)
 	w.WriteC(1)
-	if emblemStatus == 0 {
-		w.WriteC(0)
-	} else {
+	if emblemStatus == 1 {
 		w.WriteC(1)
+	} else {
+		w.WriteC(0)
 	}
 	w.WriteD(0)
 	sess.Send(w.Bytes())

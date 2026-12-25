@@ -30,6 +30,12 @@ func HandleWindows(sess *net.Session, r *packet.Reader, deps *Deps) {
 		// Eddy C_SendLocation：把客戶端座標轉給在線玩家。
 		sendLocationToPlayer(sess, player, r, deps)
 
+	case 0x2e:
+		// 盟徽顯示開關。只有君主與聯盟君主，由 ClanSystem 檢查。
+		if deps.Clan != nil {
+			deps.Clan.SetEmblemStatus(sess, player, int(r.ReadC()))
+		}
+
 	case 0x22:
 		// 書籤排序（記憶場所順序配置）
 		// Java: readBytes() → CharBookConfigReading.storeCharBookConfig

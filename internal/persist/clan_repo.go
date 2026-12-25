@@ -284,6 +284,14 @@ func (r *ClanRepo) UpdateEmblemID(ctx context.Context, clanID, emblemID int32) e
 	return err
 }
 
+// UpdateEmblemStatus stores the clan emblem display flag.
+func (r *ClanRepo) UpdateEmblemStatus(ctx context.Context, clanID int32, status int16) error {
+	_, err := r.db.Pool.Exec(ctx,
+		`UPDATE clans SET emblem_status = $1 WHERE clan_id = $2`,
+		status, clanID)
+	return err
+}
+
 // MaxEmblemID returns the maximum emblem_id across all clans.
 // Used on startup to initialize the emblem ID counter above all persisted values.
 func (r *ClanRepo) MaxEmblemID(ctx context.Context) (int32, error) {

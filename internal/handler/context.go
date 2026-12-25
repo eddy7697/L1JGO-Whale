@@ -189,6 +189,8 @@ type ClanManager interface {
 	UploadEmblem(sess *net.Session, player *world.PlayerInfo, emblemData []byte)
 	// DownloadEmblem 下載盟徽。
 	DownloadEmblem(sess *net.Session, emblemID int32)
+	// SetEmblemStatus 切換盟徽顯示。只有君主（10）與聯盟君主（4）可改。
+	SetEmblemStatus(sess *net.Session, player *world.PlayerInfo, status int)
 }
 
 // SummonManager 處理召喚技能邏輯（召喚/馴服/殭屍/歸返自然）。由 system.SummonSystem 實作。
