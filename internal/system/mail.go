@@ -12,10 +12,20 @@ import (
 	"go.uber.org/zap"
 )
 
+// 血盟信箱上限。Eddy C_Mail 0x21 寫死 50，一般信才用 40。
+const clanMailBoxLimit = 50
+
+// characterByName 依角色名查離線角色。*persist.CharacterRepo 已滿足。
+type characterByName interface {
+	LoadByName(ctx context.Context, name string) (*persist.CharacterRow, error)
+}
+
 // MailSystem 負責信件業務邏輯（讀取/寫入/刪除/搬移、金幣扣除、線上通知）。
 // 實作 handler.MailManager 介面。
 type MailSystem struct {
 	deps *handler.Deps
+	// offlineNames 只給測試替換離線查詢。正式環境為 nil，改走 deps.CharRepo。
+	offlineNames characterByName
 }
 
 // NewMailSystem 建立信件系統。
@@ -168,6 +178,105 @@ func (s *MailSystem) SendMail(sess *net.Session, player *world.PlayerInfo, recei
 		player.Name, receiverName, senderMailID, receiverMailID))
 
 	handler.SendMailResult(sess, 0x20, true)
+}
+
+// SendClanMail 寄出血盟信（C_Mail 0x21）。
+// 沒有血盟回 1262。有血盟就嘗試扣 mail_send_cost（預設 50）；金幣不夠仍寄出，
+// Eddy 的 consumeItem 回傳值同樣被忽略。對象是封包裡的血盟名，不是寄件者自己的血盟。
+// 每個未滿 50 封的成員各寫一封，在線者重送血盟信箱並播放 1091。
+// Eddy 對離線成員會在 null 檢查前 NPE，這裡改依角色名寫入並繼續處理其他人。
+func (s *MailSystem) SendClanMail(sess *net.Session, player *world.PlayerInfo, clanName string, rawText []byte) {
+	if s == nil || s.deps == nil || player == nil || sess == nil {
+		return
+	}
+	if player.ClanID <= 0 {
+		handler.SendServerMessage(sess, 1262)
+		return
+	}
+	if player.Inv != nil && consumeAdena(player, s.mailSendCost()) {
+		sendAdenaUpdate(sess, player)
+	}
+	if s.deps.World == nil || s.deps.World.Clans == nil || s.deps.MailRepo == nil {
+		return
+	}
+	clan := s.deps.World.Clans.GetClanByName(clanName)
+	if clan == nil {
+		return
+	}
+
+	subject, content := parseMailText(rawText)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for _, member := range clan.Members {
+		if member == nil || member.CharName == "" {
+			continue
+		}
+		charID, online := s.lookupClanMember(ctx, member.CharName)
+		if charID == 0 {
+			continue
+		}
+		count, err := s.deps.MailRepo.CountByInbox(ctx, charID, handler.MailTypeClan)
+		if err != nil {
+			s.deps.Log.Error("查詢血盟信箱數量失敗", zap.Error(err), zap.Int32("char_id", charID))
+			continue
+		}
+		if count >= clanMailBoxLimit {
+			continue
+		}
+		row := &persist.MailRow{
+			Type:       handler.MailTypeClan,
+			Sender:     player.Name,
+			Receiver:   member.CharName,
+			Date:       time.Now(),
+			ReadStatus: 0,
+			InboxID:    charID,
+			Subject:    subject,
+			Content:    content,
+		}
+		if _, err := s.deps.MailRepo.Write(ctx, row); err != nil {
+			s.deps.Log.Error("寫入血盟信件失敗", zap.Error(err), zap.Int32("char_id", charID))
+			continue
+		}
+		if online != nil && online.Session != nil {
+			s.OpenMailbox(online.Session, online, handler.MailTypeClan)
+			handler.SendMailSound(online.Session, online.CharID)
+		}
+	}
+}
+
+func (s *MailSystem) mailSendCost() int32 {
+	if s.deps.Config == nil {
+		return 50
+	}
+	return int32(s.deps.Config.Gameplay.MailSendCost)
+}
+
+// lookupClanMember 先找在線角色，否則依角色名查資料庫。
+func (s *MailSystem) lookupClanMember(ctx context.Context, name string) (int32, *world.PlayerInfo) {
+	if s.deps.World != nil {
+		if online := s.deps.World.GetByName(name); online != nil {
+			return online.CharID, online
+		}
+	}
+	finder := s.offlineNames
+	if finder == nil && s.deps.CharRepo != nil {
+		finder = s.deps.CharRepo
+	}
+	if finder == nil {
+		return 0, nil
+	}
+	row, err := finder.LoadByName(ctx, name)
+	if err != nil {
+		if s.deps.Log != nil {
+			s.deps.Log.Error("查詢血盟成員失敗", zap.Error(err), zap.String("name", name))
+		}
+		return 0, nil
+	}
+	if row == nil {
+		return 0, nil
+	}
+	return row.ID, nil
 }
 
 // DeleteMail 刪除單封信件。

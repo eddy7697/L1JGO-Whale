@@ -247,6 +247,8 @@ type MailManager interface {
 	ReadMail(sess *net.Session, player *world.PlayerInfo, mailID int32, mailType int16)
 	// SendMail 寄出一封一般信件。
 	SendMail(sess *net.Session, player *world.PlayerInfo, receiverName string, rawText []byte)
+	// SendClanMail 寄出一封血盟信件（C_Mail 0x21）。
+	SendClanMail(sess *net.Session, player *world.PlayerInfo, clanName string, rawText []byte)
 	// DeleteMail 刪除單封信件。
 	DeleteMail(sess *net.Session, player *world.PlayerInfo, mailID int32, subtype byte)
 	// MoveToStorage 搬移信件至保管箱。
@@ -792,8 +794,8 @@ type Deps struct {
 	BuddyRepo        *persist.BuddyRepo
 	ExcludeRepo      *persist.ExcludeRepo
 	BoardRepo        *persist.BoardRepo
-	MailRepo         *persist.MailRepo
-	PetRepo          PetRecords // *persist.PetRepo；測試可換記憶體實作
+	MailRepo         MailRecords // *persist.MailRepo；測試可換記憶體實作
+	PetRepo          PetRecords  // *persist.PetRepo；測試可換記憶體實作
 	PetTypes         *data.PetTypeTable
 	PetItems         *data.PetItemTable
 	Dolls            *data.DollTable

@@ -119,7 +119,7 @@
 | `C_Chat` | `handler/chat.go` | 無。13 只在幹部之間送出，封包用血盟 type 4 與 `{{名字}}`；17 僅君主與聯盟君主可發，全盟收到 `{名字}` 接原文。14 聊天組隊維持原實作。Eddy 這份 `C_Chat` 沒有 type 15，聯盟頻道仍用 15 | 已完成 | |
 | `C_Door` | `handler/door.go`、`system/door_key.go` | 無。鑰匙門 6006/6007 消耗 40163/40313，五秒後由遊戲迴圈關閉；水晶洞窟 5001–5010 不接受點擊，NPC 46143–46152 死亡時開啟；管家門只讓本盟住宅開關 | 已完成 |
 | `C_GiveItem` | `handler/pet_tame.go:14` | 交給一般 NPC／守衛／傳送師（`onGetItem`）、負重 942、娃娃 1181；馴服是消耗而非轉移物品 | 待辦 |
-| `C_Mail` | `handler/mail.go:18` | 0x11 讀血盟信、0x21 寄血盟信、0x01 開血盟信箱 | 待辦 |
+| `C_Mail` | `handler/mail.go`、`system/mail.go` | 無。0x01 開血盟信箱，0x11 讀信。0x21 沒有血盟回 1262；有血盟先扣寄信費（不夠仍寄），寫入封包指定血盟每個未滿 50 封的成員，在線者重送清單並播放 1091。離線成員依角色名寫入 | 已完成 |
 | `C_SendLocation` | `handler/windows.go:12` | 0x0b 傳座標給玩家（`S_SendLocation` 0x6f）、0x2e 盟徽開關、0x30 村莊傳送；龍門無 8-12 點禁用（1643）；0x22/0x27 書籤 TODO | 待辦 |
 | `C_RestartMenu` | `handler/clan.go` | 無。CTRL+E 依 Eddy 公式回復（強化 6 以下沿用約 20 倍 MaxHP 的原式），播放兩段特效，回復量不為 0 才清空飽食並保留計時；ALT+0 只播放頭頂特效 | 已完成 |
 | `C_Result` | `handler/shop.go`、`pet_keeper.go` | 無。商人 type 12 領出項圈裡的寵物；長度不符、數量不是 1、魅力不足（489）或金幣不足（189）都不生成。其他 NPC 的 type 12 仍是強化商店 | 已完成 |

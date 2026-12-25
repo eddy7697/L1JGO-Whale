@@ -1,11 +1,24 @@
 package handler
 
 import (
+	"context"
+
 	"github.com/l1jgo/server/internal/net"
 	"github.com/l1jgo/server/internal/net/packet"
 	"github.com/l1jgo/server/internal/persist"
 	"github.com/l1jgo/server/internal/world"
 )
+
+// MailRecords 是信件資料表。正式環境使用 *persist.MailRepo。
+type MailRecords interface {
+	LoadByInbox(ctx context.Context, inboxID int32, mailType int16) ([]persist.MailRow, error)
+	GetByID(ctx context.Context, id int32) (*persist.MailRow, error)
+	Write(ctx context.Context, m *persist.MailRow) (int32, error)
+	SetReadStatus(ctx context.Context, id int32) error
+	SetType(ctx context.Context, id int32, newType int16) error
+	Delete(ctx context.Context, id int32) error
+	CountByInbox(ctx context.Context, inboxID int32, mailType int16) (int, error)
+}
 
 const (
 	MailTypeNormal  int16 = 0
@@ -28,18 +41,12 @@ func HandleMail(sess *net.Session, r *packet.Reader, deps *Deps) {
 	mailType := r.ReadC()
 
 	switch mailType {
-	case 0x00, 0x02: // 開啟信箱: 0=一般, 2=保管箱
+	case 0x00, 0x01, 0x02: // 開啟信箱: 0=一般, 1=血盟, 2=保管箱
 		deps.Mail.OpenMailbox(sess, player, int16(mailType))
 
-	case 0x01: // 血盟信件（靜默忽略，客戶端登入時會自動請求）
-		return
-
-	case 0x10, 0x12: // 讀取信件: 0x10=一般, 0x12=保管箱
+	case 0x10, 0x11, 0x12: // 讀取信件: 0x10=一般, 0x11=血盟, 0x12=保管箱
 		mailID := r.ReadD()
 		deps.Mail.ReadMail(sess, player, mailID, int16(mailType-0x10))
-
-	case 0x11: // 血盟信件讀取 — 尚未實作
-		SendSystemMessage(sess, "血盟信件目前尚未開放使用。")
 
 	case 0x20: // 寄出一般信件
 		_ = r.ReadH() // worldMailCount（未使用）
@@ -47,8 +54,11 @@ func HandleMail(sess *net.Session, r *packet.Reader, deps *Deps) {
 		rawText := r.ReadBytes(r.Remaining())
 		deps.Mail.SendMail(sess, player, receiverName, rawText)
 
-	case 0x21: // 寄出血盟信件 — 尚未實作
-		SendSystemMessage(sess, "血盟信件目前尚未開放使用。")
+	case 0x21: // 寄出血盟信件
+		_ = r.ReadH()
+		clanName := r.ReadS()
+		rawText := r.ReadBytes(r.Remaining())
+		deps.Mail.SendClanMail(sess, player, clanName, rawText)
 
 	case 0x30, 0x31, 0x32: // 刪除信件
 		mailID := r.ReadD()
