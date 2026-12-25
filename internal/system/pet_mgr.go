@@ -849,6 +849,7 @@ func (s *PetSystem) TameNpc(sess *net.Session, player *world.PlayerInfo, npc *wo
 const (
 	petCollarNormal int32 = 40314
 	petCollarHigher int32 = 40316
+	petVictoryFruit int32 = 41310
 )
 
 func (s *PetSystem) givePetCollarItem(sess *net.Session, player *world.PlayerInfo, itemID int32) *world.InvItem {
@@ -875,8 +876,8 @@ func (s *PetSystem) givePetCollarItem(sess *net.Session, player *world.PlayerInf
 func (s *PetSystem) evolvePet(sess *net.Session, player *world.PlayerInfo, pet *world.PetInfo, invItem *world.InvItem) {
 	ws := s.deps.World
 
-	// 等級檢查：必須 >= 30
-	if pet.Level < 30 {
+	// Eddy：30 級以上，或進化道具是勝利果實 41310。
+	if pet.Level < 30 && invItem.ItemID != petVictoryFruit {
 		return
 	}
 
