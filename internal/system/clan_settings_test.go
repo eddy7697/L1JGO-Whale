@@ -40,7 +40,8 @@ func TestUpdateSettingsEchoesAnnouncementAndNotes(t *testing.T) {
 
 	ws := world.NewState()
 	leader := addSkillTestPlayer(ws, &world.PlayerInfo{
-		CharID: 11, Name: "Ada", SessionID: 1, Session: newSkillTestSession(t, 1), ClanID: 3,
+		CharID: 11, Name: "Ada", SessionID: 1, Session: newSkillTestSession(t, 1),
+		ClanID: 3, ClanRank: world.ClanRankPrince,
 	})
 	member := &world.ClanMember{CharID: 11, CharName: "Ada", Rank: world.ClanRankPrince}
 	clan := &world.ClanInfo{
@@ -85,19 +86,21 @@ func TestUpdateSettingsRejectsANonLeaderAndAFailedSave(t *testing.T) {
 
 	ws := world.NewState()
 	leader := addSkillTestPlayer(ws, &world.PlayerInfo{
-		CharID: 11, Name: "Ada", SessionID: 1, Session: newSkillTestSession(t, 1), ClanID: 3,
+		CharID: 11, Name: "Ada", SessionID: 1, Session: newSkillTestSession(t, 1),
+		ClanID: 3, ClanRank: world.ClanRankPrince,
 	})
 	other := addSkillTestPlayer(ws, &world.PlayerInfo{
-		CharID: 12, Name: "Bea", SessionID: 2, Session: newSkillTestSession(t, 2), ClanID: 3,
+		CharID: 12, Name: "Bea", SessionID: 2, Session: newSkillTestSession(t, 2),
+		ClanID: 3, ClanRank: world.ClanRankGuardian,
 	})
-	clan := &world.ClanInfo{ClanID: 3, ClanName: "knights", LeaderID: 11, Members: map[int32]*world.ClanMember{}}
+	clan := &world.ClanInfo{ClanID: 3, ClanName: "knights", LeaderID: 12, Members: map[int32]*world.ClanMember{}}
 	ws.Clans.AddClan(clan)
 	sys := NewClanSystem(&handler.Deps{World: ws, Log: zap.NewNop()})
 
 	sys.UpdateSettings(other.Session, other, 15, "nope")
 	refused := drainSkillTestPackets(other.Session)
-	if calls != 0 || clan.Announcement != nil || packetSubcode(refused) == 168 || !hasServerMessage(refused, 518) {
-		t.Fatal("a non-leader should be refused before the announcement is saved")
+	if calls != 0 || clan.Announcement != nil || len(refused) != 0 {
+		t.Fatal("a guardian should be refused with no packet, even as the stored leader")
 	}
 
 	sys.UpdateSettings(leader.Session, leader, 15, "hello")
@@ -115,6 +118,58 @@ func TestUpdateSettingsRejectsANonLeaderAndAFailedSave(t *testing.T) {
 	if calls != 1 {
 		t.Fatal("a player without a clan reached the save")
 	}
+}
+
+func TestLeaguePrinceCanWriteTheAnnouncement(t *testing.T) {
+	prevAnn, prevNotes := saveClanAnnouncement, saveClanMemberNotes
+	t.Cleanup(func() {
+		saveClanAnnouncement = prevAnn
+		saveClanMemberNotes = prevNotes
+	})
+	saveClanAnnouncement = func(*ClanSystem, context.Context, int32, []byte) error { return nil }
+	saveClanMemberNotes = func(*ClanSystem, context.Context, int32, int32, []byte) error { return nil }
+
+	ws := world.NewState()
+	league := addSkillTestPlayer(ws, &world.PlayerInfo{
+		CharID: 21, Name: "League", SessionID: 1, Session: newSkillTestSession(t, 1),
+		ClanID: 8, ClanRank: world.ClanRankLeaguePrince,
+	})
+	prince := addSkillTestPlayer(ws, &world.PlayerInfo{
+		CharID: 22, Name: "Prince", SessionID: 2, Session: newSkillTestSession(t, 2),
+		ClanID: 8, ClanRank: world.ClanRankPrince,
+	})
+	member := addSkillTestPlayer(ws, &world.PlayerInfo{
+		CharID: 23, Name: "Member", SessionID: 3, Session: newSkillTestSession(t, 3),
+		ClanID: 8, ClanRank: world.ClanRankPublic,
+	})
+	row := &world.ClanMember{CharID: 23, CharName: "Member", Rank: world.ClanRankPublic}
+	clan := &world.ClanInfo{
+		ClanID: 8, ClanName: "union", LeaderID: 22,
+		Members: map[int32]*world.ClanMember{23: row},
+	}
+	ws.Clans.AddClan(clan)
+	sys := NewClanSystem(&handler.Deps{World: ws, Log: zap.NewNop()})
+
+	sys.UpdateSettings(league.Session, league, 15, "union news")
+	if string(clan.Announcement) != "union news" {
+		t.Fatal("a league prince should write the announcement without being the leader")
+	}
+	onePacketBox(t, drainSkillTestPackets(league.Session), 168)
+
+	sys.UpdateSettings(prince.Session, prince, 15, "prince news")
+	if string(clan.Announcement) != "prince news" {
+		t.Fatal("a prince should write the announcement")
+	}
+
+	sys.UpdateSettings(member.Session, member, 15, "nope")
+	if string(clan.Announcement) != "prince news" || len(drainSkillTestPackets(member.Session)) != 0 {
+		t.Fatal("a normal member wrote the announcement")
+	}
+	sys.UpdateSettings(member.Session, member, 16, "mine")
+	if string(row.Notes) != "mine" {
+		t.Fatal("a normal member should still write personal notes")
+	}
+	onePacketBox(t, drainSkillTestPackets(member.Session), 169)
 }
 
 func onePacketBox(t *testing.T, packets [][]byte, sub byte) []byte {

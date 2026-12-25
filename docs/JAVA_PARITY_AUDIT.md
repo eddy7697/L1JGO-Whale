@@ -125,7 +125,7 @@
 | `C_Result` | `handler/shop.go:14` | type 12 領取寵物 | 待辦 |
 | `C_Title` | `clan_sys.go:688` | GM 改任何人封號、訊息 196/201 | 待辦 |
 | `C_EmblemUpload` | `clan_sys.go:783` | Java 允許階級 4 與 10，Go 只允許君主 | 待辦 |
-| `C_PledgeContent` | `system/clan_sys.go` | 公告與備註寫入成功後會回 168／169。寫公告仍只限盟主；Java 另允許聯盟君主（rank 4） | 部分 |
+| `C_PledgeContent` | `system/clan_sys.go` | 無。公告與備註寫入成功後回 168／169；君主（10）與聯盟君主（4）可寫公告，其他階級直接返回 | 已完成 |
 | `C_AddBuddy` | `handler/buddy.go:27` | 重複好友訊息 1052 | 低優先 |
 | `C_WarePassword` | `handler/warehouse.go:177` | 密碼變更／取消的系統訊息。血盟倉庫階級已由 `system/warehouse.go:60` 同時擋一般成員（7）與聯盟一般（2），不再是缺口 | 低優先 |
 | `C_NPCAction` | `handler/npcaction.go:29` | 見第二節各系統；另有萊拉 `contract1*`、各城稅率頁 `pandora6` 等約 28 個動作掉到 `unhandled NPC action`（`npcaction.go:392`） | 待辦 |

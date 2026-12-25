@@ -552,9 +552,8 @@ func (s *ClanSystem) UpdateSettings(sess *net.Session, player *world.PlayerInfo,
 	defer cancel()
 
 	switch dataType {
-	case 15: // 設定血盟公告（盟主專用）
-		if clan.LeaderID != player.CharID {
-			handler.SendServerMessage(sess, 518)
+	case 15: // 設定血盟公告。Eddy 只看階級：君主 10 或聯盟君主 4，不符就直接返回。
+		if player.ClanRank != world.ClanRankPrince && player.ClanRank != world.ClanRankLeaguePrince {
 			return
 		}
 
