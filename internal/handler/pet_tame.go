@@ -97,6 +97,11 @@ func HandleGiveItem(sess *net.Session, r *packet.Reader, deps *Deps) {
 			return
 		}
 		if pet.OwnerCharID == player.CharID && deps.PetLife != nil {
+			// Eddy 在 tradeItem 前檢查寵物背包。放不下就回 942，食物、藥水和裝備都不消耗。
+			if !petCanReceiveGive(pet, invItem, count, deps.Items) {
+				sendServerMessage(sess, 942)
+				return
+			}
 			deps.PetLife.GiveToPet(sess, player, pet, invItem, count)
 		}
 		return
@@ -146,7 +151,71 @@ func HandleGiveItem(sess *net.Session, r *packet.Reader, deps *Deps) {
 const (
 	givePlayerRange   int32 = 3
 	giveItemAmountMax int64 = 2000000000
+	// Eddy L1Inventory：NPC／寵物 8 格，顯示重量上限 1500（RateWeightLimitforPet 預設 1）。
+	petBagMaxItems  = 8
+	petBagMaxWeight = 1500
 )
+
+// petCanReceiveGive 對應 Eddy L1Inventory.checkAddItem（寵物與召喚的共用檢查）。
+// 格數超過 8，或正好 8 格且不能堆到既有同編號物品，視為放不下。
+// 重量是目前背包顯示重，加上模板重量×數量／1000，再加 1；超過 1500 或 int 溢位就拒絕。
+// 正好 1500 可以收下。同一物品只看第一個堆疊，加上這次數量超過 20 億也拒絕。
+func petCanReceiveGive(pet *world.PetInfo, item *world.InvItem, count int32, items *data.ItemTable) bool {
+	if pet == nil || item == nil || count <= 0 {
+		return false
+	}
+	size := len(pet.Items)
+	present := petHasItemID(pet, item.ItemID)
+	if size > petBagMaxItems || (size == petBagMaxItems && (!item.Stackable || !present)) {
+		return false
+	}
+	added := world.AddWeight(item.Weight, count)
+	if added < 0 {
+		return false
+	}
+	total := int64(petCarryWeight(pet, items)) + added + 1
+	if total < 0 || total > petBagMaxWeight {
+		return false
+	}
+	if existing := petFirstItem(pet, item.ItemID); existing != nil {
+		if int64(existing.Count)+int64(count) > giveItemAmountMax {
+			return false
+		}
+	}
+	return true
+}
+
+func petHasItemID(pet *world.PetInfo, itemID int32) bool {
+	return petFirstItem(pet, itemID) != nil
+}
+
+func petFirstItem(pet *world.PetInfo, itemID int32) *world.PetInvItem {
+	for _, it := range pet.Items {
+		if it != nil && it.ItemID == itemID {
+			return it
+		}
+	}
+	return nil
+}
+
+// petCarryWeight 對應 L1Inventory.getWeight：模板重量 0 計 0，否則至少 1。
+// 寵物物品沒有重量欄，模板缺失時依 0 計算。加總用 int32，溢位方向與 Java int 相同。
+func petCarryWeight(pet *world.PetInfo, items *data.ItemTable) int32 {
+	var weight int32
+	for _, it := range pet.Items {
+		if it == nil {
+			continue
+		}
+		unit := int32(0)
+		if items != nil {
+			if info := items.Get(it.ItemID); info != nil {
+				unit = info.Weight
+			}
+		}
+		weight += world.StackWeight(unit, it.Count)
+	}
+	return weight
+}
 
 // giveItemToPlayer 把物品拖到另一名玩家身上。
 // Eddy：同地圖且 Chebyshev 距離不大於 3；死亡或傳送中的對象不轉移。
