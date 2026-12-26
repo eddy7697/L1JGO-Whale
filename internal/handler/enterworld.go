@@ -207,8 +207,9 @@ func HandleEnterWorld(sess *net.Session, r *packet.Reader, deps *Deps) {
 		deps.Equip.SendEquipList(sess, player)
 	}
 
-	// 10. 已儲存書籤
+	// 10. 已儲存書籤，接著送目前記憶容量（PacketBox 245）。
 	SendAllBookmarks(sess, player.Bookmarks)
+	sendBookmarkCapacityOnLogin(sess, player)
 
 	// 11. 角色設定（F5-F12 快捷鍵、UI 位置）
 	loadAndSendCharConfig(sess, ch.ID, deps)
@@ -474,6 +475,9 @@ func loadLoginAssets(player *world.PlayerInfo, deps *Deps) ([]persist.BuffRow, e
 		player.Bookmarks = append(player.Bookmarks, world.Bookmark{
 			ID: row.ID, Name: row.Name, X: row.X, Y: row.Y, MapID: row.MapID,
 		})
+	}
+	if persist.ValidBookmarkCapacity(int(progress.BookmarkCapacity)) {
+		player.BookmarkCapacity = int(progress.BookmarkCapacity)
 	}
 	if deps.BuffRepo == nil {
 		return nil, nil

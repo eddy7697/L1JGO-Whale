@@ -274,6 +274,19 @@ type BookmarkRow struct {
 	MapID int16  `json:"map_id"`
 }
 
+// Bookmark capacity follows Eddy BookmarkCapacity: 50, then steps of 5, through 125.
+const (
+	BookmarkCapacityBase = 50
+	BookmarkCapacityStep = 5
+	BookmarkCapacityMax  = 125
+)
+
+// ValidBookmarkCapacity reports whether a stored capacity can be used.
+// Zero means the value was not read and purchases must be refused.
+func ValidBookmarkCapacity(n int) bool {
+	return n >= BookmarkCapacityBase && n <= BookmarkCapacityMax && n%BookmarkCapacityStep == 0
+}
+
 // LoginProgress contains the character JSON fields replaced by autosave
 // and the account's warehouse gate. A missing owner is a failed login.
 type LoginProgress struct {
@@ -281,17 +294,18 @@ type LoginProgress struct {
 	KnownSpells       []int32
 	MapTimes          map[int]int
 	WarehousePassword int32
+	BookmarkCapacity  int32
 }
 
 func (r *CharacterRepo) LoadLoginProgress(ctx context.Context, id int32, name, account string) (LoginProgress, error) {
 	var p LoginProgress
 	err := r.db.Pool.QueryRow(ctx,
 		`SELECT COALESCE(c.bookmarks, '[]'::jsonb), COALESCE(c.known_spells, '[]'::jsonb),
-		        COALESCE(c.map_times, '{}'::jsonb), a.warehouse_password
+		        COALESCE(c.map_times, '{}'::jsonb), a.warehouse_password, c.bookmark_capacity
 		 FROM characters c JOIN accounts a ON a.name = c.account_name
 		 WHERE c.id = $1 AND c.name = $2 AND c.account_name = $3 AND c.deleted_at IS NULL`,
 		id, name, account,
-	).Scan(&p.Bookmarks, &p.KnownSpells, &p.MapTimes, &p.WarehousePassword)
+	).Scan(&p.Bookmarks, &p.KnownSpells, &p.MapTimes, &p.WarehousePassword, &p.BookmarkCapacity)
 	if err != nil {
 		return LoginProgress{}, err
 	}
@@ -315,6 +329,41 @@ func (r *CharacterRepo) LoadBookmarks(ctx context.Context, name string) ([]Bookm
 		return nil, err
 	}
 	return bookmarks, nil
+}
+
+// LoadBookmarkCapacity reads the stored bookmark capacity for one character.
+func (r *CharacterRepo) LoadBookmarkCapacity(ctx context.Context, id int32) (int, error) {
+	var n int32
+	err := r.db.Pool.QueryRow(ctx,
+		`SELECT bookmark_capacity FROM characters WHERE id = $1 AND deleted_at IS NULL`, id,
+	).Scan(&n)
+	return int(n), err
+}
+
+// CompareAndSwapBookmarkCapacity writes next only while the row still has before.
+// applied is false when another update already changed the capacity.
+func (r *CharacterRepo) CompareAndSwapBookmarkCapacity(ctx context.Context, id int32, before, next int) (applied bool, err error) {
+	tag, err := r.db.Pool.Exec(ctx,
+		`UPDATE characters SET bookmark_capacity = $1
+		 WHERE id = $2 AND bookmark_capacity = $3 AND deleted_at IS NULL`,
+		int32(next), id, int32(before),
+	)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// SaveBookmarkCapacity writes a valid capacity. An unread or illegal value is left untouched.
+func (r *CharacterRepo) SaveBookmarkCapacity(ctx context.Context, id int32, capacity int) error {
+	if !ValidBookmarkCapacity(capacity) {
+		return nil
+	}
+	_, err := r.db.Pool.Exec(ctx,
+		`UPDATE characters SET bookmark_capacity = $1 WHERE id = $2 AND deleted_at IS NULL`,
+		int32(capacity), id,
+	)
+	return err
 }
 
 // SaveBookmarks saves the bookmarks JSONB column for a character.

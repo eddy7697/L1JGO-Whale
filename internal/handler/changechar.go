@@ -119,6 +119,10 @@ func HandleChangeChar(sess *net.Session, _ *packet.Reader, deps *Deps) {
 			deps.Log.Error("切換角色時存檔書籤失敗",
 				zap.String("name", player.Name), zap.Error(err))
 		}
+		if err := deps.CharRepo.SaveBookmarkCapacity(ctx3, player.CharID, player.BookmarkCapacity); err != nil {
+			deps.Log.Error("切換角色時存檔記憶容量失敗",
+				zap.String("name", player.Name), zap.Error(err))
+		}
 		cancel3()
 
 		// Save known spells (JSONB)

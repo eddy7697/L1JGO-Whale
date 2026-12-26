@@ -230,12 +230,13 @@ func (s *PersistenceSystem) savePlayer(p *world.PlayerInfo, dirtyOnly bool) (boo
 	inv, err := p.InventoryForSave()
 	if err == nil {
 		snapshot := persist.PlayerSnapshot{
-			Character:   row,
-			Inventory:   persist.InventorySnapshot{CharID: p.CharID, Inventory: inv, Equipment: &p.Equip},
-			Bookmarks:   bookmarksToRows(p.Bookmarks),
-			KnownSpells: p.KnownSpells,
-			MapTimes:    p.MapTimeUsed,
-			SaveBuffs:   s.buffRepo != nil,
+			Character:        row,
+			Inventory:        persist.InventorySnapshot{CharID: p.CharID, Inventory: inv, Equipment: &p.Equip},
+			Bookmarks:        bookmarksToRows(p.Bookmarks),
+			KnownSpells:      p.KnownSpells,
+			MapTimes:         p.MapTimeUsed,
+			SaveBuffs:        s.buffRepo != nil,
+			BookmarkCapacity: int32(p.BookmarkCapacity),
 		}
 		if snapshot.SaveBuffs {
 			snapshot.Buffs = handler.BuffRowsFromPlayer(p)

@@ -41,7 +41,7 @@ func HandleBookmark(sess *net.Session, r *packet.Reader, deps *Deps) {
 		return
 	}
 
-	if len(player.Bookmarks) >= maxBookmarks {
+	if len(player.Bookmarks) >= bookmarkLimit(player) {
 		SendSystemMessage(sess, "記憶空間已滿。")
 		return
 	}

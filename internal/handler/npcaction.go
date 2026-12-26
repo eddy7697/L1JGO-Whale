@@ -39,6 +39,11 @@ func HandleNpcAction(sess *net.Session, r *packet.Reader, deps *Deps) {
 	if player == nil {
 		return
 	}
+	// Eddy 在一般 NPC 動作之前處理自己的記憶空間擴充。動作必須是 bmexpand 加空格。
+	if objID == player.CharID && strings.HasPrefix(action, "bmexpand ") {
+		expandBookmarkCapacity(sess, player, action, deps)
+		return
+	}
 
 	// Clear pending state — any new NPC interaction overrides
 	player.PendingCraftAction = ""

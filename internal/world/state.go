@@ -202,6 +202,9 @@ type PlayerInfo struct {
 
 	// Teleport bookmarks
 	Bookmarks []Bookmark
+	// BookmarkCapacity 是付費記憶空間。0 表示還沒讀到有效值：新增書籤仍以 50 為上限，但不能擴充。
+	// Eddy 合法值是 50、55、…、125。
+	BookmarkCapacity int
 
 	// Known spell IDs (skill_id values the player has learned)
 	KnownSpells []int32

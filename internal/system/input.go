@@ -390,6 +390,12 @@ func (s *InputSystem) handleDisconnect(sess *net.Session) {
 				zap.Error(err),
 			)
 		}
+		if err := s.charRepo.SaveBookmarkCapacity(ctx3, player.CharID, player.BookmarkCapacity); err != nil {
+			s.log.Error("斷線存檔記憶容量失敗",
+				zap.String("name", player.Name),
+				zap.Error(err),
+			)
+		}
 		cancel3()
 
 		// 存檔限時地圖已使用時間（JSONB）

@@ -13,13 +13,14 @@ import (
 // A missing buff repository means leave buffs alone, whereas a save with no
 // active buffs must delete any prior rows.
 type PlayerSnapshot struct {
-	Character   CharacterRow
-	Inventory   InventorySnapshot
-	Bookmarks   []BookmarkRow
-	KnownSpells []int32
-	MapTimes    map[int]int
-	SaveBuffs   bool
-	Buffs       []BuffRow
+	Character        CharacterRow
+	Inventory        InventorySnapshot
+	Bookmarks        []BookmarkRow
+	KnownSpells      []int32
+	MapTimes         map[int]int
+	SaveBuffs        bool
+	Buffs            []BuffRow
+	BookmarkCapacity int32
 }
 
 // SavePlayerSnapshot holds a single connection until all of one player's
@@ -59,9 +60,10 @@ func (r *CharacterRepo) SavePlayerSnapshot(ctx context.Context, s PlayerSnapshot
 	// acknowledges only its own WAL side, and finally replaces buffs. This
 	// preserves the economic path's inventory-before-WAL order.
 	batch := &pgx.Batch{}
-	args := append(characterSaveArgs(c), bookmarks, spells, mapTimes, c.ID)
+	args := append(characterSaveArgs(c), bookmarks, spells, mapTimes, c.ID, s.BookmarkCapacity)
 	batch.Queue(updateCharacterSQL+`,
-        bookmarks = $32, known_spells = $33, map_times = COALESCE($34::jsonb, map_times)
+        bookmarks = $32, known_spells = $33, map_times = COALESCE($34::jsonb, map_times),
+        bookmark_capacity = CASE WHEN $36 >= 50 AND $36 <= 125 AND $36 % 5 = 0 THEN $36 ELSE bookmark_capacity END
         WHERE name = $27 AND id = $35 AND deleted_at IS NULL`, args...)
 	queueInventory(batch, c.ID, inv.Inventory, inv.Equipment)
 	batch.Queue(checkpointInventorySQL, c.ID)
